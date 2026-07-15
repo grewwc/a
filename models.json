@@ -1,43 +1,5 @@
 [
   {
-    "key": "deepseek-v4-pro-alibaba",
-    "aliases": [
-      "DEEPSEEK_V4_PRO",
-      "deepseek-v4-pro-openai"
-    ],
-    "name": "deepseek-v4-pro",
-    "default_reasoning_effort": "high",
-    "explicit_prompt_cache": true,
-    "adapter": "alibaba",
-    "endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-    "quality_tier": "strong",
-    "is_vl": false,
-    "search_enabled": true,
-    "tools_default_enabled": true,
-    "enable_thinking": true,
-    "subagent_priority": 100,
-    "max_output_tokens": 393216
-  },
-  {
-    "key": "deepseek-v4-flash-alibaba",
-    "aliases": [
-      "DEEPSEEK_V4_FLASH",
-      "deepseek-v4-flash-openai"
-    ],
-    "name": "deepseek-v4-flash",
-    "adapter": "alibaba",
-    "endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-    "quality_tier": "strong",
-    "is_vl": false,
-    "search_enabled": true,
-    "tools_default_enabled": true,
-    "enable_thinking": true,
-    "subagent_priority": 100,
-    "default_reasoning_effort": "high",
-    "explicit_prompt_cache": true,
-    "max_output_tokens": 393216
-  },
-  {
     "key": "deepseek-v4-flash-opencode",
     "aliases": [
       "DEEPSEEK_V4_FLASH_OPENCODE"
