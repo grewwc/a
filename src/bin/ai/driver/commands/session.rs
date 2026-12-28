@@ -53,6 +53,17 @@ fn marked_session_style() -> (&'static str, &'static str) {
     }
 }
 
+/// Hint printed when `/ss archive` receives an argument other than `verbose`.
+/// A flag-looking token is never echoed into the suggested command: `/archive`
+/// reads its first word as the session selector, so `/archive -un` would fail
+/// to resolve `-un` instead of toggling anything.
+fn archive_list_stray_hint(stray: &str) -> String {
+    if stray.starts_with('-') {
+        return "`/ss archive` only lists archived sessions; `/archive` is a toggle with no flags: run `/archive <id|current|last>`.".to_string();
+    }
+    format!("`/ss archive` only lists archived sessions; run `/archive {stray}` to toggle.")
+}
+
 pub(in crate::ai) fn cancel_current_process_reflection_daemons(app: &App) -> usize {
     let Ok(mut os) = app.os.lock() else {
         return 0;
@@ -1070,9 +1081,7 @@ pub fn try_handle_session_command(
             let words: Vec<&str> = parts.collect();
             let verbose = words.iter().any(|w| *w == "verbose");
             if let Some(stray) = words.iter().find(|w| **w != "verbose") {
-                println!(
-                    "`/ss archive` only lists archived sessions; run `/archive {stray}` to toggle."
-                );
+                println!("{}", archive_list_stray_hint(stray));
             }
             let mut sessions = match store.list_sessions() {
                 Ok(sessions) => sessions,
@@ -3319,6 +3328,14 @@ mod tests {
         assert!(store.read_session_archived(&current).unwrap());
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ss_archive_hint_does_not_echo_flag_like_arguments() {
+        let flag_hint = archive_list_stray_hint("-un");
+        assert!(flag_hint.contains("/archive <id|current|last>"));
+        assert!(!flag_hint.contains("-un"));
+        assert!(archive_list_stray_hint("arch-target-1").contains("/archive arch-target-1"));
     }
 
     #[test]

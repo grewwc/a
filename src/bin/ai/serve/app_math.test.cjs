@@ -1150,7 +1150,7 @@ test("phone session hold targets its own row and scrolling cancels it", () => {
   assert.equal(elements.sessionactionstitle.textContent, "Hi session");
   assert.equal(vm.runInContext("sessionActionTarget", context), heldSession);
   assert.equal(vm.runInContext("sessionActionReturnFocus", context), held.marker);
-  assert.equal(document.activeElement, elements.sessionactionarchive);
+  assert.equal(document.activeElement, elements.sessionactiongroup);
   assert.deepEqual(deleted, []);
   assert.equal(context.sessionHoldConsumed(held), true);
   assert.equal(held.classList.contains("holding"), false);

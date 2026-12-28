@@ -415,6 +415,30 @@ pub(crate) fn query_recent_days(limit: usize) -> Option<Vec<DailyUsage>> {
     query_daily_impl(0, Some(limit as i64))
 }
 
+/// Aggregate usage for the current local calendar day. Returns an all-zero row
+/// when no calls were recorded today; `None` when the usage store is unavailable.
+pub(crate) fn query_today() -> Option<DailyUsage> {
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    // Two local days cover today's calendar date even across a DST shift.
+    let rows = query_daily_impl(2, None)?;
+    Some(today_from_rows(rows, &today))
+}
+
+/// Pick the row for `today`'s local date, falling back to an empty day.
+fn today_from_rows(rows: Vec<DailyUsage>, today: &str) -> DailyUsage {
+    rows.into_iter()
+        .find(|row| row.day == today)
+        .unwrap_or_else(|| DailyUsage {
+            day: today.to_owned(),
+            calls: 0,
+            input: 0,
+            output: 0,
+            reasoning: 0,
+            total: 0,
+            incomplete: false,
+        })
+}
+
 /// Internal implementation of per-day usage aggregation.
 ///
 /// - `days > 0`: count the last `days * 24` hours (`cutoff = now - days*86400`).
@@ -642,6 +666,26 @@ mod tests {
             .unwrap();
         assert_eq!(single, i64::MAX);
         assert_eq!(combined, i64::MAX);
+    }
+
+    #[test]
+    fn token_usage_today_picks_the_local_day_row_and_falls_back_to_zero() {
+        let day = |name: &str, total: u64| DailyUsage {
+            day: name.to_owned(),
+            calls: 1,
+            input: 2,
+            output: 3,
+            reasoning: 1,
+            total,
+            incomplete: false,
+        };
+        let picked = today_from_rows(vec![day("2026-12-27", 100), day("2026-12-28", 42)], "2026-12-28");
+        assert_eq!(picked.day, "2026-12-28");
+        assert_eq!(picked.total, 42);
+        let empty = today_from_rows(vec![day("2026-12-27", 100)], "2026-12-28");
+        assert_eq!(empty.day, "2026-12-28");
+        assert_eq!((empty.calls, empty.input, empty.output, empty.reasoning, empty.total), (0, 0, 0, 0, 0));
+        assert!(!empty.incomplete);
     }
 
     #[test]

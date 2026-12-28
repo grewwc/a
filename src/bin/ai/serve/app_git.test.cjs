@@ -91,6 +91,7 @@ function harness({ sid = "s1", images = [], respond } = {}) {
         if (result) return result;
       }
       if (request.path === "/sessions") return response({ id: "fresh" });
+      if (request.path.endsWith("/history")) return { ...response([]), headers: new Headers() };
       if (request.path.endsWith("/checkpoints")) return response(checkpoint());
       if (request.path.endsWith("/cd")) return response({ stdout: "Working directory: /tmp\n", stderr: "" });
       assert.ok(request.path.endsWith("/turns/stream"), "unexpected request: " + request.path);
@@ -109,7 +110,7 @@ function harness({ sid = "s1", images = [], respond } = {}) {
     persistPicks() {}, ensureTeamConfig: async () => true, isTurnRunning: () => false,
     validateSkillInput: () => true, captureSkillPick: () => ({ skills: [] }), consumeSkillPick() {},
     sendBusy: false, promptComposing: false, pendingImages: images,
-    turns: new Map(), MAX_LIVE_TURNS: 4, historySession: sid, canonicalHistoryTotal: 0,
+    turns: new Map(), MAX_LIVE_TURNS: 4, historySession: sid, historyLoadSeq: 0, canonicalHistoryTotal: 0,
     pendingUserInputs: new Map(), questionCache: null, runEpoch: 0, turnRunning: false, confirmPollSeq: 0,
     eventActive: false, eventSession: "", eventStreamEnded: false, eventStreamFailed: false,
     turnRunningPid: 0, endedTurnPid: 0,
@@ -122,7 +123,7 @@ function harness({ sid = "s1", images = [], respond } = {}) {
     shouldFollowOutput: () => false, followOutput() {}, decorateAndLoad() {},
     formatElapsed: () => "0s", replyPaintDelay: () => 0, renderMarkdown: (text) => text,
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
-    loadInfo: async () => {}, loadSessions: async () => {}, loadSessionConfig: async () => {},
+    loadInfo: async () => {}, loadSessions: async () => {}, loadSessionConfig: async () => {}, renderSessionBar() {},
   });
   for (const code of [
     marked("session lifecycle"),
@@ -135,6 +136,7 @@ function harness({ sid = "s1", images = [], respond } = {}) {
     between("const RATE_STORAGE =", "function addFold("),
     between("function addFold(", "// Create a fold only"),
     between("function setAnswerRate(", "// Only completed answer bubbles"),
+    between("// BEGIN history retry", "const HISTORY_RETRY_DELAYS_MS"),
     marked("composer send"),
   ]) vm.runInContext(code, context);
   const folds = () => elements.msgs.children.filter((el) => el.classList.contains("tool-activity"));
@@ -315,8 +317,9 @@ test("plain text, multiline input and longer command names still send normal tur
   for (const text of ["  hello  ", "/git list\nand explain it", ":git list\r\nthen help", "/git list\n", "/github", ":gitx", "/git-status"]) {
     const h = harness();
     await h.send(text);
-    assert.equal(h.requests.length, 1, JSON.stringify(text));
-    assert.equal(h.requests[0].path, "/sessions/s1/turns/stream");
+    assert.deepEqual(h.requests.map(({ method, path }) => [method, path]), [
+      ["POST", "/sessions/s1/turns/stream"], ["GET", "/sessions/s1/history"],
+    ], JSON.stringify(text));
     assert.equal(h.requests[0].body.prompt, text);
     assert.equal(h.requests[0].body.confirm, true);
     assert.equal(h.messages.some((m) => m.cls === "asst err"), false);

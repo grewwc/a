@@ -785,11 +785,12 @@ pub(in crate::ai) fn read_stored_messages_sqlite(
 #[derive(Default)]
 pub(in crate::ai) struct StoredHistoryTail {
     pub(in crate::ai) total: usize,
+    pub(in crate::ai) user_input_count: usize,
     pub(in crate::ai) messages: Vec<StoredMessage>,
     pub(in crate::ai) preceding_prompt: Option<(usize, StoredMessage)>,
 }
 
-/// Read a contiguous canonical tail and its full row count. The transcript
+/// Read a contiguous canonical tail and both full-history counts. The transcript
 /// can also ask for its latest prompt when that prompt precedes the tail.
 pub(in crate::ai) fn read_stored_messages_tail_sqlite(
     path: &Path,
@@ -797,7 +798,7 @@ pub(in crate::ai) fn read_stored_messages_tail_sqlite(
     include_prompt: bool,
 ) -> io::Result<StoredHistoryTail> {
     let mut conn = super::connection::open_history_db_read_only(path)?;
-    // Count, tail and prompt must agree even if a turn appends or is rewound.
+    // Both counts, the tail and the prompt must describe the same snapshot.
     let tx = conn
         .transaction()
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -805,9 +806,24 @@ pub(in crate::ai) fn read_stored_messages_tail_sqlite(
         .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
         .map_err(|e| io::Error::other(e.to_string()))?;
     let total = total.max(0) as usize;
+    // Match is_user_input_message using the indexed user rows and their origins.
+    let user_input_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE role = 'user' AND
+             COALESCE(reasoning_content, '') != ?1 AND
+             substr(COALESCE(reasoning_content, ''), 1, length(?2)) != ?2",
+            params![
+                super::super::types::RUNTIME_SYNTHETIC_USER_ORIGIN,
+                super::super::types::PROXY_SIDE_NOTE_ORIGIN,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let user_input_count = user_input_count.max(0) as usize;
     if limit == 0 {
         return Ok(StoredHistoryTail {
             total,
+            user_input_count,
             ..Default::default()
         });
     }
@@ -848,6 +864,7 @@ pub(in crate::ai) fn read_stored_messages_tail_sqlite(
     };
     Ok(StoredHistoryTail {
         total,
+        user_input_count,
         messages,
         preceding_prompt,
     })

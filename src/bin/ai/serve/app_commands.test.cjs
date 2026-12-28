@@ -532,13 +532,16 @@ function commandPreludeHarness({ sid = "open-session", images = [], respond, rea
     },
     clearInterval(id) { effects.push(["clear-interval", id]); timers.delete(id); },
     fetch: async (url, opts = {}) => {
-      const request = { path: new URL(url).pathname, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null };
+      const parsed = new URL(url);
+      const request = { path: parsed.pathname, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null };
+      if (request.path.endsWith("/history")) request.search = parsed.search;
       requests.push(request); effects.push(["request", commandPlain(request)]);
       if (respond) {
         const result = await respond(request);
         if (result) return result;
       }
       if (request.path === "/sessions") return commandResponse(request.method === "POST" ? { id: "fresh-session", cwd: "/srv" } : c.lastItems);
+      if (request.path.endsWith("/history")) return commandResponse([]);
       if (request.path.endsWith("/cd")) return commandResponse({ stdout: "Working directory: /tmp\n", stderr: "", cwd: "/tmp" });
       if (request.path.endsWith("/checkpoints")) return commandResponse({ output: "On branch main\n", confirmation: null });
       if (request.path.endsWith("/export") || request.path.endsWith("/export-md")) return commandResponse({});
@@ -626,7 +629,10 @@ for (const text of ["  hello  ", "/cdx", "/github", "/exportx", "/git status\n",
     await h.send(text);
     assert.deepEqual(h.effects.filter(([kind]) => /^run(Cd|Git|Transfer)Command$/.test(kind) || kind === "prepareTurnSession").map(([kind]) => kind),
       ["runCdCommand", "runGitCommand", "runTransferCommand", "prepareTurnSession"]);
-    assert.deepEqual(h.requests.map((request) => request.path), ["/sessions/open-session/turns/stream", "/sessions"]);
+    assert.deepEqual(h.requests.map((request) => request.path), [
+      "/sessions/open-session/turns/stream", "/sessions/open-session/history", "/sessions",
+    ]);
+    assert.equal(h.requests[1].search, "?limit=0&meta=transcript");
     assert.equal(h.requests[0].path, "/sessions/open-session/turns/stream");
     assert.equal(h.requests[0].body.prompt, text);
     assert.equal(h.elements.prompt.value, "");

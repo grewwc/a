@@ -1565,6 +1565,26 @@ for (const replay of [false, true]) {
     verifyActivity();
   });
 
+  test(`${source} folds Codex file changes into the surrounding activity run`, () => {
+    const h = replay ? replayHarness() : streamHarness();
+    const box = replay ? h.view.box : h.box;
+    const steps = [
+      "[codex] command: printf preview",
+      "[codex] file change: /repo/src/sea_telemetry.py",
+      "[codex] Failed — file change: /repo/src/sea_telemetry.py",
+    ];
+    for (const [index, text] of steps.entries()) {
+      h.emit("command_output", { text, proxy_input_message_id: 17, proxy_activity_index: index });
+    }
+    const groups = box.querySelectorAll(".traecli-activity-group");
+    assert.equal(groups.length, 1, "file changes stay inside the codex activity run");
+    const details = groups[0].querySelector("details");
+    assert.equal(details.open, false);
+    assert.equal(details.querySelector("summary").textContent, "codex activity · 3 · 1 failed");
+    assert.deepEqual(Array.from(details.querySelectorAll(".live-command-output"), (row) => row.textContent), steps);
+    assert.equal(details.querySelector(".live-command-output.err").textContent, steps[2]);
+  });
+
   test(`${source} starts new TraeCLI runs at assistant, tool, and thinking events`, () => {
     const h = replay ? replayHarness() : streamHarness();
     const box = replay ? h.view.box : h.box;
@@ -6211,15 +6231,15 @@ function realSendHarness(options) {
   return sendHarness(options);
 }
 
-function optimisticHistoryHarness(options) {
+function optimisticHistoryHarness({ useHistoryApi = false, ...options } = {}) {
   const h = realSendHarness(options), { c } = h, root = h.elements.msgs, sid = c.sessionId;
   let rows = [];
   Object.assign(c, {
     Date: class extends Date { static now() { return 1000; } },
     historySession: "", historyKeys: [], navigator: { onLine: true }, staleKey: "", revokePreviews() {},
     console: { error(...args) { assert.fail(args.map(String).join(" ")); } },
-    readHistorySnapshot: async () => ({ messages: rows, histTotal: rows.length }),
   });
+  if (!useHistoryApi) c.readHistorySnapshot = async () => ({ messages: rows, histTotal: rows.length });
   for (const [from, to] of [
     ["function histKey(", "// The prompt rail outlives individual transcript nodes:"],
     ["function armHistoryFollow()", "function attachLiveBox("],
@@ -6234,6 +6254,255 @@ function optimisticHistoryHarness(options) {
     },
   };
 }
+
+function transcriptScroll(h) {
+  const { c, root } = h, frames = new Map();
+  const heightOf = (node) => {
+    if (node.hidden) return 0;
+    if (node.tagName === "details" && !node.open) return 24;
+    return 24 + node.children.reduce((height, child) => height + heightOf(child), 0);
+  };
+  let frameId = 0, scrollTop = 0;
+  root.clientHeight = 120;
+  const bottom = () => root.scrollHeight - root.clientHeight;
+  Object.defineProperties(root, {
+    scrollHeight: { get: () => Math.max(root.clientHeight, heightOf(root)) },
+    scrollTop: {
+      get: () => Math.min(scrollTop, bottom()),
+      set: (value) => { scrollTop = Math.max(0, Math.min(value, bottom())); },
+    },
+  });
+  h.elements.jumpbottom = h.document.createElement("button");
+  c.requestAnimationFrame = (callback) => { frames.set(++frameId, callback); return frameId; };
+  c.cancelAnimationFrame = (id) => frames.delete(id);
+  for (const [from, to] of [
+    ["const PHONE_LAYOUT_QUERY", "// The desktop composer"],
+    ["async function loadOlderHistory()", "// Historical user inputs"],
+  ]) vm.runInContext(script.slice(script.indexOf(from), script.indexOf(to, script.indexOf(from))), c);
+  const paint = () => {
+    for (const [id, callback] of [...frames]) if (frames.delete(id)) callback();
+  };
+  return {
+    bottom, paint,
+    moveTo(top) { root.scrollTop = top; h.dispatch(root, "scroll"); },
+    assertPinned(label) {
+      paint();
+      assert.equal(root.scrollTop, bottom(), label);
+      assert.equal(h.elements.jumpbottom.classList.contains("show"), false, label);
+    },
+  };
+}
+
+for (const gesture of ["wheel", "End", "Space"]) test(`auto-follow resumes after the browser scrolls to the bottom with ${gesture}`, async () => {
+  const h = optimisticHistoryHarness(), { root, load } = h, scroll = transcriptScroll(h);
+  const prior = Array.from({ length: 4 }, (_, i) => ({ role: "assistant", content: "Previous answer " + i, message_id: 66 + i }));
+  const user = { role: "user", content: "Check the result", message_id: 70 };
+  await load(prior);
+  await h.start(user.content);
+  await h.accept();
+  try {
+    await h.frame("thinking", { text: "Looking up the result" });
+    scroll.assertPinned("live thinking and status keep following");
+    const readingTop = root.scrollTop - 48;
+    assert.ok(readingTop > 0);
+    h.dispatch(root, "wheel", { deltaY: -48 });
+    scroll.moveTo(readingTop);
+    await load([...prior, user]);
+    await h.frame("tool", { id: "read", name: "read_file", phase: "started" });
+    scroll.paint();
+    assert.equal(root.scrollTop, readingTop, "history and a live tool leave an upward reader in place");
+    assert.equal(h.elements.jumpbottom.classList.contains("show"), true);
+
+    const scrollDown = () => {
+      if (gesture === "wheel") h.dispatch(root, "wheel", { deltaY: 120 });
+      else {
+        root.focus();
+        h.dispatch(root, "keydown", { key: gesture === "Space" ? " " : gesture });
+      }
+    };
+    scrollDown();
+    scroll.moveTo(scroll.bottom() - 24);
+    h.dispatch(root, "scrollend");
+    scroll.moveTo(scroll.bottom());
+    assert.equal(h.c.shouldFollowOutput(), false, "a scroll after the reader's gesture ended does not resume following");
+    scroll.moveTo(scroll.bottom() - 48);
+    scrollDown();
+    // The browser applies an input event's scroll after the event listener.
+    scroll.moveTo(scroll.bottom() - 24);
+    assert.equal(h.c.shouldFollowOutput(), false, "a downward gesture above the live edge does not resume following");
+    scroll.moveTo(scroll.bottom());
+    await h.frame("command_output", { text: "Latest command output" });
+    scroll.assertPinned("a live command follows after the reader reaches the bottom");
+    await h.frame("delta", { delta: "Latest answer" });
+    scroll.assertPinned("the streamed answer stays in view");
+  } finally {
+    if (h.reader.pending()) await h.finish(() => h.reader.frame(replaySeamFrame("done")));
+    await h.dispose();
+  }
+});
+
+const scrollHistory = Array.from({ length: 8 }, (_, i) => ({
+  role: i % 2 === 0 ? "user" : "assistant", content: "History row " + i, message_id: i + 1,
+}));
+
+for (const containment of ["auto", "contain"]) test(`auto-follow ignores a downward wheel handled by a nested scroller (${containment})`, async () => {
+  const h = optimisticHistoryHarness(), { c, root } = h, scroll = transcriptScroll(h);
+  await h.load(scrollHistory);
+  const scroller = h.document.createElement("div"), target = h.document.createElement("div");
+  Object.assign(scroller, { clientHeight: 40, scrollHeight: 160, scrollTop: containment === "auto" ? 0 : 120 });
+  Object.assign(scroller.style, { overflowY: "auto", overscrollBehaviorY: containment });
+  c.window.getComputedStyle = (node) => node.style;
+  scroller.appendChild(target);
+  root.appendChild(scroller);
+  scroll.assertPinned("the transcript initially follows history");
+  h.dispatch(root, "wheel", { deltaY: -48 });
+  scroll.moveTo(scroll.bottom() - 48);
+
+  h.dispatch(target, "wheel", { deltaY: 120 });
+  scroller.scrollTop = 120;
+  // A scroller's scrollend does not bubble to the transcript.
+  scroller.onscrollend?.({ target: scroller });
+  scroll.moveTo(scroll.bottom());
+  assert.equal(c.shouldFollowOutput(), false, "nested wheel input must not authorize a later programmatic scroll");
+
+  if (containment === "auto") {
+    scroll.moveTo(scroll.bottom() - 48);
+    h.dispatch(target, "wheel", { deltaY: 120 });
+    scroll.moveTo(scroll.bottom());
+    assert.equal(c.shouldFollowOutput(), true, "a wheel that chains from the nested boundary resumes following");
+  }
+  await h.dispose();
+});
+
+test("auto-follow expires a downward gesture that produces no transcript scroll", async () => {
+  const h = optimisticHistoryHarness(), { c, root } = h, scroll = transcriptScroll(h);
+  let now = 1000;
+  c.performance.now = () => now;
+  await h.load(scrollHistory);
+  scroll.assertPinned("the transcript initially follows history");
+  h.dispatch(root, "wheel", { deltaY: -48 });
+  scroll.moveTo(scroll.bottom() - 48);
+  h.dispatch(root, "wheel", { deltaY: 48 });
+  // The browser emits no scrollend for a gesture that causes no movement.
+  now += 1000;
+  scroll.moveTo(scroll.bottom());
+  assert.equal(c.shouldFollowOutput(), false, "an idle gesture cannot authorize a later programmatic scroll");
+  await h.dispose();
+});
+
+test("auto-follow ignores Space typed in an editor", async () => {
+  const h = optimisticHistoryHarness(), { c, root } = h, scroll = transcriptScroll(h);
+  await h.load(scrollHistory);
+  const editor = h.document.createElement("textarea");
+  root.appendChild(editor);
+  scroll.assertPinned("the transcript initially follows history");
+  h.dispatch(root, "wheel", { deltaY: -48 });
+  scroll.moveTo(scroll.bottom() - 48);
+  editor.focus();
+  const { event } = h.dispatch(editor, "keydown", { key: " " });
+  assert.equal(event.prevented, false);
+  scroll.moveTo(scroll.bottom());
+  assert.equal(c.shouldFollowOutput(), false, "typing does not authorize a later transcript scroll");
+  await h.dispose();
+});
+
+test("auto-follow requires movement before a touch release can resume it", async () => {
+  const h = optimisticHistoryHarness({ phone: true }), { c, root } = h, scroll = transcriptScroll(h);
+  const contact = (y) => ({ touches: [{ clientY: y }] });
+  await h.load(scrollHistory);
+  scroll.assertPinned("the transcript initially follows history");
+  h.dispatch(root, "wheel", { deltaY: -48 });
+  scroll.moveTo(scroll.bottom() - 48);
+  scroll.moveTo(scroll.bottom());
+
+  h.dispatch(root, "touchstart", contact(120));
+  h.dispatch(root, "touchmove", contact(120));
+  h.dispatch(root, "touchend");
+  assert.equal(c.shouldFollowOutput(), false, "tapping at a programmatically reached bottom leaves follow paused");
+
+  scroll.moveTo(scroll.bottom() - 48);
+  h.dispatch(root, "touchstart", contact(120));
+  h.dispatch(root, "touchmove", contact(72));
+  root.scrollTop = scroll.bottom();
+  h.dispatch(root, "touchend");
+  assert.equal(c.shouldFollowOutput(), true, "release after a real swipe can resume at the bottom before the scroll event");
+  await h.dispose();
+});
+
+for (const scenario of ["superseded at the bottom", "superseded while reading", "current after a jump"]) {
+  test(`auto-follow guards older history scroll compensation (${scenario})`, async () => {
+    const h = optimisticHistoryHarness(), { c, root, sid } = h, scroll = transcriptScroll(h);
+    c.window.matchMedia = (query) => ({ matches: query === "(min-width:701px)" });
+    const tail = scrollHistory.slice(2);
+    const snapshot = { sessionId: sid, messages: tail, histTotal: scrollHistory.length };
+    await c.loadHistory(snapshot);
+    scroll.assertPinned("the transcript initially follows its history tail");
+
+    let release, page;
+    c.readHistorySnapshot = () => new Promise((resolve) => { release = resolve; });
+    const loadOlderHistory = c.loadOlderHistory;
+    c.loadOlderHistory = () => { page = loadOlderHistory(); return page; };
+    h.dispatch(root, "wheel", { deltaY: -120 });
+    scroll.moveTo(0);
+    assert.ok(page && release, "scrolling to the top starts an older-history read");
+
+    const reading = scenario === "superseded while reading", superseded = scenario !== "current after a jump";
+    if (reading) scroll.moveTo(48);
+    else c.scrollToLatest(false);
+    if (superseded) {
+      await c.loadHistory(snapshot);
+      scroll.paint();
+    }
+    const before = root.scrollTop;
+    assert.ok(before > 0);
+    release({ messages: scrollHistory, histTotal: scrollHistory.length });
+    await page;
+    assert.equal(c.lastMsgCount, superseded ? tail.length : scrollHistory.length);
+    assert.equal(root.scrollTop, before, "an obsolete reading offset cannot move the viewport before the next paint");
+    if (!reading) scroll.assertPinned("the live edge stays pinned when the older read finishes");
+    await h.dispose();
+  });
+}
+
+for (const following of [false, true]) test(`auto-follow respects reader intent during first math typesetting (following=${following})`, async () => {
+  const h = optimisticHistoryHarness(), { c, root } = h, scroll = transcriptScroll(h);
+  const from = script.indexOf("let mathLoading =");
+  vm.runInContext(script.slice(from, script.indexOf("function markdownIndentWidth(", from)), c);
+  await h.load(scrollHistory);
+  const math = h.document.createElement("span");
+  math.dataset.tex = "x";
+  const reply = root.lastElementChild;
+  reply.appendChild(math);
+  const querySelectorAll = root.querySelectorAll;
+  root.querySelectorAll = (selector) => selector === ".math[data-tex]"
+    ? ("tex" in math.dataset ? [math] : []) : querySelectorAll(selector);
+  h.document.head = h.document.createElement("head");
+  c.window.katex = { render(tex, target) {
+    assert.equal(tex, "x");
+    target.appendChild(h.document.createElement("span"));
+  } };
+  scroll.assertPinned("the reply starts at the live edge");
+  c.decorateMath(root);
+  assert.equal(h.document.head.children.length, 2);
+  if (following) {
+    // Growth occurs before the loader settles and before a follow frame can run.
+    for (let i = 0; i < 4; i++) reply.appendChild(h.document.createElement("span"));
+    assert.ok(scroll.bottom() - root.scrollTop >= 80);
+  } else {
+    h.dispatch(root, "wheel", { deltaY: -48 });
+    scroll.moveTo(scroll.bottom() - 48);
+  }
+  const before = root.scrollTop;
+  for (const asset of h.document.head.children) asset.onload();
+  await vm.runInContext("mathLoading", c);
+  assert.equal(math.dataset.tex, undefined, "the first typesetting pass completed");
+  if (following) scroll.assertPinned("typesetting follows a mounted live-edge goal through layout growth");
+  else {
+    scroll.paint();
+    assert.equal(root.scrollTop, before, "typesetting leaves a paused reader near the bottom in place");
+  }
+  await h.dispose();
+});
 
 for (const width of [390, 700, 701, 1280]) test(`history-first acknowledgment keeps live thinking after its prompt (${width}px)`, async () => {
   const open = () => {
@@ -6258,8 +6527,11 @@ for (const width of [390, 700, 701, 1280]) test(`history-first acknowledgment ke
 
   await load([prior]);
   const { box, userInput } = await h.start(user.content);
+  await load([prior, user]);
+  const beforeHeaders = users();
   await h.accept();
   try {
+    assert.deepEqual(beforeHeaders, [userInput.row.querySelector(".user")]);
     await h.frame("thinking_start", {});
     await h.frame("thinking", { text: reasoning, rate: { phase: "reasoning", tokens: 598, elapsed_ms: 3378 } });
     const summary = box.querySelector("summary"), status = box.querySelector(".pending");
@@ -6268,7 +6540,8 @@ for (const width of [390, 700, 701, 1280]) test(`history-first acknowledgment ke
     assert.deepEqual(order(root), ["prompt", "thinking", "status"]);
 
     await load([prior, user]);
-    assert.equal(users().length, 2, "the stored row arrived before the stream identified the submission");
+    assert.deepEqual(users(), [userInput.row.querySelector(".user")]);
+    assert.deepEqual(order(root), ["prompt", "thinking", "status"]);
     await h.frame("thinking", { text: " ", user_message: userMessage });
     assert.equal(userInput.row.parentNode, null);
     assert.deepEqual(users().map((node) => node.dataset.messageId), ["70"]);
@@ -6286,6 +6559,204 @@ for (const width of [390, 700, 701, 1280]) test(`history-first acknowledgment ke
     assert.deepEqual(order(reopened.root), order(root));
     assert.deepEqual(reopened.users().map((node) => node.dataset.messageId), ["70"]);
     await reopened.dispose();
+  } finally {
+    if (h.reader.pending()) await h.finish(() => h.reader.frame(replaySeamFrame("done")));
+    await h.dispose();
+  }
+});
+
+test("history-first projection keeps one image prompt and one copy of its execution", async () => {
+  const h = optimisticHistoryHarness(), { root, users, load } = h;
+  const scroll = transcriptScroll(h);
+  const caption = "Inspect this image";
+  const earlier = { role: "user", message_id: 68, content: [
+    { type: "text", text: caption },
+    { type: "reference", kind: "image", name: "image.png", asset: "attachments/image.png" },
+    { type: "reference", kind: "skill", name: "agent-team" },
+  ] };
+  const previousAnswer = { role: "assistant", content: "Previous answer", message_id: 69 };
+  const current = { ...earlier, message_id: 70 };
+  const reasoning = "Looking up the relevant files";
+  const call = { id: "read-result", function: { name: "read_file", arguments: '{"path":"README.md"}' } };
+  const round = { role: "assistant", content: "", reasoning_content: reasoning, tool_calls: [call], message_id: 71 };
+  const result = { role: "tool", content: "Read result", tool_call_id: call.id, message_id: 72 };
+  const order = () => Array.from(descendants(root)).flatMap((node) => {
+    if (node.classList.contains("user")) return [node.dataset.messageId ?? "optimistic"];
+    if (node.tagName !== "summary") return [];
+    if (/^thinking/.test(node.textContent)) return ["thinking"];
+    if (/read_file/.test(node.textContent)) return ["read"];
+    if (/execute_command/.test(node.textContent)) return ["command"];
+    return [];
+  });
+  await load([earlier, previousAnswer]);
+  h.c.pendingImages = [{ filename: "image.png", data_base64: "AA==" }];
+  const { box, userInput } = await h.start(caption);
+  await h.accept();
+  try {
+    await h.frame("thinking", { text: reasoning });
+    await h.frame("thinking_done", { status: "completed" });
+    await h.frame("tool", { id: call.id, name: "read_file", arguments: call.function.arguments,
+      phase: "finished", ok: true, output: result.content });
+    await h.frame("tool", { id: "active-command", name: "execute_command", arguments: '{"command":"git log -1"}', phase: "started" });
+    scroll.assertPinned("the live command keeps following");
+    const snapshot = [earlier, previousAnswer, current, round, result];
+    await load(snapshot);
+    scroll.assertPinned("the provisional history refresh keeps following");
+    assert.deepEqual(order(), ["68", "optimistic", "thinking", "read", "command"]);
+    assert.equal(userInput.row.nextElementSibling, box);
+    await load(snapshot);
+    assert.deepEqual(order(), ["68", "optimistic", "thinking", "read", "command"]);
+
+    await h.frame("input_committed", { user_message: { message_id: current.message_id } });
+    scroll.assertPinned("the canonical prompt and reattached turn keep following");
+    assert.deepEqual(order(), ["68", "70", "thinking", "read", "command"]);
+    assert.equal(userInput.row.parentNode, null);
+    assert.equal(box.previousElementSibling.dataset.canonicalIndex, "2");
+    assert.deepEqual(users().map((node) => node.dataset.messageId), ["68", "70"]);
+  } finally {
+    if (h.reader.pending()) await h.finish(() => h.reader.frame(replaySeamFrame("done")));
+    await h.dispose();
+  }
+});
+
+test("history-first projection restores a tentative match when the live ID disagrees", async () => {
+  const h = optimisticHistoryHarness(), { root, users, load } = h;
+  const prior = { role: "assistant", content: "Previous answer", message_id: 69 };
+  const other = { role: "user", content: "Check the result", message_id: 70 };
+  const answer = { role: "assistant", content: "Answer from the other turn", message_id: 71 };
+  const current = { ...other, message_id: 72 };
+  await load([prior]);
+  const { box, userInput } = await h.start(current.content);
+  await h.accept();
+  try {
+    await load([prior, other, answer]);
+    assert.deepEqual(users().map((node) => node.dataset.messageId), [undefined]);
+    assert.doesNotMatch(root.textContent, /Answer from the other turn/);
+
+    await h.frame("input_committed", { user_message: { message_id: current.message_id } });
+    assert.deepEqual(users().map((node) => node.dataset.messageId), ["70", "72"]);
+    assert.match(root.textContent, /Answer from the other turn/);
+    assert.equal(userInput.row.nextElementSibling, box);
+
+    await load([prior, other, answer, current]);
+    assert.deepEqual(users().map((node) => node.dataset.messageId), ["70", "72"]);
+    assert.equal(userInput.row.parentNode, null);
+    assert.equal(box.previousElementSibling.dataset.canonicalIndex, "3");
+  } finally {
+    if (h.reader.pending()) await h.finish(() => h.reader.frame(replaySeamFrame("done")));
+    await h.dispose();
+  }
+});
+
+test("history-first projection keeps one prompt through the POST to replay handoff", async () => {
+  const h = optimisticHistoryHarness(), { c, sid, users, load } = h;
+  const scroll = transcriptScroll(h);
+  const prior = { role: "assistant", content: "Previous answer", message_id: 69 };
+  const current = { role: "user", content: "Check the result", message_id: 70 };
+  await load([prior]);
+  const { userInput } = await h.start(current.content);
+  await h.accept();
+  try {
+    await load([prior, current]);
+    assert.deepEqual(users(), [userInput.row.querySelector(".user")]);
+    await h.finish(() => h.reader.reject("POST disconnected"));
+    scroll.assertPinned("follow survives the handoff to replay");
+    const replay = h.replays[0];
+    assert.ok(replay?.pending());
+    assert.deepEqual(users().map((node) => node.dataset.messageId), ["70"]);
+    assert.equal(userInput.row.parentNode, null);
+    assert.ok(c.pendingUserInputs.get(sid)?.includes(userInput), "replay still needs to verify the input identity");
+    replay.frame(replaySeamFrame("done", { user_message: { message_id: 70 } }));
+    await new Promise(setImmediate);
+    scroll.assertPinned("the history refresh on replay completion keeps following");
+    assert.deepEqual(users().map((node) => node.dataset.messageId), ["70"]);
+    assert.equal(c.pendingUserInputs.has(sid), false);
+  } finally {
+    if (h.reader.pending()) await h.finish(() => h.reader.frame(replaySeamFrame("done")));
+    await h.dispose();
+  }
+});
+
+test("newer history retires the old POST even when its terminal frames are delayed", async () => {
+  const h = optimisticHistoryHarness(), { c, root, users, load } = h;
+  const scroll = transcriptScroll(h);
+  const prior = { role: "assistant", content: "Previous answer", message_id: 69 };
+  const old = { role: "user", content: "Check the result", message_id: 70 };
+  const call = { id: "old-command", function: { name: "execute_command", arguments: '{"command":"git log -1"}' } };
+  const round = { role: "assistant", content: "", tool_calls: [call], message_id: 71 };
+  const result = { role: "tool", content: "Persisted command output", tool_call_id: call.id, message_id: 72 };
+  const note = { role: "user", message_id: 73, reasoning_content: "runtime-origin:synthetic-user:v1",
+    content: "[side-note from=user ts=1700000000] Live guidance (side-note) from user\n\nCheck one more file" };
+  const newer = { ...old, message_id: 74 };
+  const reply = { role: "assistant", content: "Newer answer", message_id: 75 };
+  const start = { id: call.id, name: call.function.name, arguments: call.function.arguments, phase: "started" };
+  const lateFrames = replaySeamFrame("tool", { ...start, phase: "finished", output: "Late command output" })
+    + replaySeamFrame("replace", { text: "Late replacement" }) + replaySeamFrame("done");
+  const fetch = c.fetch;
+  let signal;
+  c.fetch = (url, options) => {
+    if (!new URL(url).pathname.endsWith("/turns/stream")) return fetch(url, options);
+    signal = options.signal;
+    // Keep a read pending across abort to deliver the old frames after the handoff.
+    return fetch(url, { ...options, signal: undefined });
+  };
+  await load([prior]);
+  const entry = await h.start(old.content);
+  await h.accept();
+  try {
+    await h.frame("input_committed", { user_message: { message_id: old.message_id } });
+    await h.frame("tool", start);
+    await load([prior, old, round, result, note]);
+    scroll.assertPinned("same-turn history keeps following");
+    assert.equal(c.executionState().liveEntry, entry, "same-turn guidance does not retire the POST");
+    assert.match(entry.box.querySelector(".pending").textContent, /Running execute_command/);
+
+    const snapshot = [prior, old, round, result, note, newer, reply];
+    await load(snapshot);
+    scroll.assertPinned("the latest reply stays in view when history retires the live box");
+    assert.equal(entry.box.parentNode, null);
+    assert.equal(c.executionState().liveEntry, undefined);
+    assert.equal(signal.aborted, true);
+    assert.equal(root.querySelector(".pending"), null);
+    assert.deepEqual(users().filter((node) => !node.classList.contains("side-note"))
+      .map((node) => node.dataset.messageId), ["70", "74"]);
+    assert.match(root.textContent, /Persisted command output/);
+    assert.match(root.textContent, /Newer answer/);
+    assert.match(root.textContent, /Check one more file/);
+
+    await h.finish(() => h.reader.frame(lateFrames));
+    await load(snapshot);
+    scroll.assertPinned("late frames and another refresh keep following the newer turn");
+    assert.equal(entry.box.parentNode, null);
+    assert.equal(c.executionState().ended, false, "the old done frame cannot settle the newer turn");
+    assert.doesNotMatch(root.textContent, /Running execute_command|Late command output|Late replacement/);
+  } finally {
+    if (h.reader.pending()) await h.finish(() => h.reader.frame(lateFrames));
+    await h.dispose();
+  }
+});
+
+test("newer history retires an out-of-window POST before dispatching its buffered frames", async () => {
+  const h = optimisticHistoryHarness(), { c, root, sid, users, load } = h;
+  const prior = { role: "assistant", content: "Previous answer", message_id: 69 };
+  const newer = { role: "user", content: "A different request", message_id: 75 };
+  const reply = { role: "assistant", content: "Newer answer", message_id: 76 };
+  const call = { id: "late-command", name: "execute_command", arguments: '{"command":"git log -1"}', phase: "started" };
+  await load([prior]);
+  const entry = await h.start("Review the code");
+  await h.accept();
+  try {
+    await c.loadHistory({ sessionId: sid, messages: [newer, reply], histTotal: 8 });
+    assert.equal(c.executionState().liveEntry, entry, "the clipped snapshot still needs the original input ID");
+    await h.finish(() => h.reader.frame(replaySeamFrame("tool", { ...call, user_message: { message_id: 70 } })
+      + replaySeamFrame("done")));
+    assert.equal(entry.box.parentNode, null);
+    assert.equal(c.executionState().liveEntry, undefined);
+    assert.equal(c.executionState().ended, false);
+    assert.equal(c.pendingUserInputs.has(sid), false);
+    assert.deepEqual(users().map((node) => node.dataset.messageId), ["75"]);
+    assert.doesNotMatch(entry.box.textContent, /execute_command/);
+    assert.match(root.textContent, /Newer answer/);
   } finally {
     if (h.reader.pending()) await h.finish(() => h.reader.frame(replaySeamFrame("done")));
     await h.dispose();
@@ -6320,13 +6791,14 @@ test("proxy image prompt replaces its optimistic row when history arrives", asyn
     const expectedIds = rows.filter((row) => row.role === "user")
       .map((row) => row.message_id == null ? undefined : String(row.message_id));
 
-    await load(baseline);
+    await load(repeated ? [earlier] : baseline);
     c.pendingImages = [{ filename: "image.png", data_base64: "AA==" }];
     const { userInput } = await h.start(caption);
     await h.accept();
     try {
       const optimistic = userInput.row.querySelector(".user");
-      assert.deepEqual(users(), [optimistic]);
+      assert.deepEqual(users().map((node) => node === optimistic ? "optimistic" : node.dataset.messageId),
+        repeated ? ["69", "optimistic"] : ["optimistic"]);
       assert.equal(h.requests[0].body.prompt, prompt);
       if (changedText) c.sessionId = "target-session";
       if (!historyFirst) await sse();
@@ -6341,7 +6813,7 @@ test("proxy image prompt replaces its optimistic row when history arrives", asyn
       }
       if (historyFirst) {
         await load(rows);
-        assert.equal(users().length, rows.length + 1, "an ID-bearing row waits for stream identity evidence");
+        assert.deepEqual(users(), [optimistic], "one row represents the input while its ID is pending");
         assert.equal(userInput.row.parentNode, root);
         await sse();
       } else if (noStreamId && !noHistoryId) {
@@ -6411,12 +6883,60 @@ test("native input_committed replaces an already-loaded history prompt", async (
   const { userInput } = await h.start(user.content);
   await h.accept();
   await load([prior, user]);
-  assert.equal(users().length, 2, "history arrived before the native turn reported its persisted input");
+  assert.deepEqual(users(), [userInput.row.querySelector(".user")]);
   await h.frame("input_committed", { user_message: { message_id: user.message_id, created_at: createdAt } });
   assert.equal(userInput.row.parentNode, null);
   assert.deepEqual(users().map((node) => node.dataset.messageId), ["70"]);
   assert.equal(users()[0].querySelector(".message-time").getAttribute("datetime"), new Date(createdAt * 1000).toISOString());
   await h.finish(() => h.reader.frame("event: done\n\n"));
+  await h.dispose();
+});
+
+test("a local input commit refreshes the header without remounting history or counting duplicate frames", async () => {
+  const h = optimisticHistoryHarness({ useHistoryApi: true }), { c, root, sid, elements } = h;
+  const prior = { role: "user", content: "Previous prompt", message_id: 69 };
+  const user = { role: "user", content: "New prompt", message_id: 70 };
+  const note = { role: "user", content: "Side note", message_id: 71, proxy_side_note_from: "user" };
+  let count = 1, releaseBody, holdBody = false;
+  const limits = [];
+  const fetch = c.fetch;
+  c.fetch = async (url, options) => {
+    const request = new URL(url);
+    if (request.pathname !== "/sessions/" + sid + "/history") return fetch(url, options);
+    const limit = request.searchParams.get("limit");
+    limits.push(limit);
+    const headers = new Headers({ "x-history-total": String(count), "x-history-user-input-count": String(count) });
+    return { ok: true, headers, json: () => holdBody && limit !== "0"
+      ? new Promise((resolve) => { releaseBody = () => resolve([prior]); })
+      : Promise.resolve(limit === "0" ? [] : [prior]) };
+  };
+
+  await c.loadHistory();
+  const initialMeta = sid.slice(0, 8) + " · 1 user input · test-page";
+  const updatedMeta = sid.slice(0, 8) + " · 2 user inputs · test-page";
+  assert.equal(elements.sessmeta.textContent, initialMeta);
+  const prompt = root.querySelector(".msg.user");
+  await h.start(user.content);
+  await h.accept();
+  assert.equal(elements.sessmeta.textContent, initialMeta);
+  holdBody = true;
+  const stale = c.loadHistory();
+  count = 2;
+  const committed = { user_message: { message_id: user.message_id } };
+  await h.frame("input_committed", committed);
+  assert.ok(releaseBody, "the earlier transcript response is still in flight");
+  assert.equal(elements.sessmeta.textContent, updatedMeta);
+  assert.equal(root.querySelector(".msg.user"), prompt);
+  assert.equal(h.liveBox().parentNode, root);
+
+  releaseBody();
+  await stale;
+  assert.equal(elements.sessmeta.textContent, updatedMeta, "the older count cannot overwrite the committed count");
+  await h.frame("input_committed", committed);
+  await h.frame("proxy_side_note", note);
+  await h.finish(() => h.reader.frame("event: done\ndata: " + JSON.stringify(committed) + "\n\n"));
+  assert.deepEqual(limits, ["801", "801", "0"]);
+  assert.equal(elements.sessmeta.textContent, updatedMeta);
   await h.dispose();
 });
 
@@ -6461,10 +6981,12 @@ for (const refreshPending of [false, true]) test(`POST done confirms its already
   const { userInput } = await h.start(prompt);
   await h.accept();
   await load([user]);
-  assert.equal(users().length, 2, "history arrived before the POST supplied the ID");
+  assert.deepEqual(users(), [userInput.row.querySelector(".user")]);
   let refresh, release;
   if (refreshPending) {
-    c.readHistorySnapshot = () => new Promise((resolve) => { release = resolve; });
+    const readHistorySnapshot = c.readHistorySnapshot;
+    c.readHistorySnapshot = (path, limit) => limit === 0 ? readHistorySnapshot(path, limit)
+      : new Promise((resolve) => { release = resolve; });
     refresh = c.loadHistory();
   }
   await h.finish(() => h.reader.frame(replaySeamFrame("done", { user_message: { message_id: 70 } })));
@@ -6479,10 +7001,18 @@ for (const refreshPending of [false, true]) test(`POST done confirms its already
 });
 
 test("a completed POST without an SSE ID matches the new ID after its submission boundary", async () => {
-  const h = optimisticHistoryHarness(), { users, load } = h;
+  const h = optimisticHistoryHarness({ useHistoryApi: true }), { c, sid, elements, users, load } = h;
   const prompt = "Repeated question";
   const earlier = { role: "user", content: prompt, message_id: 69, created_at: 1700000000 };
   const current = { ...earlier, message_id: 70 };
+  const fetch = c.fetch;
+  c.fetch = async (url, options) => {
+    const request = new URL(url);
+    if (request.pathname !== "/sessions/" + sid + "/history") return fetch(url, options);
+    assert.equal(request.searchParams.get("limit"), "0");
+    return { ok: true, headers: new Headers({ "x-history-total": "2", "x-history-user-input-count": "2" }),
+      json: async () => [] };
+  };
   await load([earlier]);
   const { userInput } = await h.start(prompt);
   await h.accept();
@@ -6490,9 +7020,11 @@ test("a completed POST without an SSE ID matches the new ID after its submission
   await load([earlier]);
   assert.equal(userInput.historyIndex, undefined, "a known pre-submission ID cannot confirm the prompt");
   await load([earlier, current]);
+  assert.deepEqual(users().map((node) => node.dataset.messageId), ["69", undefined]);
   await h.finish(() => h.reader.frame(replaySeamFrame("done")));
   assert.equal(userInput.historyIndex, 1);
   assert.deepEqual(users().map((node) => node.dataset.messageId), ["69", "70"]);
+  assert.equal(elements.sessmeta.textContent, sid.slice(0, 8) + " · 2 user inputs · test-page");
   await h.dispose();
 });
 
@@ -6877,7 +7409,12 @@ for (const size of [4, 800]) test(`idle autosync applies an authoritative extern
   h.route("/sessions/s/confirm", () => h.reply({ running: false }));
   h.route("/sessions/s/history", ({ search }) => {
     const limit = Number(new URLSearchParams(search).get("limit"));
-    return { ...h.reply(messages.slice(-limit)), headers: { get: () => hasTotal ? String(messages.length) : null } };
+    return { ...h.reply(messages.slice(-limit)), headers: { get(name) {
+      if (!hasTotal) return null;
+      if (name === "x-history-total") return String(messages.length);
+      if (name === "x-history-user-input-count") return String(Math.ceil(messages.length / 2));
+      return null;
+    } } };
   });
   assert.equal(await c.pollConfirm(), false);
   await c.loadHistory();
@@ -6888,6 +7425,7 @@ for (const size of [4, 800]) test(`idle autosync applies an authoritative extern
   }
   const keys = [...c.historyKeys], prompt = h.root.querySelector(".msg.user");
   assert.equal(keys.length, size);
+  assert.equal(h.root._histUserInputs.count, size / 2);
   const before = h.reads("/sessions/s/history").length;
 
   const remaining = size === 4 ? 2 : size - 1;
@@ -6900,6 +7438,7 @@ for (const size of [4, 800]) test(`idle autosync applies an authoritative extern
   }
   await c.resumeSync(false, false);
   assert.equal(c.canonicalHistoryTotal, remaining);
+  assert.equal(h.root._histUserInputs.count, Math.ceil(remaining / 2));
   assert.deepEqual([...c.historyKeys], keys.slice(0, remaining));
   assert.ok(h.root.querySelector(".msg.user") === prompt, "the surviving prompt node remains mounted");
 
@@ -6907,6 +7446,7 @@ for (const size of [4, 800]) test(`idle autosync applies an authoritative extern
     messages.length = 0;
     await c.resumeSync(false, false);
     assert.equal(c.canonicalHistoryTotal, 0, "a reported zero is authoritative, not a missing total");
+    assert.equal(h.root._histUserInputs.count, 0);
     assert.deepEqual([...c.historyKeys], []);
     assert.equal(h.root.querySelector(".msg.user"), null);
   }
@@ -7224,11 +7764,13 @@ test("weak-network: cold info body timeout retries in ten seconds without holdin
   h.advance(1);
   await h.settle();
   assert.equal(infos, 2);
-  assert.match(h.info.textContent, /recovered metadata/);
+  assert.equal(h.info.textContent, "");
+  assert.match(h.info.title, /recovered metadata/);
   assert.ok(h.effects.includes("picks"));
   oldInfo.resolve({ model: "expired metadata" });
   await h.settle();
-  assert.match(h.info.textContent, /recovered metadata/);
+  assert.equal(h.info.textContent, "");
+  assert.match(h.info.title, /recovered metadata/);
   assert.equal(h.requests.length, 1);
   h.c.abortEvents();
 });
@@ -7401,7 +7943,76 @@ test("weak-network audit P3-3: info retry pauses hidden or offline and wakes pro
   h.fireEvent("visibilitychange");
   await h.settle();
   assert.equal(attempts, 3, "foregrounding also retries without waiting for the next timer");
-  assert.match(h.info.textContent, /recovered/);
+  assert.equal(h.info.textContent, "");
+  assert.match(h.info.title, /recovered/);
+  h.c.abortEvents();
+});
+
+test("the header badge reports today's tokens from /info and hides when unavailable", async () => {
+  const h = weakNetworkHarness();
+  const badge = { id: "todaytokens", hidden: true, textContent: "", title: "" };
+  const lookup = h.c.$;
+  h.c.$ = (id) => id === "todaytokens" ? badge : lookup(id);
+  h.route("/info", () => h.reply({
+    model: "fixture", agent: "build", reasoning_effort: "max",
+    today_tokens: { day: "2026-12-28", calls: 12, input_tokens: 1200, output_tokens: 345,
+      reasoning_tokens: 45, total_tokens: 1545, incomplete: false },
+  }));
+  await h.c.loadInfo();
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, "1.5K");
+  assert.match(badge.title, /2026-12-28/);
+  assert.match(badge.title, /总计 1,545 · 输入 1,200 · 输出 345 · 推理 45 · 调用 12 次/);
+  h.route("/info", () => h.reply({
+    model: "fixture",
+    today_tokens: { day: "2026-12-28", calls: 0, input_tokens: 0, output_tokens: 0,
+      reasoning_tokens: 0, total_tokens: 0, incomplete: false },
+  }));
+  await h.c.loadInfo();
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, "0");
+  h.route("/info", () => h.reply({ model: "fixture", today_tokens: null }));
+  await h.c.loadInfo();
+  assert.equal(badge.hidden, true, "an unavailable usage store hides the badge");
+  h.route("/info", () => h.reply({ model: "fixture" }));
+  await h.c.loadInfo();
+  assert.equal(badge.hidden, true, "an older server without today_tokens keeps the badge hidden");
+  h.c.abortEvents();
+});
+
+test("the today-token badge refreshes from the lightweight usage endpoint", async () => {
+  const h = weakNetworkHarness();
+  const badge = { id: "todaytokens", hidden: true, textContent: "", title: "" };
+  const lookup = h.c.$;
+  h.c.$ = (id) => id === "todaytokens" ? badge : lookup(id);
+  h.route("/info", () => h.reply({
+    model: "fixture",
+    today_tokens: { day: "2026-12-28", calls: 12, input_tokens: 1200, output_tokens: 345,
+      reasoning_tokens: 45, total_tokens: 1545, incomplete: false },
+  }));
+  await h.c.loadInfo();
+  assert.equal(badge.textContent, "1.5K");
+  let reads = 0;
+  h.route("/usage/today", () => {
+    reads += 1;
+    return h.reply({ day: "2026-12-28", calls: 20, input_tokens: 2_000_000, output_tokens: 500_000,
+      reasoning_tokens: 100_000, total_tokens: 2_600_000, incomplete: false });
+  });
+  h.elapse(60000); // The harness clock starts near zero; clear the initial throttle window.
+  await h.c.refreshTodayTokens(60000);
+  assert.equal(reads, 1);
+  assert.equal(badge.textContent, "2.6M");
+  assert.equal(h.reads("/usage/today")[0].cache, "no-store");
+  await h.c.refreshTodayTokens(60000);
+  assert.equal(reads, 1, "the throttle coalesces refresh ticks");
+  h.elapse(60000);
+  await h.c.refreshTodayTokens(60000);
+  assert.equal(reads, 2, "the throttle expires on the next window");
+  await h.c.refreshTodayTokens();
+  assert.equal(reads, 3, "an explicit refresh bypasses the throttle");
+  h.route("/usage/today", () => Promise.reject(new Error("offline")));
+  await h.c.refreshTodayTokens();
+  assert.equal(badge.textContent, "2.6M", "a failed read keeps the last shown total");
   h.c.abortEvents();
 });
 
@@ -9234,11 +9845,11 @@ for (const phone of [false, true]) {
         { role: "assistant", content: answer }, { role: "user", content: laterPrompt }];
       await c.loadHistory({ sessionId: "s", messages, histTotal: messages.length });
       assert.deepEqual(order(), [...prior, oldReasoning, prompt, answer, laterPrompt],
-        "history acknowledgment mounts the live output behind its own prompt and ahead of the later turn");
+        "canonical history places the output behind its own prompt and ahead of the later turn");
       assert.equal(entry.userInput.row.parentNode, null);
-      assert.equal(entry.box.dataset.canonicalIndex, undefined, "the live turn uses its input's position");
+      assert.equal(entry.box.parentNode, null, "the later prompt retires the original stream");
 
-      await h.finish(() => h.reader.frame(replaySeamFrame("done")));
+      await h.finish(() => {});
     } finally {
       releaseHistory(filledRows);
       c.abortEvents();

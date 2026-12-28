@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::ai::history::{
-    Message, StoredMessage, is_proxy_transcript_message, proxy_side_note_author,
-    read_proxy_delivery_prefix_id, read_stored_messages_by_ids_sqlite,
+    Message, StoredMessage, is_proxy_transcript_message, is_user_input_message,
+    proxy_side_note_author, read_proxy_delivery_prefix_id, read_stored_messages_by_ids_sqlite,
 };
 
 /// Server-side cap for history preview counts. The `questions` navigator
@@ -429,25 +429,19 @@ pub(crate) async fn read_history(
     }
     // `limit` requests returned above, so this is the whole history; the
     // header keeps the body shape (a bare message array) unchanged.
-    let total = messages.len();
     let rows = messages
         .iter()
         .map(serve_stored_history_message)
-        .collect::<Result<Vec<_>, _>>();
-    let mut resp = (
-        StatusCode::OK,
-        Json(rows.expect("serializing canonical history cannot fail")),
-    )
-        .into_response();
-    resp.headers_mut().insert(
-        "x-history-total",
-        axum::http::HeaderValue::from_str(&total.to_string())
-            .unwrap_or(axum::http::HeaderValue::from_static("0")),
-    );
-    resp
+        .collect::<Result<Vec<_>, _>>()
+        .expect("serializing canonical history cannot fail");
+    let user_input_count = messages
+        .iter()
+        .filter(|stored| is_user_input_message(&stored.message))
+        .count();
+    transcript_response(rows, messages.len(), user_input_count)
 }
 
-/// Serve the last `limit` rows with the full canonical count. With
+/// Serve the last `limit` rows with both full-history counts. With
 /// `meta=transcript`, an out-of-window latest prompt is prepended with its
 /// explicit canonical index so the remaining rows still form a contiguous tail.
 fn serve_history_tail(
@@ -489,11 +483,20 @@ fn serve_history_tail(
     if let Some(index) = prompt_index {
         rows[0]["canonical_index"] = serde_json::json!(index);
     }
+    transcript_response(rows, tail.total, tail.user_input_count)
+}
+
+fn transcript_response(
+    rows: Vec<serde_json::Value>,
+    total: usize,
+    user_input_count: usize,
+) -> axum::response::Response {
     let mut resp = (StatusCode::OK, Json(rows)).into_response();
+    resp.headers_mut()
+        .insert("x-history-total", axum::http::HeaderValue::from(total));
     resp.headers_mut().insert(
-        "x-history-total",
-        axum::http::HeaderValue::from_str(&tail.total.to_string())
-            .unwrap_or(axum::http::HeaderValue::from_static("0")),
+        "x-history-user-input-count",
+        axum::http::HeaderValue::from(user_input_count),
     );
     resp
 }

@@ -1,0 +1,21 @@
+{
+  "key": "kimi-k3.2-flash-volcano",
+  "name": "kimi-k3.2-flash",
+  "endpoint": "https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions",
+  "api_key_config_key": "volcano.api_key",
+  "quality_tier": "strong",
+  "platform": "volcano",
+  "adapter": "compatible",
+  "is_vl": true,
+  "search_enabled": false,
+  "tools_default_enabled": true,
+  "enable_thinking": true,
+  "supported_reasoning_efforts": ["low", "high", "max"],
+  "default_reasoning_effort": "max",
+  "reasoning_effort_wire": "top_level",
+  "reasoning_content_replay": true,
+  "subagent_priority": 80,
+  "context_window_tokens": 1048576,
+  "max_output_tokens": 1048576,
+  "_comment": "Volcano Ark coding-plan model (https://ark.cn-beijing.volces.com/api/coding/v3): Kimi K3.2 Flash (id kimi-k3.2-flash). The model card lists a 1049K-token context window and a 1024K-token max output (both 1048576 tokens), with image/video multimodal input. Reasoning is graded through top-level reasoning_effort tiers low/high/max (default max) with interleaved reasoning_content replay enabled. The output cap equals the context window; the driver clamps the request cap to leave room for the prompt and its safety margin."
+}

@@ -263,7 +263,8 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   // Team backend choices wrap to fit the available width.
   // Group headers draw a divider when they follow another list row.
   // Inline code uses a borderless fill.
-  assert.equal(Buffer.byteLength(css), 124683);
+  // The header carries the secondary-weight today-token badge.
+  assert.equal(Buffer.byteLength(css), 124853);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "d03edc9acc608defcf98837cea20160353f01e7a36af571b7392f6256e561a88");
+    "618475e71a591dec5a5887cc36fdcc082007ef9674db4ddabb4a5faf34e492e3");
 });

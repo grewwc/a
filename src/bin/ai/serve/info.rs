@@ -420,6 +420,33 @@ pub(crate) struct ServerInfo {
     efforts: Vec<&'static str>,
     reply_reference_version: u8,
     features: ServerFeatures,
+    /// `null` when the token usage store is unavailable.
+    today_tokens: Option<TodayUsage>,
+}
+
+/// Local-calendar-day token usage across all sessions, shown in the header.
+#[derive(Debug, Serialize)]
+pub(crate) struct TodayUsage {
+    day: String,
+    calls: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    reasoning_tokens: u64,
+    total_tokens: u64,
+    incomplete: bool,
+}
+
+fn today_usage_totals() -> Option<TodayUsage> {
+    let usage = crate::ai::tools::storage::token_usage_store::query_today()?;
+    Some(TodayUsage {
+        day: usage.day,
+        calls: usage.calls,
+        input_tokens: usage.input,
+        output_tokens: usage.output,
+        reasoning_tokens: usage.reasoning,
+        total_tokens: usage.total,
+        incomplete: usage.incomplete,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -479,7 +506,11 @@ pub(crate) async fn server_info(
         .iter()
         .map(|manifest| manifest.name.clone())
         .collect();
-    (
+    let today_tokens = tokio::task::spawn_blocking(today_usage_totals)
+        .await
+        .ok()
+        .flatten();
+    let mut response = (
         StatusCode::OK,
         Json(ServerInfo {
             model_label: super::models::model_display_label(&model),
@@ -498,9 +529,43 @@ pub(crate) async fn server_info(
                 changes_commit: cfg!(unix),
                 changes_sync: cfg!(unix),
             },
+            today_tokens,
         }),
     )
-        .into_response()
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// `GET /usage/today`: local-calendar-day token usage across all sessions.
+/// The header badge polls this lightweight endpoint while the page is open.
+pub(crate) async fn today_usage(
+    State(state): State<ServeState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&state, &headers) {
+        return e.into_response();
+    }
+    let usage = tokio::task::spawn_blocking(today_usage_totals)
+        .await
+        .ok()
+        .flatten();
+    let mut response = match usage {
+        Some(usage) => Json(usage).into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "token usage store unavailable"})),
+        )
+            .into_response(),
+    };
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 /// `GET /subagent-models`: selectable names from the requested backend.

@@ -1196,11 +1196,12 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // The proxy status takes the phone summary's place and wraps beside the mode button.
 // Team backend columns fit the width available on both form factors.
 // Inline code keeps its fill with no border.
+// The header token-usage badge shares the secondary metadata weight and size.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "ddc18265cffe1dcc92128e41ede46ffa007088300ebd34f70f31787e651a73d8",
+    "e2372e0ba5b8279c8307d3d7633659dcd8f1f33efa9ed756287bbbecccfd1198",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -1210,7 +1211,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "ddc18265cffe1dcc92128e41ede46ffa007088300ebd34f70f31787e651a73d8",
+    "e2372e0ba5b8279c8307d3d7633659dcd8f1f33efa9ed756287bbbecccfd1198",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1516,9 +1517,10 @@ test("desktop pastel, math, plan/task cards and warm side-note metadata pin ever
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    // Includes sidebar group dividers, phone user cards, warm side-note metadata,
-    // proxy activity and footer, Team backend columns, and borderless inline code.
-    "c767b3612f40d47d2a3fc45f8c6b510833ce46aca5d85bdcd12b2d45dfafac6b",
+    // Includes the header token-usage badge, sidebar group dividers, phone user
+    // cards, warm side-note metadata, proxy activity and footer, Team backend
+    // columns, and borderless inline code.
+    "2e8c70a51a3416288a471777e881f70e89eaf788212a33a18ddba9253dcd8a60",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

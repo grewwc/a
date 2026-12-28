@@ -1737,7 +1737,7 @@ function wireSessionPages(h, { realSessionBar = false } = {}) {
       between("// Global rows and temporary group pages", "let sessionCreationPending"),
       between("function orderedSessionGroups(", "function currentSessionGroupId("),
       between("function sessionGroupTemporaryKey(", "function sessionCreationGroupId("),
-      between("function renderSessionBar(", "async function toggleSessionArchive("),
+      between("function renderSessionBar(", "async function unarchiveSession("),
       between("async function openHiddenActiveSession(", "function openSelectedSessionRename("),
       between("function selectSessionListItem(", "// Swap one drawer row title"),
       between("function resetSessionSearch(", "function setSessionSearch("),

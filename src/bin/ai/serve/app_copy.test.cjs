@@ -184,6 +184,7 @@ function streamHarness(options) {
     box, sid: "s", sessionId: "s", sendBase: "", liveEntry, turns: new Map([["s", liveEntry]]),
     turnRunningPid: 0, endedTurnPid: 0,
     finished: false, turnError: false, finishFollow: false, confirmPollSeq: 0, stopStaleFollow() {},
+    refreshHistoryUserInputCount() {},
   });
   vm.runInContext(between("function handleReplayEvent(", "function showEventWarning("), h.context);
   // Declarations and live view of the page's sendMessage body. The slice ends

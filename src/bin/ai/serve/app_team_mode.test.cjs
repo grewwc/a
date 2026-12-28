@@ -179,12 +179,13 @@ function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, config
     formatElapsed: () => "0s", replyPaintDelay: () => 0, renderMarkdown: (s) => s,
     parseBlock: () => ({ kind: "done", payload: "" }),
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
-    loadInfo: async () => {}, loadSessions: async () => {},
+    loadInfo: async () => {}, loadSessions: async () => {}, renderSessionBar() {},
     fetch: async (url, opts = {}) => {
       const request = { url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : undefined };
       requests.push(request);
       const { pathname } = new URL(url);
       if (pathname === "/sessions") return createSession ? createSession(request) : response({ id: "fresh" });
+      if (pathname.endsWith("/history")) return { ...response([]), headers: new Headers() };
       if (pathname === "/info" && infoGet) return infoGet(request);
       if (pathname === "/subagent-models") return subagentModels ? subagentModels(request) : response({ models: ["worker-model", "other-model"] });
       if (pathname === "/commands") return response(commands);
@@ -238,6 +239,7 @@ function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, config
   vm.runInContext(existingFunction("function isRemoteTurn()", "// The one send/stop button"), context);
   vm.runInContext(existingFunction("const RATE_STORAGE =", "function addFold("), context);
   vm.runInContext(existingFunction("function setAnswerRate(", "// Only completed answer bubbles"), context);
+  vm.runInContext(existingFunction("// BEGIN history retry", "const HISTORY_RETRY_DELAYS_MS"), context);
   if (script.includes("function createSseFramer()")) {
     vm.runInContext(existingFunction("function createSseFramer()", "// `/cd` changes"), context);
   }
@@ -1355,7 +1357,7 @@ for (const phone of [true, false]) test("Codex settings use the session turn str
     await h.context.send();
     await settle();
     assert.deepEqual(h.requests.map(({ method, url }) => [method, new URL(url).pathname]), [
-      ["POST", "/sessions/alpha/turns/stream"], ["GET", "/sessions/alpha/config"],
+      ["POST", "/sessions/alpha/turns/stream"], ["GET", "/sessions/alpha/history"], ["GET", "/sessions/alpha/config"],
     ]);
     assert.equal(h.turns()[0].body.prompt, command);
     assert.deepEqual(plain(h.state().choice), { mode, backend: "codex", model });
@@ -1490,7 +1492,7 @@ test("a bare Codex selection leaves the old daemon's TraeCLI model intact", asyn
   await h.context.send();
   await settle();
   assert.deepEqual(h.requests.map(({ method, url }) => [method, new URL(url).pathname]), [
-    ["POST", "/sessions/alpha/turns/stream"], ["GET", "/sessions/alpha/config"],
+    ["POST", "/sessions/alpha/turns/stream"], ["GET", "/sessions/alpha/history"], ["GET", "/sessions/alpha/config"],
   ]);
   assert.deepEqual(h.turns().map((request) => request.body.prompt), [command]);
   assert.equal(h.configs.get("alpha").subagent_model, TRAECLI.subagent_model);

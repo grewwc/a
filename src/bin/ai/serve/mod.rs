@@ -2571,6 +2571,7 @@ pub(in crate::ai) async fn run_serve(
         .route("/a-serve-v1.15.1.apk", get(serve_android_apk))
         .route(&apk_download_route, get(serve_android_apk))
         .route("/info", get(server_info))
+        .route("/usage/today", get(today_usage))
         .route("/subagent-models", get(subagent_models))
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/session-group-activity", get(list_session_group_activity))

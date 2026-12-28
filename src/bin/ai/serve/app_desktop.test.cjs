@@ -343,8 +343,9 @@ test("desktop double-click opens the shared session action sheet without marking
   assert.equal(h.elements.sessionactionmark, undefined);
   assert.equal(h.elements.sessionactionfork, undefined);
   assert.deepEqual(h.elements.sessionactionspanel.querySelectorAll("button").filter((button) => !button.hidden).map((button) => button.textContent),
-    ["复制会话 ID", "Archive", "Move to group…", "Rename...", "删除会话", "取消"]);
-  assert.equal(h.document.activeElement, h.elements.sessionactionarchive);
+    ["复制会话 ID", "Move to group…", "Rename...", "删除会话", "取消"]);
+  assert.equal(h.elements.sessionactionarchive.hidden, true);
+  assert.equal(h.document.activeElement, h.elements.sessionactiongroup);
   assert.equal(h.historyLoads(), 1, "the first click selects, the second must not select twice");
   h.dispatch(h.document.activeElement, "keydown", { key: "Escape" });
   assert.equal(h.elements.sessionactions.hidden, true);
@@ -379,7 +380,7 @@ test("desktop right-click opens the shared sheet without switching sessions", as
   assert.equal(h.elements.sessionactionstitle.textContent, "Target session");
   assert.equal(h.elements.sessionactionfork, undefined);
   assert.deepEqual(h.elements.sessionactionspanel.querySelectorAll("button").filter((button) => !button.hidden).map((button) => button.textContent),
-    ["复制会话 ID", "Archive", "Move to group…", "Rename...", "删除会话", "取消"]);
+    ["复制会话 ID", "Move to group…", "Rename...", "删除会话", "取消"]);
   await menu.done;
   assert.equal(h.context.sessionId, "open-session");
   assert.equal(h.historyLoads(), 0);
@@ -591,11 +592,11 @@ for (const extra of [{ key: "F10", shiftKey: true }, { key: "ContextMenu" }]) te
   assert.deepEqual(h.requests, []);
 });
 
-test("desktop Tab includes the id copy, Archive, Move and Rename, wraps in both directions, and Cancel or scrim returns focus", () => {
+test("desktop Tab includes the id copy, Move and Rename, wraps in both directions, and Cancel or scrim returns focus", () => {
   for (const cancel of ["sessionactioncancel", "sessionactionsscrim"]) {
     const h = harness(), title = h.title();
     h.open();
-    for (const id of ["sessionactiongroup", "sessionactionrename", "sessionactiondelete", "sessionactioncancel", "sessionactioncopy", "sessionactionarchive"]) {
+    for (const id of ["sessionactionrename", "sessionactiondelete", "sessionactioncancel", "sessionactioncopy", "sessionactiongroup"]) {
       h.dispatch(h.document.activeElement, "keydown", { key: "Tab" });
       assert.equal(h.document.activeElement, h.elements[id]);
     }
@@ -838,8 +839,9 @@ test("phone drafts continue to restore from storage and the phone hold keeps the
   h.dispatch(h.row(), "pointerup", touch);
   assert.equal(h.elements.sessionactions.hidden, false);
   assert.equal(h.elements.sessionactionfork, undefined);
-  h.dispatch(h.document.activeElement, "keydown", { key: "Tab" });
   assert.equal(h.document.activeElement, h.elements.sessionactiongroup);
+  h.dispatch(h.document.activeElement, "keydown", { key: "Tab" });
+  assert.equal(h.document.activeElement, h.elements.sessionactionrename);
   h.dispatch(h.document.activeElement, "keydown", { key: "Escape" });
   assert.equal(h.document.activeElement, star);
 });
@@ -857,10 +859,12 @@ for (const phone of [true, false]) test((phone ? "phone" : "desktop") + " sessio
   assert.equal(h.context.isPhoneLayout(), phone);
   const summary = "Investigate mobile session title readability and " + "a_long_unbroken_title_".repeat(8);
   Object.assign(h.context.lastItems[0], { summary, marked: true, size_bytes: 12800000 });
-  h.context.lastMsgCount = 123456;
+  h.elements.msgs._histUserInputs = {
+    sessionId: h.context.sessionId, connection: h.context.currentSessionConnection(), count: 123456,
+  };
   h.context.renderSessionBar();
   assert.equal(h.elements.sesstitle.textContent, "★ " + summary);
-  assert.equal(h.elements.sessmeta.textContent, "open-ses · 12500 KB · 123456 msgs · test-page");
+  assert.equal(h.elements.sessmeta.textContent, "open-ses · 123456 user inputs · test-page");
   assert.equal(h.elements.sesscwd.textContent, "📁 /srv/open-session");
   assert.equal(h.elements.sesscwd.title, "当前路径: /srv/open-session");
   assert.equal(h.elements.sesscwd.hidden, false);
@@ -921,12 +925,14 @@ test("a repaint keeps the session meta text the user holds selected", () => {
   const anchor = { held: true };
   h.elements.sessmeta.contains = (node) => node === anchor;
   h.context.window.getSelection = () => ({ isCollapsed: false, anchorNode: anchor, focusNode: anchor });
-  h.context.lastMsgCount = 99;
+  h.elements.msgs._histUserInputs = {
+    sessionId: h.context.sessionId, connection: h.context.currentSessionConnection(), count: 99,
+  };
   h.context.renderSessionBar();
   assert.equal(h.elements.sessmeta.textContent, held, "a held selection keeps the text it is anchored in");
   h.context.window.getSelection = () => ({ isCollapsed: true, anchorNode: anchor, focusNode: anchor });
   h.context.renderSessionBar();
-  assert.match(h.elements.sessmeta.textContent, /99 msgs/);
+  assert.equal(h.elements.sessmeta.textContent, "open-ses · 99 user inputs · test-page");
 });
 
 test("the mobile cwd wraps without ellipsis and scrolls only vertically", () => {
@@ -1242,6 +1248,46 @@ function sessionFoldHarness(width, savedFolds) {
     },
   };
 }
+
+test("session header shows full user inputs across the desktop history window and selected sessions", async () => {
+  const h = sessionFoldHarness(1280), c = h.context, fetch = c.fetch;
+  const tail = Array.from({ length: 801 }, (_, i) => ({ role: "assistant", content: "Answer " + i, message_id: i + 900 }));
+  let targetRows = [], targetCount = "0";
+  c.fetch = async (url, options) => {
+    const request = new URL(url);
+    if (request.pathname === "/sessions/open-session/history") {
+      assert.equal(request.searchParams.get("limit"), "801");
+      return response(tail, 200, { "x-history-total": "1700", "x-history-user-input-count": "810" });
+    }
+    if (request.pathname === "/sessions/forked-session/history") {
+      return response(targetRows, 200, { "x-history-total": "1", "x-history-user-input-count": "1" });
+    }
+    if (request.pathname === "/sessions/target-session/history") {
+      return response(targetRows, 200, { "x-history-total": String(targetRows.length), "x-history-user-input-count": targetCount });
+    }
+    return fetch(url, options);
+  };
+  await c.loadHistory();
+  assert.equal(c.lastMsgCount, 800);
+  assert.equal(h.elements.sessmeta.textContent, "open-ses · 810 user inputs · test-page");
+
+  const selecting = h.selectHistory("target-session");
+  assert.equal(h.elements.sessmeta.textContent, "target-s · test-page");
+  await selecting;
+  assert.equal(h.elements.sessmeta.textContent, "target-s · 0 user inputs · test-page");
+
+  targetRows = [{ role: "user", content: "One question", message_id: 1 }];
+  targetCount = "1";
+  await c.loadHistory();
+  assert.equal(h.elements.sessmeta.textContent, "target-s · 1 user input · test-page");
+  for (const count of [null, "-1", "invalid"]) {
+    targetCount = count;
+    await c.loadHistory();
+    assert.equal(h.elements.sessmeta.textContent, "target-s · test-page");
+  }
+  await c.forkSession("target-session");
+  assert.equal(h.elements.sessmeta.textContent, "forked-s · 1 user input · test-page");
+});
 
 test("completed execution groups add vertical breathing room without changing the shared gutter on both layouts", () => {
   for (const phone of [false, true]) {

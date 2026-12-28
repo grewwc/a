@@ -6264,6 +6264,85 @@ async fn history_tail_limit_matches_full_read_tail_and_total() {
 }
 
 #[tokio::test]
+async fn history_user_input_count_covers_full_history_outside_the_transcript_window() {
+    use crate::ai::history::{
+        Message, ProxyInputImage, append_history_messages, append_proxy_input,
+        proxy_side_note_delivery_message, runtime_synthetic_user_message,
+    };
+    use axum::{
+        extract::{Path, Query, State},
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+    };
+
+    let state = lifecycle_test_state();
+    let id = "input-count";
+    let store = SessionStore::new(&state.history_file);
+    store.ensure_root_dir().unwrap();
+    let path = store.session_history_file(id);
+    let mut image_only = Message::text("user", "");
+    image_only.content = serde_json::json!([
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,U0VDUkVU"}},
+    ]);
+    let inputs_and_notes = [
+        Message::text("user", "native prompt"),
+        image_only,
+        runtime_synthetic_user_message(serde_json::json!("runtime follow-up")),
+        runtime_synthetic_user_message(serde_json::json!(
+            "[side-note from=alice ts=1700000000] Live guidance (side-note) from alice: keep going"
+        )),
+        proxy_side_note_delivery_message("proxy side note".into(), "alice", "delivery-id"),
+        Message::text("system", "system prompt"),
+        Message::text("tool", "tool result"),
+    ];
+    append_history_messages(&path, &inputs_and_notes).unwrap();
+    append_proxy_input(&path, "proxy prompt".into(), &[]).unwrap();
+    let proxy_image_id = append_proxy_input(
+        &path,
+        String::new(),
+        &[ProxyInputImage {
+            name: "upload.png".into(),
+            asset: "images/upload.png".into(),
+        }],
+    )
+    .unwrap();
+    append_history_messages(&path, &vec![Message::text("assistant", "answer"); 802]).unwrap();
+
+    for (session, limit, meta, total, inputs, rows) in [
+        (id, None, None, "811", "4", 811),
+        (id, Some(801), None, "811", "4", 801),
+        (id, Some(801), Some("transcript"), "811", "4", 802),
+        (id, Some(0), Some("transcript"), "811", "4", 0),
+        ("empty", Some(0), Some("transcript"), "0", "0", 0),
+        ("empty", None, None, "0", "0", 0),
+    ] {
+        let mut query = history_view_query(limit, None, None);
+        query.meta = meta.map(str::to_string);
+        let response = super::read_history(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(session.to_owned()),
+            Query(query),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-history-total"], total);
+        assert_eq!(response.headers()["x-history-user-input-count"], inputs);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.len(), rows);
+        if limit == Some(801) && meta == Some("transcript") {
+            assert_eq!(body[0]["message_id"], proxy_image_id);
+            assert_eq!(body[0]["canonical_index"], 8);
+        }
+    }
+    std::fs::remove_dir_all(state.history_file.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
 async fn history_tail_transcript_includes_only_the_latest_off_window_prompt() {
     use axum::http::StatusCode;
 
@@ -7159,6 +7238,62 @@ async fn server_info_reports_runtime_labels() {
     );
     assert_eq!(info["agent"], "build");
     assert!(!info["version"].as_str().unwrap_or_default().is_empty());
+    let today = info
+        .get("today_tokens")
+        .and_then(|value| value.as_object())
+        .expect("missing today_tokens");
+    let day = today.get("day").and_then(|value| value.as_str()).unwrap_or_default();
+    assert_eq!(
+        (day.len(), day.as_bytes().get(4), day.as_bytes().get(7)),
+        (10, Some(&b'-'), Some(&b'-')),
+        "today_tokens.day must be a local calendar date: {day}"
+    );
+    for key in [
+        "calls",
+        "input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "total_tokens",
+    ] {
+        assert!(
+            today.get(key).and_then(|value| value.as_u64()).is_some(),
+            "today_tokens.{key} must be a number"
+        );
+    }
+    assert!(
+        today.get("incomplete").and_then(|value| value.as_bool()).is_some(),
+        "today_tokens.incomplete must be a bool"
+    );
+}
+
+#[tokio::test]
+async fn today_usage_reports_local_day_totals() {
+    use axum::{
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+    };
+    let resp = super::today_usage(State(lifecycle_test_state()), HeaderMap::new())
+        .await
+        .into_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    let usage: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    let day = usage["day"].as_str().expect("day");
+    assert_eq!(day.len(), 10, "local calendar day: {day}");
+    for key in [
+        "calls",
+        "input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "total_tokens",
+    ] {
+        assert!(usage[key].as_u64().is_some(), "missing numeric {key}");
+    }
+    assert!(usage["incomplete"].as_bool().is_some());
 }
 
 #[test]

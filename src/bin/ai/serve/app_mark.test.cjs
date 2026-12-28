@@ -184,6 +184,12 @@ function harness({ phone = false, sid = "open-session", items = sessions(), cach
         target.marked = request.body.marked;
         return response({ marked: target.marked });
       }
+      if (request.path.endsWith("/archive")) {
+        const target = serverItems.find((s) => request.path === "/sessions/" + s.id + "/archive");
+        assert.ok(target, "unexpected archive target");
+        target.archived = request.body.archived;
+        return response({ id: target.id, archived: target.archived });
+      }
       if (request.method === "DELETE") {
         const index = serverItems.findIndex((s) => request.path === "/sessions/" + s.id);
         assert.ok(index >= 0, "unexpected delete target");
@@ -699,13 +705,18 @@ test("desktop, mouse and row controls do not open the phone action sheet", () =>
 for (const phone of [false, true]) test((phone ? "phone" : "desktop") + " title and row clicks select the session without marking", async () => {
   for (const titleClick of [true, false]) {
     const h = harness({ phone });
+    h.elements.msgs._histUserInputs = {
+      sessionId: h.context.sessionId, connection: h.context.currentSessionConnection(), count: 5,
+    };
+    h.context.renderSessionBar();
+    assert.equal(h.elements.sessmeta.textContent, "open-ses · 5 user inputs · test-page");
     const click = h.dispatch(titleClick ? h.row().querySelector("span") : h.row(), "click");
     assert.equal(click.event.stopped, titleClick);
     assert.equal(h.context.sessionId, "target-session");
     assert.equal(h.row().classList.contains("cur"), true, "selection is highlighted before any fetch completes");
     assert.equal(h.row("open-session").classList.contains("cur"), false);
     assert.equal(h.elements.sesstitle.textContent, "Target session");
-    assert.doesNotMatch(h.elements.sessmeta.textContent, /5 msgs/);
+    assert.equal(h.elements.sessmeta.textContent, "target-s · test-page");
     await click.done;
     assert.deepEqual(h.switches, ["target-session"]);
     assert.equal(h.historyLoads(), 1);
@@ -968,8 +979,8 @@ test("a failed session refresh keeps the last good list and appends its error", 
 test("sheet keyboard focus cycles through its actions and Escape restores the star focus", () => {
   const h = harness({ phone: true }), star = h.row().querySelector(".mk");
   h.hold();
-  assert.equal(h.document.activeElement, h.elements.sessionactionarchive);
-  for (const id of ["sessionactiongroup", "sessionactionrename", "sessionactiondelete", "sessionactioncancel", "sessionactioncopy", "sessionactionarchive"]) {
+  assert.equal(h.document.activeElement, h.elements.sessionactiongroup);
+  for (const id of ["sessionactionrename", "sessionactiondelete", "sessionactioncancel", "sessionactioncopy", "sessionactiongroup"]) {
     const key = h.dispatch(h.document.activeElement, "keydown", { key: "Tab" });
     assert.equal(key.event.prevented, true);
     assert.equal(h.document.activeElement, h.elements[id]);
@@ -981,6 +992,26 @@ test("sheet keyboard focus cycles through its actions and Escape restores the st
   assert.equal(h.document.activeElement, star);
   assert.deepEqual(h.requests, []);
   assert.deepEqual(h.switches, []);
+});
+
+test("active sessions offer no archive action while archived sessions restore with Unarchive", async () => {
+  const active = { id: "active-session", summary: "Active session", archived: false, marked: false, size_bytes: 1024 };
+  const archived = { id: "archived-session", summary: "Archived session", archived: true, marked: false, size_bytes: 1024 };
+  const h = harness({ items: [active, archived] });
+  await h.dispatch(h.elements.sessarchived, "click").done;
+  await h.dispatch(h.row(archived.id).querySelector(".session-menu"), "click").done;
+  assert.equal(h.elements.sessionactionarchive.hidden, false);
+  assert.equal(h.elements.sessionactionarchive.textContent, "Unarchive");
+  assert.equal(h.document.activeElement, h.elements.sessionactionarchive);
+  await h.dispatch(h.elements.sessionactionarchive, "click").done;
+  const request = h.requests.find((item) => item.path === "/sessions/archived-session/archive");
+  assert.equal(request.method, "POST");
+  assert.deepEqual(request.body, { archived: false });
+  assert.equal(h.row(archived.id), undefined);
+  await h.dispatch(h.elements.sessactive, "click").done;
+  h.dispatch(h.row(active.id).querySelector(".session-menu"), "click");
+  assert.equal(h.elements.sessionactionarchive.hidden, true);
+  assert.equal(h.document.activeElement, h.elements.sessionactiongroup);
 });
 
 test("leaving the phone layout closes the action sheet", () => {
@@ -1347,8 +1378,9 @@ for (const phone of [false, true]) test("session menu opens actions with one pre
   assert.equal(click.event.stopped, true);
   assert.equal(h.elements.sessionactions.hidden, false);
   assert.equal(h.elements.sessionactionstitle.textContent, "Target session");
-  assert.equal(h.document.activeElement, h.elements.sessionactionarchive);
-  for (const id of ["sessionactionarchive", "sessionactiongroup", "sessionactiondelete"]) assert.equal(h.elements[id].hidden, false);
+  assert.equal(h.document.activeElement, h.elements.sessionactiongroup);
+  assert.equal(h.elements.sessionactionarchive.hidden, true);
+  for (const id of ["sessionactiongroup", "sessionactiondelete"]) assert.equal(h.elements[id].hidden, false);
   await h.dispatch(h.elements.sessionactioncancel, "click").done;
   assert.equal(h.document.activeElement, menu);
   assert.deepEqual(h.switches, []);
