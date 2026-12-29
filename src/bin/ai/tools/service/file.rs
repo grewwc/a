@@ -321,6 +321,7 @@ fn execute_read_file_with_assets(
     };
     store.validate_read_access().map_err(|e| e.to_string())?;
     store.ensure_exists().map_err(|e| e.to_string())?;
+    crate::ai::tools::storage::read_evidence::discard(store.path());
     if crate::ai::files::is_image_path(file_path) {
         return Ok(image_read_redirect_message(file_path));
     }
@@ -409,6 +410,9 @@ to read the last line.]"
     // and reusing `end` would make the continuation offset skip unshown lines (silent data loss).
     let shown_end = start + excerpt.shown_lines;
     let size_capped = shown_end < end || excerpt.truncated_mid_line;
+    let complete_lines = excerpt
+        .shown_lines
+        .saturating_sub(usize::from(excerpt.truncated_mid_line));
     let rendered = append_truncation_notice(
         excerpt.text,
         start,
@@ -419,6 +423,20 @@ to read the last line.]"
         excerpt.next_char_offset,
         max_chars,
     );
+    if char_offset == 0
+        && alias_path.is_none()
+        && !is_read_file_overflow_artifact(store.path())
+        && !should_strip_rendered_line_number_layer(store.path())
+    {
+        crate::ai::tools::storage::read_evidence::record(
+            store.path(),
+            args,
+            &content,
+            start,
+            complete_lines,
+            &rendered,
+        );
+    }
     Ok(rendered)
 }
 

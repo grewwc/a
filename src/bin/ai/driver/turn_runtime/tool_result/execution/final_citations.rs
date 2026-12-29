@@ -68,9 +68,9 @@ pub(in crate::ai::driver::turn_runtime) fn final_citation_warning(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ai::driver::turn_runtime) struct FinalCitation {
     pub(super) text: String,
-    path: String,
-    start_line: u64,
-    end_line: u64,
+    pub(super) path: String,
+    pub(super) start_line: u64,
+    pub(super) end_line: u64,
 }
 
 /// Byte ranges of fenced code blocks (``` or ~~~) in `text`, used by the citation

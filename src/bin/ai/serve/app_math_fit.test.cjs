@@ -1,6 +1,5 @@
 // Run with: node --test src/bin/ai/serve/app_math_fit.test.cjs
-// Synthetic layout metrics guard renderer mutations; the browser evidence is
-// recorded separately with the actual KaTeX DOM, app CSS and installed fonts.
+// Synthetic layout metrics guard renderer mutations, not browser font rendering.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -20,6 +19,8 @@ function harness({ viewport = 375, intrinsicWidth = 420, display = true, observe
   function element(tag = "span") {
     return {
       tag, style: {}, attrs: {}, children: [], parentNode: null, textContent: "", className: "",
+      get innerHTML() { return this.textContent; },
+      set innerHTML(value) { this.textContent = value; },
       setAttribute(name, value) { this.attrs[name] = String(value); },
       getAttribute(name) { return this.attrs[name] ?? null; },
       removeAttribute(name) { delete this.attrs[name]; },
@@ -96,15 +97,17 @@ function harness({ viewport = 375, intrinsicWidth = 420, display = true, observe
   };
 }
 
-test("reported short formula at 440 CSS pixels retains paragraph sizing without a hint", () => {
+test("reported short formula at 440 CSS pixels uses readable CSS sizing without fitting or a hint", () => {
   const h = harness({ viewport: 440, intrinsicWidth: 382 });
-  // Chromium with the app CSS and KaTeX 0.19: default 1.21em yields 377/382.
+  // Synthetic overflow must not cause the renderer to shrink the equation.
   h.setWidth(377);
   h.render();
   assert.equal(h.node.style.fontSize || "", "", "a short equation must not acquire a fitted font size");
   assert.equal(h.hints().length, 0, "a short equation must not acquire an extra hint row");
-  assert.match(html, /\.msg\.md \.math \.katex \{ font-size:1em; line-height:inherit; \}/,
-    "KaTeX must use the surrounding paragraph size rather than its default 1.21em");
+  assert.match(html, /\.msg\.md \.math \.katex \{ font-size:1\.08em; line-height:inherit; \}/,
+    "inline math must be slightly larger than surrounding prose");
+  assert.match(html, /\.msg\.md \.math\.display \.katex \{ font-size:1\.18em; \}/,
+    "display math must enlarge scripts without scaling the wrapper");
 });
 
 test("375px display formula preserves its size and exposes the complete tail by scrolling", () => {
@@ -240,15 +243,16 @@ for (const viewport of [375, 414, 440, 880, 1280]) {
   }
 }
 
-test("formula overflow and paragraph typography apply across every theme", () => {
+test("formula overflow and readable inline/display sizing apply across every theme", () => {
   assert.match(html, /\.msg\.md \.math \{ max-width:100%; overflow-x:auto; word-break:normal; \}/);
-  assert.match(html, /\.msg\.md \.math \.katex \{ font-size:1em; line-height:inherit; \}/);
+  assert.match(html, /\.msg\.md \.math \.katex \{ font-size:1\.08em; line-height:inherit; \}/);
+  assert.match(html, /\.msg\.md \.math\.display \.katex \{ font-size:1\.18em; \}/);
   assert.match(html, /\.msg\.md \.math\.display:has\(\.vlist\) \{ padding-block:\.5em; \}/,
     "multiline fractions need space for glyphs beyond their strut without changing plain formulas");
   assert.doesNotMatch(script, /fitDisplayMath|queueMathLayout|watchMathLayout|math-scroll-hint/);
 });
 
-test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and desktop themes", () => {
+test("CSS snapshot pins readable inline/display math, plan/task cards and mobile and desktop themes", () => {
   const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   // The snapshot also carries the session id's selection exception inside the
   // otherwise non-selectable bar, and the finished-turn footer's quiet
@@ -265,7 +269,7 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   // Inline code uses a borderless fill.
   // The header carries the secondary-weight today-token badge.
   // Proxy phase labels use muted metadata typography. Side-note actions wrap on narrow screens.
-  assert.equal(Buffer.byteLength(css), 125308);
+  assert.equal(Buffer.byteLength(css), 125362);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "530ee676a0006094d6b6a58795d6cfbe9cabb90705e34d7a63f5649a5e0e2cc5");
+    "1551ab2e1a97a3718a11e43723d28f000fbd1472881e9c18a05deb236bc23fbf");
 });

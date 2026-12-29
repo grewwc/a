@@ -716,6 +716,52 @@ fn read_file_is_forced_to_sequential_path() {
 }
 
 #[test]
+fn read_file_path_alias_records_canonical_read_evidence() {
+    let (_guard, _kernel, _root) = setup_tool_kernel();
+    let dir = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let path = dir.join(format!("read-file-alias-{}.txt", uuid::Uuid::new_v4()));
+    fs::write(&path, "first\nsecond\n").unwrap();
+    let app = crate::ai::middleware::test_util::test_app();
+    let shared_mcp = std::sync::Arc::new(std::sync::Mutex::new(McpClient::new()));
+    let context = crate::ai::driver::runtime_ctx::DriverContext::new(
+        app,
+        shared_mcp.clone(),
+        std::sync::Arc::new(Vec::new()),
+        std::sync::Arc::new(Vec::new()),
+    );
+    let call = tool_call_with_args(
+        "read_file",
+        &json!({"path": path.to_str().unwrap()}).to_string(),
+    );
+    let result = crate::ai::driver::runtime_ctx::DRIVER_CTX.sync_scope(context.clone(), || {
+        execute_tool_calls(
+            "sess-read-alias",
+            &McpClient::new(),
+            &shared_mcp,
+            &[call],
+            None,
+            None,
+        )
+        .unwrap()
+    });
+    assert_eq!(result.tool_results.len(), 1);
+    assert!(
+        !result.tool_results[0].content.starts_with("Error"),
+        "{}",
+        result.tool_results[0].content
+    );
+    let snapshots = context.read_evidence.lock().unwrap().snapshots();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].path, path);
+    let canonical_args = json!({"file_path": path.to_str().unwrap()}).to_string();
+    assert_eq!(
+        snapshots[0].arguments_digest,
+        crate::ai::tools::storage::read_evidence::text_digest(&canonical_args)
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn parallel_batch_stops_at_serial_grounding_tool() {
     let mcp = McpClient::new();
     let calls = vec![tool_call("read_file"), tool_call("knowledge_search")];

@@ -17,6 +17,7 @@ pub(crate) mod memory_store;
 pub(crate) mod mutation_log;
 pub(crate) mod overflow_cache;
 pub(crate) mod rag_store;
+pub(crate) mod read_evidence;
 pub(crate) mod read_registry;
 pub(crate) mod temp_registry;
 pub(crate) mod text_utils;

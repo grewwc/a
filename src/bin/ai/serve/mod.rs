@@ -1300,6 +1300,8 @@ pub(super) enum ServeLiveEvent {
     RequestError(String),
     /// Display-only text emitted by an explicitly handled local command.
     CommandOutput(String),
+    /// Reader-backed notice that never becomes an assistant message.
+    RuntimeNotice(String),
     /// A proxy activity row carrying its input ID and step index.
     ProxyActivity(String),
     /// Canonical row marking a new proxy side-note round.
@@ -1355,6 +1357,7 @@ enum ServeJsonKind {
     SubagentProgress,
     RequestError,
     CommandOutput,
+    RuntimeNotice,
     ProxyActivity,
 }
 
@@ -1457,6 +1460,7 @@ impl ServeFrameDecoder {
             ServeJsonKind::SubagentProgress => ServeLiveEvent::SubagentProgress(pending.text),
             ServeJsonKind::RequestError => ServeLiveEvent::RequestError(pending.text),
             ServeJsonKind::CommandOutput => ServeLiveEvent::CommandOutput(pending.text),
+            ServeJsonKind::RuntimeNotice => ServeLiveEvent::RuntimeNotice(pending.text),
             ServeJsonKind::ProxyActivity => ServeLiveEvent::ProxyActivity(pending.text),
         })
     }
@@ -1481,6 +1485,7 @@ impl ServeFrameDecoder {
             "subagent_progress" => ServeJsonKind::SubagentProgress,
             "request_error" => ServeJsonKind::RequestError,
             "command_output" => ServeJsonKind::CommandOutput,
+            "runtime_notice" => ServeJsonKind::RuntimeNotice,
             "proxy_activity" => ServeJsonKind::ProxyActivity,
             _ => return,
         };
@@ -1538,6 +1543,7 @@ impl ServeFrameDecoder {
                 || kind == background::ServeLiveKind::CompressionDone as u8
                 || kind == background::ServeLiveKind::RequestError as u8
                 || kind == background::ServeLiveKind::CommandOutput as u8
+                || kind == background::ServeLiveKind::RuntimeNotice as u8
                 || kind == background::ServeLiveKind::ProxyActivity as u8
                 || kind == background::ServeLiveKind::ProxyDelta as u8
                 || kind == background::ServeLiveKind::ProxySideNote as u8
@@ -1709,6 +1715,9 @@ impl ServeFrameDecoder {
                 k if k == background::ServeLiveKind::CommandOutput as u8 => {
                     Some(ServeLiveEvent::CommandOutput(payload))
                 }
+                k if k == background::ServeLiveKind::RuntimeNotice as u8 => {
+                    Some(ServeLiveEvent::RuntimeNotice(payload))
+                }
                 k if k == background::ServeLiveKind::ProxyActivity as u8 => {
                     Some(ServeLiveEvent::ProxyActivity(payload))
                 }
@@ -1848,6 +1857,10 @@ fn live_event(event: ServeLiveEvent) -> Option<ServeSse> {
         )),
         ServeLiveEvent::CommandOutput(text) => Some(ServeSse::new(
             "command_output",
+            serde_json::json!({"text": text}).to_string(),
+        )),
+        ServeLiveEvent::RuntimeNotice(text) => Some(ServeSse::new(
+            "runtime_notice",
             serde_json::json!({"text": text}).to_string(),
         )),
         ServeLiveEvent::ProxyActivity(payload) => Some(ServeSse::new("command_output", payload)),

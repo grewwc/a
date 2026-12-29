@@ -757,6 +757,8 @@ pub(crate) enum ServeLiveKind {
     ProxyDelta = 31,
     /// The turn's first real user message was committed to canonical history.
     InputCommitted = 32,
+    /// Display-only runtime evidence notice, separate from model prose and history.
+    RuntimeNotice = 33,
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -978,6 +980,7 @@ pub(crate) fn serve_json_frames(kind: ServeLiveKind, text: &str) -> Vec<(ServeLi
         ServeLiveKind::SubagentProgress => "subagent_progress",
         ServeLiveKind::RequestError => "request_error",
         ServeLiveKind::CommandOutput => "command_output",
+        ServeLiveKind::RuntimeNotice => "runtime_notice",
         ServeLiveKind::ProxyActivity => "proxy_activity",
         _ => panic!(
             "only tool, subagent progress, request error, command output, and proxy activity JSON events support chunking"

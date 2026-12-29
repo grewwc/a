@@ -1063,6 +1063,7 @@ function loadChat(h) {
     foldOpenByKey: new Map(),
   });
   for (const [start, end] of [
+    ["let mathLoading =", "function markdownIndentWidth("],
     ["function textOf(", "const PHONE_LAYOUT_QUERY"],
     ["function addMsg(", "// Assistant replies render as markdown"],
     ["function historyRowsOf(", "// A session the server reports as running"],

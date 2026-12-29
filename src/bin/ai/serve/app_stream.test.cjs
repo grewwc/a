@@ -1377,6 +1377,25 @@ test("live command output renders plain rows and suppresses only its empty trail
   assert.match(empty.reply(), /\(empty reply\)/, "a genuinely empty model response keeps its placeholder");
 });
 
+for (const replay of [false, true]) {
+  test(`${replay ? "replay" : "live"} citation drift notice stays separate from accepted prose`, () => {
+    const h = replay ? replayHarness() : streamHarness();
+    const box = replay ? h.view.box : h.box;
+    const text = "[Runtime notice] source.rs:1 differs; not a verdict. <b>plain text</b>";
+    h.emit("replace", { text: "accepted answer" });
+    h.emit("runtime_notice", { text });
+    h.emit("runtime_notice", { text: 42 });
+    const rows = box.querySelectorAll(".live-runtime-notice");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].textContent, text);
+    assert.equal(rows[0].innerHTML, "", "notice content is never interpreted as markup");
+    assert.equal(rows[0].classList.contains("err"), false, "content drift is not an answer error");
+    const answers = Array.from(box.querySelectorAll(".msg.asst.md"));
+    assert.ok(answers.some((row) => row.innerHTML === "accepted answer"));
+    assert.ok(answers.every((row) => !row.innerHTML.includes("Runtime notice")));
+  });
+}
+
 test("replay command output renders escaped multiline text and ignores kindless stdout", () => {
   const h = replayHarness();
   const text = "/discuss status\n房间 <b>alpha</b>\n状态: 完成";
@@ -6546,8 +6565,7 @@ for (const scenario of ["superseded at the bottom", "superseded while reading", 
 
 for (const following of [false, true]) test(`auto-follow respects reader intent during first math typesetting (following=${following})`, async () => {
   const h = optimisticHistoryHarness(), { c, root } = h, scroll = transcriptScroll(h);
-  const from = script.indexOf("let mathLoading =");
-  vm.runInContext(script.slice(from, script.indexOf("function markdownIndentWidth(", from)), c);
+  assert.equal(typeof c.decorateMath, "function", "the shared chat harness loads the real math renderer");
   await h.load(scrollHistory);
   const math = h.document.createElement("span");
   math.dataset.tex = "x";

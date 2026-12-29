@@ -56,6 +56,7 @@ pub(super) use crate::ai::driver::print::{
 pub(super) use crate::ai::theme::RESET;
 
 mod audit_evidence;
+mod citation_drift;
 mod completion_gate;
 mod critical_premises;
 mod evidence_ledger;
@@ -72,6 +73,7 @@ mod prepare;
 mod rejection;
 mod round;
 
+pub(in crate::ai::driver::turn_runtime) use citation_drift::citation_drift_notice;
 pub(in crate::ai::driver::turn_runtime) use completion_gate::{
     completion_evidence_state, completion_tool_result_succeeded,
     tool_call_is_successful_mutation_candidate,

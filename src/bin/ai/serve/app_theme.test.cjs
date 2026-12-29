@@ -1182,7 +1182,7 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // Pin shared and phone CSS, including the compact mobile spacing and the
 // user/queued-note footer matching the existing assistant footer declarations.
 // The snapshot includes the shared attachment summary and the intentional
-// paragraph-sized KaTeX rule with automatic overflow on both axes, plus the
+// enlarged inline/display KaTeX rules with automatic overflow on both axes, plus the
 // warm side-note metadata color, token-based plan/task cards, and the
 // opaque sidebar running badges and rails, compact Manage groups rows, and
 // dividers above group headers that follow another list row.
@@ -1204,7 +1204,7 @@ test("desktop contrast rules preserve the current shared and mobile CSS bytes", 
   assert.equal(ruleValues(phoneApplicable, ".proxy-message-phase").color, "var(--dim)");
   assert.equal(ruleValues(phoneApplicable, "#sidequeuelist .side-note-actions")["flex-wrap"], "wrap");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "917bf06ad39a42717c116bbe4ec5f6ddb3a9c454889b968862662fcf005a3d0d",
+    "ef12101b51116eb7ced59e88f9bdb4a9d1a82e21dc9658a2422753ab5b9e6c34",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -1214,7 +1214,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "917bf06ad39a42717c116bbe4ec5f6ddb3a9c454889b968862662fcf005a3d0d",
+    "ef12101b51116eb7ced59e88f9bdb4a9d1a82e21dc9658a2422753ab5b9e6c34",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1522,8 +1522,8 @@ test("desktop pastel, math, plan/task cards and warm side-note metadata pin ever
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
     // Includes the header token-usage badge, sidebar group dividers, phone user
     // cards, warm side-note metadata, proxy activity and footer, Team backend
-    // columns, borderless inline code, and the shared phase and queue action styles.
-    "ec3550d0e60e3cf7ee97e747a1ba77baeae2835be35f4984b9fe22fb97de11ff",
+    // columns, borderless inline code, shared phase/queue actions and enlarged math.
+    "3c3b53f2d9f98421a0f996d36fa82b6b35597a5602091ac916c9eeb9bd2dbe86",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

@@ -376,7 +376,7 @@ fn normalize_for_validation(tool_name: &str, args: &Value, schema: &Value) -> Va
 /// Canonicalize the real args after the gate accepts them, preserving the same
 /// precedence as validation: an explicit canonical value wins and the alias key
 /// is removed.
-fn canonicalize_builtin_args(tool_name: &str, args: &mut Value) {
+pub(in crate::ai::driver) fn canonicalize_builtin_args(tool_name: &str, args: &mut Value) {
     let Some(object) = args.as_object_mut() else {
         return;
     };

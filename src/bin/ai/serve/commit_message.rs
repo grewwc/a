@@ -806,6 +806,28 @@ impl Drop for RunningChild {
     }
 }
 
+fn commit_message_command(
+    exe: &std::path::Path,
+    session: &str,
+    model: &str,
+    agent: &str,
+    prompt: &str,
+) -> Command {
+    let mut command = Command::new(exe);
+    command.args([
+        "--session",
+        session,
+        "--model",
+        model,
+        "--agent",
+        agent,
+        "--reasoning-effort",
+        "low",
+        prompt,
+    ]);
+    command
+}
+
 fn start_child(
     prompt: &str,
     agent: &str,
@@ -831,36 +853,25 @@ fn start_child(
         .map_err(|_| CommitMessageError::SpawnFailed)?;
     let session = TemporarySession::new().map_err(|_| CommitMessageError::SpawnFailed)?;
     let live_fifo = super::setup_live_fifo(&session.id);
-    let mut cmd = Command::new(exe);
     // A normal turn in a private session. Small staged diffs use the tool-free
     // `pure` agent with the diff inline; large ones use the `commit` agent,
     // which pins read-only `execute_command` so the model reads the diff
     // through the runtime's normal tool-result path.
-    cmd.args([
-        "--session",
-        &session.id,
-        "--model",
-        model,
-        "--agent",
-        agent,
-        "--reasoning-effort",
-        "off",
-        prompt,
-    ])
-    .current_dir(directory)
-    .env("CONFIGW_PATH", config_file)
-    .env(background::SERVE_CHILD_ENV, "1")
-    .env(
-        SERVE_SESSION_HISTORY_ENV,
-        session.directory.join(HISTORY_FILE),
-    )
-    .env_remove(background::SERVE_CONFIRM_ENV)
-    .env_remove(background::SERVE_NATIVE_ENV)
-    .env_remove(SERVE_TITLE_SEED_ENV)
-    .env_remove(SERVE_TITLE_SESSION_ENV)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
+    let mut cmd = commit_message_command(&exe, &session.id, model, agent, prompt);
+    cmd.current_dir(directory)
+        .env("CONFIGW_PATH", config_file)
+        .env(background::SERVE_CHILD_ENV, "1")
+        .env(
+            SERVE_SESSION_HISTORY_ENV,
+            session.directory.join(HISTORY_FILE),
+        )
+        .env_remove(background::SERVE_CONFIRM_ENV)
+        .env_remove(background::SERVE_NATIVE_ENV)
+        .env_remove(SERVE_TITLE_SEED_ENV)
+        .env_remove(SERVE_TITLE_SESSION_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     if let Some(fifo) = live_fifo.as_ref() {
         cmd.env(background::SERVE_LIVE_FIFO_ENV, &fifo.path)
             .env(background::SERVE_LIVE_DELTA_ENV, "1");
@@ -1002,6 +1013,37 @@ mod tests {
         assert!(PROMPT.contains("Conventional Commit"));
         assert!(PROMPT.contains("staged"));
         assert!(!PROMPT.contains("diff"), "{PROMPT}");
+    }
+
+    #[test]
+    fn commit_message_command_overrides_reasoning_for_every_model_and_agent() {
+        use std::ffi::OsStr;
+
+        let exe = std::path::Path::new("/usr/bin/a");
+        let models = crate::ai::model_names::all();
+        assert!(!models.is_empty());
+        for model in models {
+            for agent in [AGENT_INLINE, AGENT_TOOL] {
+                let model = model.key.as_str();
+                let command = commit_message_command(exe, "test-session", model, agent, PROMPT);
+                assert_eq!(command.get_program(), exe.as_os_str());
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    [
+                        "--session",
+                        "test-session",
+                        "--model",
+                        model,
+                        "--agent",
+                        agent,
+                        "--reasoning-effort",
+                        "low",
+                        PROMPT,
+                    ]
+                    .map(OsStr::new),
+                );
+            }
+        }
     }
 
     #[test]

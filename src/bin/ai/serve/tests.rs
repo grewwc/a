@@ -101,6 +101,34 @@ fn command_output_live_frames_preserve_multiline_utf8_text() {
     }
 }
 
+#[test]
+fn runtime_notice_live_frames_stay_separate_from_answer_text() {
+    use crate::ai::background::{ServeLiveKind, serve_json_frames};
+
+    let text = "[Runtime notice] source.rs:1 differs from the recorded snapshot; not a verdict.";
+    let frames = serve_json_frames(ServeLiveKind::RuntimeNotice, text);
+    let wire = frames
+        .iter()
+        .flat_map(|(kind, payload)| test_frame(*kind, payload.as_bytes()))
+        .collect::<Vec<_>>();
+    let mut decoder = ServeFrameDecoder::default();
+    let events = wire
+        .chunks(83)
+        .flat_map(|chunk| decoder.push(chunk))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        events,
+        vec![ServeLiveEvent::RuntimeNotice(text.to_string())]
+    );
+    assert!(decoder.finish().is_empty());
+
+    let sse = live_event(ServeLiveEvent::RuntimeNotice(text.to_string()))
+        .expect("runtime notices have a Web UI event");
+    assert_eq!(sse.kind, "runtime_notice");
+    let payload: serde_json::Value = serde_json::from_str(&sse.data).unwrap();
+    assert_eq!(payload["text"].as_str(), Some(text));
+}
+
 #[tokio::test]
 async fn request_error_history_recovers_display_detail_without_changing_body() {
     let state = lifecycle_test_state();

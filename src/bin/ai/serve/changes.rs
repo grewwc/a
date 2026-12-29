@@ -3360,7 +3360,7 @@ fn read_branches(
     let output = git.run(
         git.in_directory(&layout.root_directory).args([
             "for-each-ref",
-            "--format=%(refname:short)%00%(committerdate:unix)",
+            "--format=%(refname:short)%00%(committerdate:unix)%00%(worktreepath)%00",
             "refs/heads",
         ]),
         LIST_LIMIT,
@@ -3370,11 +3370,21 @@ fn read_branches(
     }
     let mut branches = Vec::new();
     let mut truncated = output.data.capped;
-    for line in output.data.bytes.split(|byte| *byte == b'\n') {
-        let Some(separator) = line.iter().rposition(|byte| *byte == 0) else {
-            continue;
+    // Worktree occupancy belongs to Git's ref metadata, not the subset of
+    // worktrees whose inventories could be read within this session's scope.
+    // NUL-delimited fields preserve paths containing newlines.
+    let mut fields = output.data.bytes.split_inclusive(|byte| *byte == 0);
+    while let (Some(name), Some(updated_at), Some(worktree)) =
+        (fields.next(), fields.next(), fields.next())
+    {
+        let (Some(name), Some(updated_at), Some(worktree)) = (
+            name.strip_suffix(b"\0"),
+            updated_at.strip_suffix(b"\0"),
+            worktree.strip_suffix(b"\0"),
+        ) else {
+            break;
         };
-        let name = String::from_utf8_lossy(&line[..separator]);
+        let name = String::from_utf8_lossy(name);
         let name = name.trim();
         if name.is_empty() {
             continue;
@@ -3388,9 +3398,10 @@ fn read_branches(
             .find(|row| row.branch.as_deref() == Some(name));
         branches.push(BranchRow {
             name: name.to_string(),
-            worktree: checked_out.map(|row| row.scope.path.clone()),
+            worktree: (!worktree.is_empty())
+                .then(|| String::from_utf8_lossy(worktree).into_owned()),
             current: checked_out.is_some_and(|row| row.scope.current),
-            updated_at: std::str::from_utf8(&line[separator + 1..])
+            updated_at: std::str::from_utf8(updated_at)
                 .ok()
                 .and_then(|timestamp| timestamp.trim().parse().ok())
                 .unwrap_or(0),
@@ -4843,21 +4854,21 @@ fn write_switch(
         layout.verify_root()
     };
     verify_scope()?;
-    let mut check = git.in_directory(&layout.root_directory);
+    let mut check = layout.live_root_command(git);
     check.args(["check-ref-format", "--branch", branch.as_str()]);
     let checked = git.run(&mut check, PROBE_LIMIT)?;
     if checked.code() != Some(0) {
         return Err(Failure::BranchNotFound);
     }
     let refname = format!("refs/heads/{branch}");
-    let mut exists = git.in_directory(&layout.root_directory);
+    let mut exists = layout.live_root_command(git);
     exists.args(["show-ref", "--verify", refname.as_str()]);
     let exists = git.run(&mut exists, PROBE_LIMIT)?;
     if exists.code() != Some(0) {
         return Err(Failure::BranchNotFound);
     }
     verify_scope()?;
-    let mut switch = git.in_directory(&layout.root_directory);
+    let mut switch = layout.live_root_command(git);
     switch.args([
         "-c",
         "core.hooksPath=/dev/null",
@@ -4865,12 +4876,14 @@ fn write_switch(
         "--no-guess",
         branch.as_str(),
     ]);
-    let switched = git.run(&mut switch, LIST_LIMIT)?;
+    let switched = git.run_write(&mut switch, |error| {
+        Failure::BranchSwitchFailed(format!("could not start Git: {error}"))
+    })?;
     if switched.code() != Some(0) {
         return Err(Failure::BranchSwitchFailed(sync_error("switch", &switched)));
     }
     verify_scope()?;
-    let mut head = git.in_directory(&layout.root_directory);
+    let mut head = layout.live_root_command(git);
     head.args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
     let head = git.run(&mut head, PROBE_LIMIT)?;
     if head.code() != Some(0) || head.data.text().map(str::trim) != Some(branch.as_str()) {

@@ -935,6 +935,15 @@ pub(super) async fn finalize_turn(
             turn_messages,
             persisted_turn_messages,
         );
+        // Evidence notices are user-only: neither the accepted body nor any history
+        // row, observer input, subagent payload, or later request receives them.
+        let citation_notice = if request_error_detail.is_none()
+            && crate::ai::driver::runtime_ctx::terminal_output_enabled()
+        {
+            super::tool_result::citation_drift_notice(app, final_assistant_text, turn_messages)
+        } else {
+            None
+        };
         // History owns the diagnostic before replay can replace the live row.
         if let Some(detail) = request_error_detail {
             crate::ai::background::publish_serve_json_frame(
@@ -967,6 +976,12 @@ pub(super) async fn finalize_turn(
                 editor.set_alternate_screen_tail(&visible_text);
             }
         }
+        if !crate::ai::background::serve_live_streaming()
+            && let Some(notice) = citation_notice.as_deref()
+        {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{notice}");
+        }
         if crate::ai::background::serve_live_streaming()
             && crate::ai::driver::runtime_ctx::terminal_output_enabled()
         {
@@ -977,6 +992,12 @@ pub(super) async fn finalize_turn(
                     .map(|text| crate::ai::request::strip_digest_blocks(&text))
                     .unwrap_or_default();
             crate::ai::background::publish_committed_serve_output(&visible_text);
+            if let Some(notice) = citation_notice.as_deref() {
+                crate::ai::background::publish_serve_json_frame(
+                    crate::ai::background::ServeLiveKind::RuntimeNotice,
+                    notice,
+                );
+            }
             // The accepted body is final; end the user-visible turn here rather
             // than at child exit. Compression and title generation below are
             // silent bookkeeping and can take minutes, during which the client

@@ -8,6 +8,7 @@ use axum::{
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
 use serde_json::Value;
+use std::os::unix::fs::PermissionsExt;
 
 use crate::ai::serve::{SessionCwd, SessionTitleOrigin, run_session_cd, server_info};
 
@@ -216,6 +217,22 @@ impl Fixture {
                 "/sessions/one/changes/sync",
                 true,
                 Some(serde_json::json!({ "revision": revision })),
+            )
+            .await;
+        (status, body)
+    }
+
+    async fn switch_branch(&self, inventory: &Value, branch: &str) -> (StatusCode, Value) {
+        let (status, body, _) = self
+            .request(
+                "POST",
+                "/sessions/one/changes/branch",
+                true,
+                Some(serde_json::json!({
+                    "scope": inventory["scope"]["id"],
+                    "revision": inventory["revision"],
+                    "branch": branch,
+                })),
             )
             .await;
         (status, body)
@@ -6321,4 +6338,185 @@ async fn changes_branch_lists_and_switches_local_branches() {
     assert_eq!(body["branch"], "feature");
     let head = Fixture::git_at(&fixture.repo, &[], &["symbolic-ref", "--short", "HEAD"]);
     assert_eq!(String::from_utf8_lossy(&head).trim(), "feature");
+}
+
+#[tokio::test]
+async fn changes_branch_switches_detached_head_from_a_subdirectory_without_hooks() {
+    let fixture = Fixture::new();
+    fixture.file("src/note.txt", "base\n");
+    let base = fixture.commit_named("initial");
+    fixture.git(&["switch", "-c", "feature/nested"]);
+    fixture.file("src/note.txt", "feature\n");
+    let target = fixture.commit_named("feature");
+    fixture.git(&["switch", "--detach", &base]);
+    let marker = fixture.repo.join("hook-ran");
+    let hook = fixture.repo.join(".git/hooks/post-checkout");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.session("one", fixture.repo.join("src"));
+
+    let (status, inventory, _) = fixture.get("/sessions/one/changes", true).await;
+    assert_eq!(status, StatusCode::OK, "{inventory}");
+    let (status, body) = fixture.switch_branch(&inventory, "feature/nested").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["branch"], "feature/nested");
+    assert_eq!(fixture.oid("HEAD"), target);
+    assert_eq!(
+        fs::read(fixture.repo.join("src/note.txt")).unwrap(),
+        b"feature\n"
+    );
+    assert!(!marker.exists(), "checkout hooks must remain disabled");
+}
+
+#[tokio::test]
+async fn changes_branch_catalog_marks_worktrees_outside_visible_scopes_as_occupied() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "base\n");
+    fixture.commit_named("initial");
+    let linked = fixture.worktree(fixture.scratch.0.join("outside\nworktree"));
+    Fixture::git_at(&linked, &[], &["switch", "-c", "occupied"]);
+    fixture.git(&["branch", "free"]);
+    fixture.session("one", fixture.repo.clone());
+
+    let (status, catalog, _) = fixture.get("/sessions/one/changes/scopes", true).await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    assert_eq!(catalog["scopes"].as_array().unwrap().len(), 1, "{catalog}");
+    let branches = catalog["branches"].as_array().unwrap();
+    let occupied = branches
+        .iter()
+        .find(|branch| branch["name"] == "occupied")
+        .unwrap();
+    assert_eq!(occupied["worktree"], linked.to_str().unwrap(), "{catalog}");
+    assert_eq!(occupied["current"], false, "{catalog}");
+    let free = branches
+        .iter()
+        .find(|branch| branch["name"] == "free")
+        .unwrap();
+    assert!(free["worktree"].is_null(), "{catalog}");
+}
+
+#[tokio::test]
+async fn changes_branch_switches_only_the_selected_linked_worktree() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "base\n");
+    let base = fixture.commit_named("initial");
+    fixture.git(&["branch", "feature"]);
+    let linked = fixture.worktree(fixture.repo.join(".worktrees/linked"));
+    fixture.file("note.txt", "main edit\n");
+    fixture.session("one", fixture.repo.clone());
+    let scope = worktree_scope_id(&linked);
+    let (status, inventory, _) = fixture
+        .get(&format!("/sessions/one/changes?scope={scope}"), true)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{inventory}");
+    let main_branch = Fixture::git_at(&fixture.repo, &[], &["symbolic-ref", "HEAD"]);
+    let index = fs::read(fixture.repo.join(".git/index")).unwrap();
+
+    let (status, body) = fixture.switch_branch(&inventory, "feature").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["branch"], "feature");
+    assert_eq!(
+        Fixture::git_at(&linked, &[], &["symbolic-ref", "--short", "HEAD"]),
+        b"feature\n"
+    );
+    assert_eq!(
+        Fixture::git_at(&fixture.repo, &[], &["symbolic-ref", "HEAD"]),
+        main_branch
+    );
+    assert_eq!(fixture.oid("HEAD"), base);
+    assert_eq!(
+        fs::read(fixture.repo.join("note.txt")).unwrap(),
+        b"main edit\n"
+    );
+    assert_eq!(fs::read(fixture.repo.join(".git/index")).unwrap(), index);
+}
+
+#[tokio::test]
+async fn changes_branch_reports_git_128_for_an_occupied_branch() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "base\n");
+    let base = fixture.commit_named("initial");
+    let linked = fixture.worktree(fixture.repo.join(".worktrees/linked"));
+    Fixture::git_at(&linked, &[], &["switch", "-c", "occupied"]);
+    fixture.git(&["switch", "--detach", &base]);
+    fixture.session("one", fixture.repo.clone());
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let index = fs::read(fixture.repo.join(".git/index")).unwrap();
+
+    let (status, body) = fixture.switch_branch(&inventory, "occupied").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "branch_switch_failed");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("Git exit 128"), "{body}");
+    assert!(
+        error.contains("occupied"),
+        "Git's branch detail was lost: {body}"
+    );
+    assert!(
+        error.contains(linked.to_str().unwrap()),
+        "Git's worktree detail was lost: {body}"
+    );
+    assert_eq!(fixture.oid("HEAD"), base);
+    assert_eq!(fs::read(fixture.repo.join(".git/index")).unwrap(), index);
+    assert_eq!(fs::read(fixture.repo.join("note.txt")).unwrap(), b"base\n");
+}
+
+#[tokio::test]
+async fn changes_branch_preserves_tracked_and_untracked_files_when_switch_is_blocked() {
+    for path in ["note.txt", "new.txt"] {
+        let fixture = Fixture::new();
+        fixture.file("note.txt", "base\n");
+        let base = fixture.commit_named("initial");
+        fixture.git(&["switch", "-c", "feature"]);
+        fixture.file("note.txt", "feature\n");
+        fixture.file("new.txt", "feature file\n");
+        fixture.commit_named("feature");
+        fixture.git(&["switch", "--detach", &base]);
+        fixture.file(path, "local edit\n");
+        fixture.session("one", fixture.repo.clone());
+        let inventory = fixture.get("/sessions/one/changes", true).await.1;
+        let index = fs::read(fixture.repo.join(".git/index")).unwrap();
+
+        let (status, body) = fixture.switch_branch(&inventory, "feature").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "branch_switch_failed");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("overwritten by checkout"), "{body}");
+        assert!(error.contains(path), "Git's file detail was lost: {body}");
+        assert_eq!(fixture.oid("HEAD"), base);
+        assert_eq!(fs::read(fixture.repo.join(path)).unwrap(), b"local edit\n");
+        assert_eq!(fs::read(fixture.repo.join(".git/index")).unwrap(), index);
+    }
+}
+
+#[tokio::test]
+async fn changes_branch_rejects_stale_revision_missing_branch_and_unauthenticated_writes() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "base\n");
+    let base = fixture.commit_named("initial");
+    fixture.git(&["branch", "feature"]);
+    fixture.session("one", fixture.repo.clone());
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture.switch_branch(&inventory, "missing").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "branch_not_found");
+    let (status, body, _) = fixture
+        .request(
+            "POST",
+            "/sessions/one/changes/branch",
+            false,
+            Some(serde_json::json!({ "revision": inventory["revision"], "branch": "feature" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    fixture.file("note.txt", "local edit\n");
+    let (status, body) = fixture.switch_branch(&inventory, "feature").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "changes_stale");
+    assert_eq!(fixture.oid("HEAD"), base);
+    assert_eq!(
+        fs::read(fixture.repo.join("note.txt")).unwrap(),
+        b"local edit\n"
+    );
 }

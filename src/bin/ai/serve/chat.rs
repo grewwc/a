@@ -3161,6 +3161,7 @@ fn render_turn_stream_to_with_width(
                 | "confirm_request"
                 | "replace"
                 | "command_output"
+                | "runtime_notice"
                 | "proxy_side_note"
                 | "subagent_progress"
                 | "compression_start"
@@ -3295,7 +3296,7 @@ fn render_turn_stream_to_with_width(
                     out,
                 );
             }
-            "command_output" | "proxy_side_note" => {
+            "command_output" | "runtime_notice" | "proxy_side_note" => {
                 hide_answer_pending_status(&mut answer_pending_drawn, &mut line_open, tty, out);
                 if tty {
                     let _ = markdown.flush_pending_to(out);
@@ -6070,6 +6071,27 @@ mod tests {
         assert_eq!(out, "first line\n第二行🙂\n");
         assert_eq!(out.matches("first line").count(), 1);
         assert!(!out.contains("command_output"));
+    }
+
+    #[test]
+    fn citation_drift_sse_notice_does_not_replace_or_duplicate_answer() {
+        let body = concat!(
+            "event: replace\ndata: {\"text\":\"accepted answer\"}\n\n",
+            "event: runtime_notice\ndata: {\"text\":\"[Runtime notice] content differs, not an answer verdict\"}\n\n",
+            "event: done\ndata: \n\n",
+        );
+        for tty in [false, true] {
+            let resp = reqwest::blocking::get(serve_body_once(body)).expect("get canned SSE");
+            let mut buf = Vec::new();
+            render_turn_stream_to(resp, &mut buf, tty).expect("render");
+            let out = String::from_utf8(buf).expect("utf8");
+            assert!(out.contains("accepted answer"));
+            if !tty {
+                assert_eq!(out.matches("accepted answer").count(), 1);
+            }
+            assert_eq!(out.matches("[Runtime notice]").count(), 1);
+            assert!(!out.contains("runtime_notice"));
+        }
     }
 
     #[test]

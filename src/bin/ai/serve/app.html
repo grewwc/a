@@ -11,6 +11,8 @@
 <link rel="manifest" href="/app.webmanifest">
 <link rel="icon" href="/app-icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/app-icon-192.png" sizes="192x192">
+<link rel="preload" as="style" href="https://cdn.jsdelivr.net/npm/katex@0.19.0/dist/katex.min.css" crossorigin="anonymous" integrity="sha384-3rdsX6e5mueWyoweR9NIVmtEsUkokpBT/0ALqKKIBMr9j4qhHkaIkAcGgsE6uVlp" referrerpolicy="no-referrer">
+<link rel="preload" as="script" href="https://cdn.jsdelivr.net/npm/katex@0.19.0/dist/katex.min.js" crossorigin="anonymous" integrity="sha384-QFFtAGzvvj+bfgCGxXJlNZZR1nXEZgvG8tDLCCY1F19xl20WlfTYgguB4VcNdxYk" referrerpolicy="no-referrer">
 <title>a serve</title>
 <script id="theme-boot">
 /* Apply the stored theme before the first paint. The toggle itself lives in
@@ -1048,8 +1050,9 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
 .msg.md .math { max-width:100%; overflow-x:auto; word-break:normal; }
 .msg.md .math.display { display:block; margin:8px 0; padding:4px 0; }
 .msg.md .math.inline { display:inline-block; vertical-align:middle; }
-/* Match paragraph metrics instead of KaTeX's default 1.21em enlargement. */
-.msg.md .math .katex { font-size:1em; line-height:inherit; }
+/* Enlarge small scripts without changing KaTeX's internal glyph metrics. */
+.msg.md .math .katex { font-size:1.08em; line-height:inherit; }
+.msg.md .math.display .katex { font-size:1.18em; }
 /* KaTeX vertical lists extend glyphs beyond their measured strut height. */
 .msg.md .math.display:has(.vlist) { padding-block:.5em; }
 .msg.md .math .katex-display { margin:0; text-align:left; }
@@ -7187,9 +7190,23 @@ function protectMath(src) {
   };
 }
 
-// Load only for mathematical replies. A failed/slow CDN leaves readable source
-// and must not block the chat, retry on every stream paint, or retain old roots.
+// Activate preloaded resources for mathematical replies. A failed/slow CDN
+// leaves readable source without blocking the chat or retaining old roots.
 let mathLoading = null, mathReady = false;
+const MAX_MATH_CACHE_ENTRIES = 256, MAX_MATH_CACHE_CHARS = 2 * 1024 * 1024;
+const mathRenderCache = new Map();
+let mathRenderCacheChars = 0;
+function cacheMathRender(key, html) {
+  const size = key.length + (html === null ? 0 : html.length);
+  if (size > MAX_MATH_CACHE_CHARS) return;
+  while (mathRenderCache.size >= MAX_MATH_CACHE_ENTRIES || mathRenderCacheChars + size > MAX_MATH_CACHE_CHARS) {
+    const [oldKey, oldHtml] = mathRenderCache.entries().next().value;
+    mathRenderCache.delete(oldKey);
+    mathRenderCacheChars -= oldKey.length + (oldHtml === null ? 0 : oldHtml.length);
+  }
+  mathRenderCache.set(key, html);
+  mathRenderCacheChars += size;
+}
 function decorateMath(root) {
   if (!root.querySelector(".math[data-tex]")) return;
   if (mathReady) { typesetMath(root); return; }
@@ -7219,13 +7236,22 @@ function decorateMath(root) {
 }
 function typesetMath(root) {
   for (const node of root.querySelectorAll(".math[data-tex]")) {
-    const raw = node.textContent;
-    try {
-      window.katex.render(node.dataset.tex, node, {
-        displayMode: node.classList.contains("display"),
-        throwOnError: true, trust: false, strict: "ignore", maxExpand: 1000, maxSize: 20,
-      });
-    } catch (_) { node.textContent = raw; }
+    const tex = node.dataset.tex, displayMode = node.classList.contains("display");
+    const key = JSON.stringify([displayMode, tex]);
+    if (mathRenderCache.has(key)) {
+      const html = mathRenderCache.get(key);
+      mathRenderCache.delete(key);
+      mathRenderCache.set(key, html);
+      if (html !== null) node.innerHTML = html;
+    } else {
+      const raw = node.textContent;
+      try {
+        window.katex.render(tex, node, {
+          displayMode, throwOnError: true, trust: false, strict: "ignore", maxExpand: 1000, maxSize: 20,
+        });
+        cacheMathRender(key, node.innerHTML);
+      } catch (_) { node.textContent = raw; cacheMathRender(key, null); }
+    }
     delete node.dataset.tex;
   }
 }
@@ -20258,7 +20284,10 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     if (closed || !bubble) return;
     const stored = historyHidesAnswer(bubble);
     bubble.hidden = !(proxyReply ? answer.trim() : answer) || Boolean(stored);
-    if (!stored) bubble.innerHTML = renderMarkdown(answer, false);
+    if (!stored) {
+      bubble.innerHTML = renderMarkdown(answer, false);
+      decorateMath(bubble);
+    }
     if (bubble.parentNode?._executionGroups && bubble.parentNode.querySelectorAll("details").length) {
       bubble.parentNode._executionGroups.sync();
     }
@@ -20267,8 +20296,8 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     if (answer && !tokenRate && !lastOutputRate) {
       lastOutputRate = storedRate("turn", sid, answer);
     }
-    // Replay uses the live renderer and its escaping policy. Previews and math
-    // decoration wait until the segment is sealed or the reply finishes.
+    // Replay uses the live renderer and its cached math output. Media previews
+    // wait until the segment is sealed or the reply finishes.
     if (bubble) {
       bubble._replayAnswerText = answer;
       if (timeSource && typeof timeSource === "object") bubble._messageTimeSource = { ...timeSource, source_session_id: sid };
@@ -20439,6 +20468,10 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
       clearSideNoteReply?.();
       if (box.querySelector(".live-request-error")) return;
       const row = addMsg("err", text, "asst err live-request-error", box);
+      box.insertBefore(row, phaseBubble);
+    },
+    runtimeNotice(text) {
+      const row = addMsg("runtime", text, "asst live-runtime-notice", box);
       box.insertBefore(row, phaseBubble);
     },
     commandOutput(text, source) {
@@ -21017,6 +21050,11 @@ const EXECUTION_EVENT_HANDLERS = Object.freeze({
     withParsedExecutionEvent(event, (value) => {
       const text = value.error || "";
       if (text) view.requestError(text);
+    });
+  },
+  runtime_notice(event, view) {
+    withParsedExecutionEvent(event, (value) => {
+      if (typeof value.text === "string" && value.text) view.runtimeNotice(value.text);
     });
   },
   command_output(event, view) {
@@ -23348,9 +23386,9 @@ async function send() {
       bubble.hidden = !(proxyReply ? raw.trim() : raw);
       bubble.classList.remove("pending");
       bubble.innerHTML = renderMarkdown(raw, false);
-      // The formulas are not typeset while the reply is still arriving: the
-      // bubble is rebuilt on every paint, so every formula would be typeset
-      // again and again. The finished reply is typeset once, at the end.
+      // Complete formulas render immediately; cached markup survives the next
+      // paint without re-running KaTeX. Media previews still wait for sealing.
+      decorateMath(bubble);
       answerDirty = false;
       if (bubble.parentNode?._executionGroups && bubble.parentNode.querySelectorAll("details").length) {
         bubble.parentNode._executionGroups.sync();
@@ -23618,6 +23656,13 @@ async function send() {
       });
       schedulePaint();
     },
+    runtimeNotice(text) {
+      mutateTranscript(() => {
+        const row = addMsg("runtime", text, "asst live-runtime-notice", box);
+        box.insertBefore(row, phaseBubble);
+      });
+      schedulePaint();
+    },
     commandOutput(text, source) {
       mutateTranscript(() => {
         if (proxyActivityBackend(text, Number.isSafeInteger(source?.proxy_input_message_id))) {
@@ -23794,7 +23839,7 @@ async function send() {
     clearTimeout(silenceTimer);
     flushPaint();
     if (bubble && raw.trim()) bubble.innerHTML = renderMarkdown(raw);
-    if (bubble) decorateAndLoad(bubble); // the formulas are typeset once, when the reply is final
+    if (bubble) decorateAndLoad(bubble); // Finalize media previews after an interrupted reply.
     finishFollow = sid === sessionId && shouldFollowOutput();
     if (recoverReason && !turnError) {
       goStale(recoverReason);

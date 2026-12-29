@@ -74,6 +74,8 @@ function nodeList(nodes = []) {
 function nodesOf(markup) {
   return [...markup.matchAll(/<span class="math (display|inline)" data-tex="([^"]*)">([\s\S]*?)<\/span>/g)].map((m) => ({
     dataset: { tex: decode(m[2]) }, textContent: decode(m[3]),
+    get innerHTML() { return this.textContent; },
+    set innerHTML(value) { this.textContent = value; },
     classList: { contains: (name) => name === m[1] },
   }));
 }
@@ -1708,7 +1710,7 @@ function mountPaintFeed(context) {
   vm.runInContext(script.slice(script.indexOf("function setThinkingSummary("), script.indexOf("function markThinkingOutcome(")), context);
 }
 
-test("the real streaming paint leaves the formulas for the final render", async () => {
+test("the real streaming paint renders closed formulas and reuses them before the reply ends", async () => {
   const h = harness();
   const bubble = {
     set innerHTML(markup) { h.msgs.nodes = nodesOf(markup); },
@@ -1732,15 +1734,132 @@ test("the real streaming paint leaves the formulas for the final render", async 
   h.context.raw = "$x$";
   h.context.answerDirty = true;
   runPaint();
-  // The bubble is rebuilt on every paint, so typesetting it on every paint
-  // typesets every formula again and again. The finished reply is typeset
-  // once, at the end.
-  assert.equal(h.assets.length, 0);
-  assert.equal(h.msgs.nodes[0].textContent, "$x$");
-  h.context.decorateMath(h.msgs);
   assert.equal(h.assets.length, 2);
+  assert.equal(h.msgs.nodes[0].textContent, "$x$", "source stays visible while resources load");
   await h.finishLoading();
   assert.equal(h.msgs.nodes[0].textContent, "typeset:x");
+  for (const raw of ["$x$ more", "$x$ more $y", "$x$ more $y$"]) {
+    h.context.raw = raw;
+    h.context.answerDirty = true;
+    runPaint();
+    assert.equal(h.msgs.nodes[0].textContent, "typeset:x");
+  }
+  assert.deepEqual(h.calls.map((call) => call.tex), ["x", "y"]);
+  assert.equal(h.msgs.nodes[1].textContent, "typeset:y", "new complete math renders on the same paint");
+  h.setReply("$x$ more $y$");
+  h.context.decorateMath(h.msgs);
+  assert.deepEqual(h.calls.map((call) => call.tex), ["x", "y"], "history reuses live math output");
+});
+
+test("replayed streaming math renders closed formulas and reuses live and history markup", async () => {
+  const h = harness();
+  const bubble = {
+    set innerHTML(markup) { h.msgs.nodes = nodesOf(markup); },
+    querySelector: () => h.msgs.querySelector(),
+    querySelectorAll: () => h.msgs.querySelectorAll(),
+  };
+  Object.assign(h.context, { bubble, answer: "$x", closed: false, proxyReply: null, historyHidesAnswer: () => false });
+  const paint = script.match(/const paintAnswerBubble = \(\) => \{([\s\S]*?)\n  \};/)[1];
+  const runPaint = () => vm.runInContext("(() => {" + paint + "})()", h.context);
+  runPaint();
+  assert.equal(h.assets.length, 0);
+  h.context.answer = "$x$";
+  runPaint();
+  assert.equal(h.assets.length, 2);
+  await h.finishLoading();
+  for (const answer of ["$x$ more", "$x$ more $y", "$x$ more $y$"]) {
+    h.context.answer = answer;
+    runPaint();
+    assert.equal(h.msgs.nodes[0].textContent, "typeset:x");
+  }
+  assert.deepEqual(h.calls.map((call) => call.tex), ["x", "y"]);
+  assert.equal(h.msgs.nodes[1].textContent, "typeset:y");
+  h.context.historyHidesAnswer = () => true;
+  h.context.answer += " $z$";
+  runPaint();
+  assert.equal(bubble.hidden, true, "canonical history still owns stored answers");
+  assert.equal(h.calls.length, 2, "hidden replay content is not typeset");
+});
+
+test("math resources preload with the same URLs, integrity and request policy as activation", () => {
+  const h = harness();
+  h.setReply("$x$");
+  h.context.decorateMath(h.msgs);
+  const preloads = [...html.matchAll(/<link rel="preload" as="(style|script)" href="([^"]+)" crossorigin="([^"]+)" integrity="([^"]+)" referrerpolicy="([^"]+)">/g)];
+  assert.equal(preloads.length, 2);
+  for (const preload of preloads) {
+    const asset = h.assets.find((node) => (node.href || node.src) === preload[2]);
+    assert.ok(asset);
+    assert.equal(preload[1], asset.tag === "link" ? "style" : "script");
+    assert.equal(preload[3], asset.crossOrigin);
+    assert.equal(preload[4], asset.integrity);
+    assert.equal(preload[5], asset.referrerPolicy);
+  }
+});
+
+test("math markup caching distinguishes display mode and preserves error source delimiters", () => {
+  const h = harness();
+  h.installKatex();
+  const paint = (source) => { h.setReply(source); h.context.typesetMath(h.msgs); };
+  paint("$x$ and $x$");
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(h.msgs.nodes.map((node) => node.textContent), ["typeset:x", "typeset:x"]);
+  paint("$$x$$");
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].options.displayMode, true);
+  paint(String.raw`\(x\)`);
+  assert.equal(h.calls.length, 2);
+  paint(String.raw`$\badcommand{<img>}$ and $x$`);
+  assert.equal(h.calls.length, 3);
+  paint(String.raw`\(\badcommand{<img>}\) and $x$`);
+  assert.equal(h.calls.length, 3, "failed formulas are not recomputed on each paint");
+  assert.equal(h.msgs.nodes[0].textContent, String.raw`\(\badcommand{<img>}\)`);
+  assert.equal(h.msgs.nodes[1].textContent, "typeset:x");
+});
+
+test("math cache evicts the least recently used formula and stays within both budgets", () => {
+  const h = harness();
+  h.installKatex();
+  const paint = (i) => { h.setReply("$x_" + i + "$"); h.context.typesetMath(h.msgs); };
+  const limit = vm.runInContext("MAX_MATH_CACHE_ENTRIES", h.context);
+  for (let i = 0; i < limit; i++) paint(i);
+  paint(0);
+  assert.equal(h.calls.length, limit);
+  paint(limit);
+  paint(0);
+  assert.equal(h.calls.length, limit + 1);
+  paint(1);
+  assert.equal(h.calls.length, limit + 2, "an evicted formula can render again");
+  assert.equal(vm.runInContext("mathRenderCache.size", h.context), limit);
+  assert.ok(vm.runInContext("mathRenderCacheChars <= MAX_MATH_CACHE_CHARS", h.context));
+  assert.equal(vm.runInContext("mathRenderCacheChars", h.context),
+    vm.runInContext("[...mathRenderCache].reduce((size, [key, value]) => size + key.length + (value === null ? 0 : value.length), 0)", h.context));
+});
+
+test("math cache bounds large render output without hiding formulas", () => {
+  const h = harness();
+  h.installKatex();
+  const source = "$" + "x".repeat(vm.runInContext("MAX_MATH_CACHE_CHARS / 2", h.context)) + "$";
+  for (let i = 0; i < 2; i++) {
+    h.setReply(source);
+    h.context.typesetMath(h.msgs);
+    assert.equal(h.msgs.nodes[0].textContent, "typeset:" + source.slice(1, -1));
+  }
+  assert.equal(h.calls.length, 2);
+  assert.equal(vm.runInContext("mathRenderCache.size", h.context), 0);
+  assert.equal(vm.runInContext("mathRenderCacheChars", h.context), 0);
+});
+
+test("math cache evicts markup when its aggregate character budget is reached", () => {
+  const h = harness();
+  h.installKatex();
+  for (let i = 0; i < 6; i++) {
+    h.setReply("$" + "x".repeat(200000) + i + "$");
+    h.context.typesetMath(h.msgs);
+  }
+  assert.equal(h.calls.length, 6);
+  assert.ok(vm.runInContext("mathRenderCache.size < 6", h.context));
+  assert.ok(vm.runInContext("mathRenderCacheChars > 0 && mathRenderCacheChars <= MAX_MATH_CACHE_CHARS", h.context));
 });
 
 test("a long reply is painted less often than a short one", () => {

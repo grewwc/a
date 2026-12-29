@@ -55,3 +55,13 @@ test("the reading surface tracks slightly and code keeps its own metrics", () =>
     "code blocks inherit the reading tracking",
   );
 });
+
+test("inline and display math enlarge glyphs without scaling their wrappers or resetting line height", () => {
+  const rules = [...style.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter((rule) => rule[1].includes(".math") && /(?:font(?:-size)?|line-height)\s*:/.test(rule[2]))
+    .map((rule) => ({ selector: rule[1].trim(), body: rule[2].trim() }));
+  assert.deepEqual(rules, [
+    { selector: ".msg.md .math .katex", body: "font-size:1.08em; line-height:inherit;" },
+    { selector: ".msg.md .math.display .katex", body: "font-size:1.18em;" },
+  ], "every math-specific font declaration must preserve the intended size and inherited line height");
+});

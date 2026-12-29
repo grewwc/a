@@ -346,6 +346,9 @@ pub(crate) struct DriverContext {
     /// Interior mutability: `task_spawn` runs inside a synchronous tool call
     /// that only holds a shared snapshot of this context.
     pub(crate) inline_start_queue: std::sync::Mutex<Vec<InlineStartRequest>>,
+    /// Reader-owned snapshots for display-only citation drift notices. Never projected to the model.
+    pub(crate) read_evidence:
+        std::sync::Mutex<crate::ai::tools::storage::read_evidence::ReadEvidenceStore>,
 }
 
 impl DriverContext {
@@ -365,6 +368,7 @@ impl DriverContext {
                 crate::ai::tools::task_tools::initial_agent_team_task_status_cursor(app),
             ),
             inline_start_queue: std::sync::Mutex::new(Vec::new()),
+            read_evidence: std::sync::Mutex::new(Default::default()),
         })
     }
 
@@ -383,6 +387,7 @@ impl DriverContext {
             active_skill_names: Arc::new(std::sync::RwLock::new(Vec::new())),
             agent_team_task_status_cursor: std::sync::Mutex::new(FastMap::default()),
             inline_start_queue: std::sync::Mutex::new(Vec::new()),
+            read_evidence: std::sync::Mutex::new(Default::default()),
         })
     }
 }
