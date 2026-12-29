@@ -1394,14 +1394,33 @@ test("proxy status shares the footer row and wraps without taking the mode butto
   }
 });
 
-test("phone chrome and card spacing stay compact with readable text and full touch targets", () => {
-  assert.equal(cssRule(phoneCss, "header").padding, "4px 8px");
-  assert.equal(cssRule(phoneCss, "header")["padding-top"], "calc(4px + env(safe-area-inset-top))");
-  assert.equal(cssRule(phoneCss, "header")["flex-shrink"], "0");
-  assert.equal(cssRule(phoneCss, "header").gap, "5px");
-  assert.equal(cssRule(phoneCss, "header b")["font-size"], "18px");
-  assert.equal(cssRule(phoneCss, "#info")["font-size"], "11px");
+test("phone chrome and card spacing stay compact with viewport-scaled header geometry and touch targets", () => {
+  const header = cssRule(phoneCss, "header");
+  assert.equal(header.padding, "4px var(--header-inline)");
+  assert.equal(header["padding-top"], "calc(4px + env(safe-area-inset-top))");
+  assert.equal(header["flex-shrink"], "0");
+  assert.equal(header.gap, "var(--header-gap)");
+  // The header row keeps the 44px touch targets and scales only its gaps,
+  // inline padding and type with the viewport; the token badge is the
+  // flexible item that shrinks to an ellipsis before any control loses size.
+  assert.equal(header["--header-gap"], "clamp(2px, 0.6vw, 5px)");
+  assert.equal(header["--header-inline"], "clamp(4px, 1.6vw, 8px)");
+  assert.equal(cssRule(phoneCss, "header b")["font-size"], "clamp(15px, 4.6vw, 18px)");
+  assert.equal(cssRule(phoneCss, "#info")["font-size"], "clamp(10px, 2.8vw, 11px)");
+  const tokens = cssRule(phoneCss, "#todaytokens");
+  assert.equal(tokens.flex, "0 1 auto");
+  assert.equal(tokens["min-width"], "0");
+  assert.equal(tokens.overflow, "hidden");
+  assert.equal(tokens["text-overflow"], "ellipsis");
+  assert.equal(tokens["font-size"], "clamp(10px, 2.8vw, 11px)");
+  assert.equal(responsiveRule("header button", true)["min-width"], "44px");
   assert.equal(responsiveRule("header button", true)["min-height"], "44px");
+  assert.equal(cssRule(phoneCss, "#apkdownload").flex, "0 0 44px");
+  assert.equal(cssRule(phoneCss, "#apkdownload").width, "44px");
+  assert.equal(cssRule(phoneCss, "#apkdownload").height, "44px");
+  assert.equal(cssRule(phoneCss, "#themebtn").width, "44px");
+  assert.equal(cssRule(phoneCss, "#themebtn")["min-width"], "44px");
+  assert.equal(cssRule(phoneCss, "#themebtn").height, "44px");
   assert.equal(cssRule(phoneCss, "#sessbar").padding, "4px 10px");
   assert.equal(cssRule(phoneCss, "#sessbar")["row-gap"], "2px");
   assert.equal(cssRule(phoneCss, "#sesstitle")["font-size"], "12px");

@@ -1196,7 +1196,9 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // The proxy status takes the phone summary's place and wraps beside the mode button.
 // Team backend columns fit the width available on both form factors.
 // Inline code keeps its fill with no border.
-// The header token-usage badge shares the secondary metadata weight and size.
+// The header token-usage badge shares the secondary metadata weight and size,
+// and the phone header keeps its 44px touch targets while gaps, padding and
+// type follow the viewport width and the badge shrinks to fit.
 // Proxy phase labels use muted metadata, and queue actions wrap at narrow widths.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
@@ -1204,7 +1206,7 @@ test("desktop contrast rules preserve the current shared and mobile CSS bytes", 
   assert.equal(ruleValues(phoneApplicable, ".proxy-message-phase").color, "var(--dim)");
   assert.equal(ruleValues(phoneApplicable, "#sidequeuelist .side-note-actions")["flex-wrap"], "wrap");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "ef12101b51116eb7ced59e88f9bdb4a9d1a82e21dc9658a2422753ab5b9e6c34",
+    "0bd80b84b0afa20dea85ee96dec826db7c7abcd1b04c158bba42d2a8a79d0e51",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -1214,7 +1216,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "ef12101b51116eb7ced59e88f9bdb4a9d1a82e21dc9658a2422753ab5b9e6c34",
+    "0bd80b84b0afa20dea85ee96dec826db7c7abcd1b04c158bba42d2a8a79d0e51",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1520,10 +1522,11 @@ test("desktop pastel, math, plan/task cards and warm side-note metadata pin ever
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    // Includes the header token-usage badge, sidebar group dividers, phone user
-    // cards, warm side-note metadata, proxy activity and footer, Team backend
-    // columns, borderless inline code, shared phase/queue actions and enlarged math.
-    "3c3b53f2d9f98421a0f996d36fa82b6b35597a5602091ac916c9eeb9bd2dbe86",
+    // Includes the header token-usage badge and its viewport-scaled phone
+    // header geometry, sidebar group dividers, phone user cards, warm side-note
+    // metadata, proxy activity and footer, Team backend columns, borderless
+    // inline code, shared phase/queue actions and enlarged math.
+    "dd91de9df85e2278c4bb1e60d7e03721b34bc3101d2b56e75057b566b314cc6f",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

@@ -1582,11 +1582,21 @@ button:active:not(:disabled) { filter:brightness(.96); }
 @media (max-width:700px) {
   #pickpopmenu { bottom:calc(84px + env(safe-area-inset-bottom)); width:calc(100vw - 20px); }
   .pickrow { min-height:46px; }
-  header { flex-shrink:0; padding:4px 8px; padding-top:calc(4px + env(safe-area-inset-top)); gap:5px; }
-  header b { font-size:18px; }
-  #info { font-size:11px; }
-  #todaytokens { font-size:11px; }
-  header button { min-width:44px; min-height:44px; padding:0 10px; }
+  /* The header row holds the menu, brand, daily token badge, download, theme,
+     connection and new-session controls. Controls keep the 44px touch target;
+     the gaps, inline padding and type follow the viewport width, and the token
+     badge is the flexible item that shrinks to an ellipsis before any control
+     loses its size, so the row fits every phone width without clipping. */
+  header {
+    --header-gap:clamp(2px, 0.6vw, 5px);
+    --header-inline:clamp(4px, 1.6vw, 8px);
+    flex-shrink:0; padding:4px var(--header-inline);
+    padding-top:calc(4px + env(safe-area-inset-top)); gap:var(--header-gap);
+  }
+  header b { font-size:clamp(15px, 4.6vw, 18px); }
+  #info { font-size:clamp(10px, 2.8vw, 11px); }
+  #todaytokens { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:clamp(10px, 2.8vw, 11px); }
+  header button { min-width:44px; min-height:44px; padding:0 clamp(4px, 1.4vw, 10px); }
   /* Give long paths the full width below the title and its buttons. */
   #sessbar { display:grid; grid-template-columns:minmax(0,1fr) auto auto auto auto; row-gap:2px; flex-shrink:0; padding:4px 10px; }
   #sesstitle {

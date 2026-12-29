@@ -215,94 +215,114 @@ async fn send_with_budgeted_hedged_backup(
     backup_after_secs: u64,
     max_sends: usize,
 ) -> Result<Response, RequestError> {
+    let max_sends = hedged_max_sends_for_endpoint(max_sends, endpoint);
+    send_with_hedged_backup(
+        || {
+            token_budget::wait_for_request_budget(
+                app,
+                model,
+                endpoint,
+                request_model_label,
+                api_key,
+                estimated_prompt_tokens,
+                1,
+            )
+        },
+        || {
+            let request = build_request();
+            async move { request.send().await.map_err(RequestError::network) }
+        },
+        Response::status,
+        wait_for_app_request_interrupt(app),
+        Duration::from_secs(backup_after_secs),
+        max_sends,
+    )
+    .await
+}
+
+/// Race response headers, one pending budget reservation, and cancellation.
+/// Admission never suspends existing sends; a winner or 429 drops any pending
+/// reservation before it can dispatch another request.
+async fn send_with_hedged_backup<R, BudgetFuture, SendFuture>(
+    mut reserve_budget: impl FnMut() -> BudgetFuture,
+    mut send_request: impl FnMut() -> SendFuture,
+    response_status: impl Fn(&R) -> reqwest::StatusCode,
+    interrupt: impl std::future::Future<Output = ()>,
+    hedge: Duration,
+    max_sends: usize,
+) -> Result<R, RequestError>
+where
+    BudgetFuture: std::future::Future<Output = Result<(), RequestError>>,
+    SendFuture: std::future::Future<Output = Result<R, RequestError>>,
+{
     use futures_util::stream::{FuturesUnordered, StreamExt};
 
-    let max_sends = hedged_max_sends_for_endpoint(max_sends, endpoint);
-    let hedge = Duration::from_secs(backup_after_secs);
+    let max_sends = max_sends.max(1);
     let mut in_flight = FuturesUnordered::new();
-
-    // Track the most recent retryable HTTP response / network failure: a single failure must not short-circuit other in-flight requests;
-    // return only when a non-retryable response arrives or all requests have finished.
-    let mut last_retryable_response: Option<Response> = None;
-    let mut last_err: Option<RequestError> = None;
+    let mut pending_budget = Some(Box::pin(reserve_budget()));
+    let mut next_hedge: Option<tokio::time::Instant> = None;
+    let mut sent = 0;
     let mut stop_launching = false;
-    for round in 1..=max_sends {
-        token_budget::wait_for_request_budget(
-            app,
-            model,
-            endpoint,
-            request_model_label,
-            api_key,
-            estimated_prompt_tokens,
-            1,
-        )
-        .await?;
-        in_flight.push(build_request().send());
-        if round == max_sends {
-            break;
-        }
+    let mut last_retryable_response = None;
+    let mut last_err = None;
+    tokio::pin!(interrupt);
+
+    while !in_flight.is_empty() || pending_budget.is_some() || next_hedge.is_some() {
         tokio::select! {
-            result = in_flight.next() => {
-                match result.expect("in_flight 非空") {
-                    Ok(resp) if should_retry_status(resp.status()) => {
-                        if should_stop_hedged_launches(resp.status()) {
-                            stop_launching = true;
+            // A ready response must win over admission or a due hedge timer,
+            // so an already completed request cannot cause another reservation.
+            biased;
+            _ = &mut interrupt => {
+                return Err(RequestError::cancelled(
+                    "request canceled by user while waiting for response headers",
+                ));
+            }
+            result = in_flight.next(), if !in_flight.is_empty() => {
+                match result.expect("in-flight request set must not be empty") {
+                    Ok(response) => {
+                        let status = response_status(&response);
+                        if !should_retry_status(status) {
+                            return Ok(response);
                         }
-                        last_retryable_response = Some(resp);
+                        stop_launching |= should_stop_hedged_launches(status);
+                        last_retryable_response = Some(response);
                     }
-                    Ok(resp) => return Ok(resp),
-                    Err(e) => last_err = Some(RequestError::network(e)),
+                    Err(error) => last_err = Some(error),
+                }
+                if stop_launching {
+                    pending_budget = None;
+                    next_hedge = None;
+                } else if sent < max_sends && pending_budget.is_none() {
+                    // Preserve immediate retries after a failed send without
+                    // abandoning siblings that can still return successfully.
+                    pending_budget = Some(Box::pin(reserve_budget()));
+                    next_hedge = None;
                 }
             }
-            _ = tokio::time::sleep(hedge) => {
+            result = async {
+                pending_budget.as_mut().expect("budget reservation must be pending").await
+            }, if pending_budget.is_some() => {
+                result?;
+                pending_budget = None;
+                in_flight.push(send_request());
+                sent += 1;
+                if sent < max_sends {
+                    next_hedge = Some(tokio::time::Instant::now() + hedge);
+                }
+            }
+            _ = async {
+                tokio::time::sleep_until(next_hedge.expect("hedge deadline must be set")).await
+            }, if next_hedge.is_some() => {
+                next_hedge = None;
+                pending_budget = Some(Box::pin(reserve_budget()));
                 super::emit_request_diagnostic(format_args!(
-                    "[Info] 第 {round} 次请求 {}s 内未返回响应头，发起 hedged backup request",
-                    backup_after_secs
+                    "[Info] 第 {sent} 次请求 {}s 内未返回响应头，准备发起 hedged backup request",
+                    hedge.as_secs()
                 ));
             }
-            _ = crate::ai::driver::signal::wait_for_interrupt_sources(
-                None,
-                None,
-                Some(app.cancel_stream.as_ref()),
-            ) => {
-                return Err(RequestError::cancelled(
-                    "request canceled by user while waiting for response headers",
-                ));
-            }
-        }
-        if stop_launching {
-            break;
         }
     }
 
-    // All hedged requests are dispatched; keep waiting on in-flight ones. Retryable HTTP statuses (5xx etc.)
-    // and network errors are kept only as candidate failures, so they cannot outrun requests that may still succeed.
-    while !in_flight.is_empty() {
-        let result = tokio::select! {
-            result = in_flight.next() => {
-                let Some(result) = result else {
-                    break;
-                };
-                result
-            }
-            _ = crate::ai::driver::signal::wait_for_interrupt_sources(
-                None,
-                None,
-                Some(app.cancel_stream.as_ref()),
-            ) => {
-                return Err(RequestError::cancelled(
-                    "request canceled by user while waiting for response headers",
-                ));
-            }
-        };
-        match result {
-            Ok(resp) if should_retry_status(resp.status()) => {
-                last_retryable_response = Some(resp);
-            }
-            Ok(resp) => return Ok(resp),
-            Err(e) => last_err = Some(RequestError::network(e)),
-        }
-    }
     if let Some(resp) = last_retryable_response {
         return Ok(resp);
     }
@@ -765,7 +785,11 @@ fn project_request_messages(
         .unwrap_or_default();
     let has_request_tools = !request_tool_names.is_empty();
     strip_unavailable_tool_hints_from_messages(&mut normalized_messages, &request_tool_names);
-    (normalized_messages, includes_receipt_locators, has_request_tools)
+    (
+        normalized_messages,
+        includes_receipt_locators,
+        has_request_tools,
+    )
 }
 
 async fn prepare_projection_core_with_thinking(
@@ -2155,7 +2179,10 @@ mod budget_tests {
             assert!(context.budget_met());
             projected.pop();
             projected[1].reasoning_content = None;
-            assert!(projected == messages, "visible dialogue and tool messages changed");
+            assert!(
+                projected == messages,
+                "visible dialogue and tool messages changed"
+            );
             assert!(!wire.to_string().contains(&reasoning));
             assert!(source_wire.to_string().contains(&reasoning));
         });
@@ -2246,7 +2273,8 @@ mod budget_tests {
         assert_ne!(model, source_key);
         let app = reasoning_history_app();
         let reasoning = "Inspect the \"exact\" result before continuing.\nKeep this line.";
-        let [assistant, result] = reasoning_tool_round("Recorded tool round", "call_key", reasoning);
+        let [assistant, result] =
+            reasoning_tool_round("Recorded tool round", "call_key", reasoning);
         append_history_with_reasoning_source_for_test(
             &app.session_history_file,
             &[message("user", "First question"), assistant, result],
@@ -2431,7 +2459,8 @@ mod budget_tests {
         let model = models::determine_model(&entry.key);
         let app = reasoning_history_app();
         let reasoning = "Use the tool result to continue the answer.";
-        let [assistant, result] = reasoning_tool_round("Tool narration", "call_messages", reasoning);
+        let [assistant, result] =
+            reasoning_tool_round("Tool narration", "call_messages", reasoning);
         let mut answer = message("assistant", "Final answer");
         answer.reasoning_content = Some("Completed answer thinking".into());
         append_history_with_reasoning_source_for_test(
@@ -2457,9 +2486,11 @@ mod budget_tests {
             thinking,
             vec![&json!({"type": "thinking", "thinking": reasoning})]
         );
-        assert!(blocks.clone().any(|block| {
-            block["id"] == "call_messages" && block["type"] == "tool_use"
-        }));
+        assert!(
+            blocks
+                .clone()
+                .any(|block| { block["id"] == "call_messages" && block["type"] == "tool_use" })
+        );
         assert!(blocks.clone().any(|block| block["text"] == "Final answer"));
     }
 
@@ -2603,8 +2634,14 @@ mod budget_tests {
         let question_details = "detail ".repeat(40);
         let answer_details = "explanation ".repeat(50);
         for turn in 0..5 {
-            visible.push(message("user", &format!("Question {turn} {question_details}")));
-            visible.push(message("assistant", &format!("Answer {turn} {answer_details}")));
+            visible.push(message(
+                "user",
+                &format!("Question {turn} {question_details}"),
+            ));
+            visible.push(message(
+                "assistant",
+                &format!("Answer {turn} {answer_details}"),
+            ));
         }
         let mut canonical = visible.clone();
         let reasoning = "Exact hidden answer reasoning.\n".repeat(1_000);
@@ -4788,7 +4825,127 @@ mod session_prompt_cache_key_tests {
 
 #[cfg(test)]
 mod hedged_backup_tests {
-    use super::hedged_max_sends_for_endpoint;
+    use std::cell::Cell;
+    use std::future::pending;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use reqwest::StatusCode;
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::{
+        RequestError, RequestErrorKind, hedged_max_sends_for_endpoint, send_with_hedged_backup,
+    };
+
+    type Reply = oneshot::Sender<Result<StatusCode, RequestError>>;
+
+    struct BudgetWaitGuard {
+        index: usize,
+        dropped: mpsc::UnboundedSender<usize>,
+    }
+
+    impl Drop for BudgetWaitGuard {
+        fn drop(&mut self) {
+            let _ = self.dropped.send(self.index);
+        }
+    }
+
+    struct Harness {
+        reservations: mpsc::UnboundedReceiver<usize>,
+        started: mpsc::UnboundedReceiver<(usize, Reply)>,
+        responded: mpsc::UnboundedReceiver<usize>,
+        dropped: mpsc::UnboundedReceiver<usize>,
+        cancel: Option<oneshot::Sender<()>>,
+        task: tokio::task::JoinHandle<Result<StatusCode, RequestError>>,
+        reservation_count: Arc<AtomicUsize>,
+        send_count: Arc<AtomicUsize>,
+    }
+
+    impl Harness {
+        fn new(max_sends: usize, block_after: usize, hedge: Duration) -> Self {
+            let (reservation_tx, reservations) = mpsc::unbounded_channel();
+            let (started_tx, started) = mpsc::unbounded_channel();
+            let (responded_tx, responded) = mpsc::unbounded_channel();
+            let (dropped_tx, dropped) = mpsc::unbounded_channel();
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let reservation_count = Arc::new(AtomicUsize::new(0));
+            let send_count = Arc::new(AtomicUsize::new(0));
+            let reserve_counter = reservation_count.clone();
+            let send_counter = send_count.clone();
+            let task = tokio::spawn(send_with_hedged_backup(
+                move || {
+                    let counter = reserve_counter.clone();
+                    let checked = reservation_tx.clone();
+                    let dropped = dropped_tx.clone();
+                    async move {
+                        let index = counter.fetch_add(1, Ordering::SeqCst);
+                        checked.send(index).unwrap();
+                        if index >= block_after {
+                            let _guard = BudgetWaitGuard { index, dropped };
+                            pending::<()>().await;
+                        }
+                        Ok(())
+                    }
+                },
+                move || {
+                    let counter = send_counter.clone();
+                    let started = started_tx.clone();
+                    let responded = responded_tx.clone();
+                    async move {
+                        let index = counter.fetch_add(1, Ordering::SeqCst);
+                        let (reply, response) = oneshot::channel();
+                        started.send((index, reply)).unwrap();
+                        let result = response.await.unwrap();
+                        responded.send(index).unwrap();
+                        result
+                    }
+                },
+                |status| *status,
+                async move {
+                    let _ = cancel_rx.await;
+                },
+                hedge,
+                max_sends,
+            ));
+            Self {
+                reservations,
+                started,
+                responded,
+                dropped,
+                cancel: Some(cancel_tx),
+                task,
+                reservation_count,
+                send_count,
+            }
+        }
+
+        async fn next_send(&mut self, index: usize) -> Reply {
+            let (actual, reply) = bounded(self.started.recv()).await.unwrap();
+            assert_eq!(actual, index);
+            reply
+        }
+
+        async fn checked_budget(&mut self, index: usize) {
+            assert_eq!(bounded(self.reservations.recv()).await, Some(index));
+        }
+
+        async fn result(&mut self) -> Result<StatusCode, RequestError> {
+            bounded(&mut self.task).await.unwrap()
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn bounded<F: std::future::Future>(future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(2), future)
+            .await
+            .expect("hedge scheduler stopped making progress")
+    }
 
     #[test]
     fn local_endpoints_disable_hedged_backup() {
@@ -4809,5 +4966,176 @@ mod hedged_backup_tests {
             hedged_max_sends_for_endpoint(0, "https://api.example.com/v1/chat/completions"),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn primary_response_wins_during_backup_budget_wait() {
+        let mut harness = Harness::new(3, 1, Duration::ZERO);
+        let primary = harness.next_send(0).await;
+        harness.checked_budget(0).await;
+        harness.checked_budget(1).await;
+
+        // The backup admission never resolves. Only polling the primary can
+        // complete the request, independently of the budget window duration.
+        primary.send(Ok(StatusCode::OK)).unwrap();
+        assert_eq!(harness.result().await.unwrap(), StatusCode::OK);
+        assert_eq!(bounded(harness.dropped.recv()).await, Some(1));
+        assert_eq!(harness.send_count.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.reservation_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn primary_response_wins_after_retryable_sibling() {
+        for network_failure in [false, true] {
+            let mut harness = Harness::new(3, 2, Duration::ZERO);
+            let primary = harness.next_send(0).await;
+            let backup = harness.next_send(1).await;
+            for index in 0..3 {
+                harness.checked_budget(index).await;
+            }
+            let failure = if network_failure {
+                Err(RequestError {
+                    kind: RequestErrorKind::Network,
+                    message: "mock connection failure".to_string(),
+                    retry_after: None,
+                })
+            } else {
+                Ok(StatusCode::BAD_GATEWAY)
+            };
+            backup.send(failure).unwrap();
+            assert_eq!(bounded(harness.responded.recv()).await, Some(1));
+
+            primary.send(Ok(StatusCode::OK)).unwrap();
+            assert_eq!(harness.result().await.unwrap(), StatusCode::OK);
+            assert_eq!(harness.send_count.load(Ordering::SeqCst), 2);
+            assert_eq!(harness.reservation_count.load(Ordering::SeqCst), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_cancels_pending_backup_and_preserves_primary() {
+        let mut harness = Harness::new(3, 2, Duration::ZERO);
+        let primary = harness.next_send(0).await;
+        let backup = harness.next_send(1).await;
+        for index in 0..3 {
+            harness.checked_budget(index).await;
+        }
+        backup.send(Ok(StatusCode::TOO_MANY_REQUESTS)).unwrap();
+        assert_eq!(bounded(harness.dropped.recv()).await, Some(2));
+
+        // A 429 cancels admission, not siblings that were already dispatched.
+        primary.send(Ok(StatusCode::OK)).unwrap();
+        assert_eq!(harness.result().await.unwrap(), StatusCode::OK);
+        assert_eq!(harness.send_count.load(Ordering::SeqCst), 2);
+        assert_eq!(harness.reservation_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_initial_and_backup_budget_waits() {
+        for block_after in [0, 1] {
+            let mut harness = Harness::new(3, block_after, Duration::ZERO);
+            let _primary = if block_after == 1 {
+                Some(harness.next_send(0).await)
+            } else {
+                None
+            };
+            for index in 0..=block_after {
+                harness.checked_budget(index).await;
+            }
+            harness.cancel.take().unwrap().send(()).unwrap();
+            assert!(matches!(
+                harness.result().await.unwrap_err().kind,
+                RequestErrorKind::Cancelled
+            ));
+            assert_eq!(bounded(harness.dropped.recv()).await, Some(block_after));
+            assert_eq!(harness.send_count.load(Ordering::SeqCst), block_after);
+            assert_eq!(
+                harness.reservation_count.load(Ordering::SeqCst),
+                block_after + 1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_sends_prefer_last_http_failure_over_network_error() {
+        for max_sends in [1, 3] {
+            let mut harness = Harness::new(max_sends, usize::MAX, Duration::from_secs(60));
+            for index in 0..max_sends {
+                let reply = harness.next_send(index).await;
+                harness.checked_budget(index).await;
+                let result = if max_sends > 1 && index == max_sends - 1 {
+                    Err(RequestError {
+                        kind: RequestErrorKind::Network,
+                        message: "mock connection failure".to_string(),
+                        retry_after: None,
+                    })
+                } else if max_sends > 1 && index == 0 {
+                    Ok(StatusCode::BAD_GATEWAY)
+                } else {
+                    Ok(StatusCode::SERVICE_UNAVAILABLE)
+                };
+                reply.send(result).unwrap();
+            }
+            assert_eq!(
+                harness.result().await.unwrap(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(harness.send_count.load(Ordering::SeqCst), max_sends);
+            assert_eq!(harness.reservation_count.load(Ordering::SeqCst), max_sends);
+        }
+    }
+
+    #[tokio::test]
+    async fn immediate_response_avoids_unused_backup_reservations() {
+        for status in [StatusCode::OK, StatusCode::UNAUTHORIZED] {
+            let reservations = Cell::new(0);
+            let sends = Cell::new(0);
+            let response = send_with_hedged_backup(
+                || async {
+                    reservations.set(reservations.get() + 1);
+                    Ok(())
+                },
+                || async {
+                    sends.set(sends.get() + 1);
+                    Ok(status)
+                },
+                |status| *status,
+                pending(),
+                Duration::ZERO,
+                3,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response, status);
+            assert_eq!(reservations.get(), 1);
+            assert_eq!(sends.get(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_cancellation_prevents_budget_reservation() {
+        let reservations = Cell::new(0);
+        let sends = Cell::new(0);
+        let result = send_with_hedged_backup(
+            || async {
+                reservations.set(reservations.get() + 1);
+                Ok(())
+            },
+            || async {
+                sends.set(sends.get() + 1);
+                Ok(StatusCode::OK)
+            },
+            |status| *status,
+            std::future::ready(()),
+            Duration::ZERO,
+            3,
+        )
+        .await;
+        assert!(matches!(
+            result.unwrap_err().kind,
+            RequestErrorKind::Cancelled
+        ));
+        assert_eq!(reservations.get(), 0);
+        assert_eq!(sends.get(), 0);
     }
 }

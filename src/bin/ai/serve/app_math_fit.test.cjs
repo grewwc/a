@@ -267,9 +267,11 @@ test("CSS snapshot pins readable inline/display math, plan/task cards and mobile
   // Team backend choices wrap to fit the available width.
   // Group headers draw a divider when they follow another list row.
   // Inline code uses a borderless fill.
-  // The header carries the secondary-weight today-token badge.
+  // The header carries the secondary-weight today-token badge, and the phone
+  // header keeps its 44px touch targets while gaps, padding and type follow
+  // the viewport width and the badge shrinks to fit narrow phones.
   // Proxy phase labels use muted metadata typography. Side-note actions wrap on narrow screens.
-  assert.equal(Buffer.byteLength(css), 125362);
+  assert.equal(Buffer.byteLength(css), 126029);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "1551ab2e1a97a3718a11e43723d28f000fbd1472881e9c18a05deb236bc23fbf");
+    "1a24b6d8973e6e26b91871968e26c2fabcaccf84d4e3fb9c8e440818a194e8aa");
 });
