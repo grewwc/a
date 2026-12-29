@@ -564,6 +564,98 @@ fn normalize_messages_keeps_contiguous_tool_call_blocks() {
 }
 
 #[test]
+fn normalize_messages_preserves_tool_batch_order_duplicates_and_unmatched_evidence() {
+    use crate::ai::types::{FunctionCall, ToolCall};
+
+    fn call(id: impl Into<String>, name: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: "{}".into(),
+            },
+        }
+    }
+
+    fn result(id: Option<&str>, text: impl Into<String>) -> Message {
+        let mut message = normalization_text_message("tool", text);
+        message.tool_call_id = id.map(str::to_string);
+        message
+    }
+
+    let mut calls = (0..64)
+        .map(|index| call(format!("call_{index}"), "read_file"))
+        .collect::<Vec<_>>();
+    calls.push(calls[7].clone());
+    calls.push(call("", "read_file"));
+    let expected_calls = calls.clone();
+    calls.push(call("call_missing", "read_file"));
+    calls.push(call("call_invalid", "/tmp/invalid"));
+
+    let mut matched_results = (0..64)
+        .rev()
+        .map(|index| result(Some(&format!("call_{index}")), format!("output_{index}")))
+        .collect::<Vec<_>>();
+    matched_results.push(result(Some(""), "empty id output"));
+    let unmatched_results = vec![
+        result(Some("call_7"), "duplicate result"),
+        result(Some("call_invalid"), "invalid call result"),
+        result(Some("call_unknown"), "unknown call result"),
+        result(None, "missing id result"),
+    ];
+
+    for system_prefix in [false, true] {
+        let mut messages = Vec::new();
+        if system_prefix {
+            messages.push(normalization_text_message("system", "base system"));
+        }
+        messages.push(normalization_text_message("user", "question"));
+        let mut assistant = normalization_text_message("assistant", "");
+        assistant.tool_calls = Some(calls.clone());
+        messages.push(assistant);
+        messages.extend(matched_results.clone());
+        messages.extend(unmatched_results.clone());
+
+        let normalized = normalize_messages_for_request(&messages);
+        let assistant = normalized
+            .iter()
+            .find(|message| message.tool_calls.is_some())
+            .expect("matched calls remain in the assistant block");
+        assert_eq!(assistant.tool_calls.as_ref().unwrap(), &expected_calls);
+        assert_eq!(
+            normalized
+                .iter()
+                .filter(|message| message.role == "tool")
+                .cloned()
+                .collect::<Vec<_>>(),
+            matched_results
+        );
+        let evidence = normalized
+            .iter()
+            .find_map(|message| {
+                let text = message.content.as_str()?;
+                text.starts_with(super::super::normalize::HISTORICAL_TOOL_EVIDENCE_CONTEXT_HEADER)
+                    .then_some((message, text))
+            })
+            .expect("unmatched outputs remain as historical evidence");
+        assert_eq!(evidence.0.role, "assistant");
+        assert_eq!(evidence.0.reasoning_content, None);
+        assert_eq!(
+            evidence.1,
+            format!(
+                "{}\nreason: some tool outputs were unmatched and preserved as context note\n\
+                 - tool_call_id=call_7: duplicate result\n\
+                 - tool_call_id=call_invalid: invalid call result\n\
+                 - tool_call_id=call_unknown: unknown call result\n\
+                 - tool_call_id=unknown: missing id result",
+                super::super::normalize::HISTORICAL_TOOL_EVIDENCE_CONTEXT_HEADER
+            )
+        );
+    }
+}
+
+#[test]
 fn replay_name_validation_keeps_namespaced_tool_calls_and_results() {
     let names = ["mcp_demo.search", "mcp_demo:search", "mcp_demo/search"];
     let mut assistant = normalization_text_message("assistant", "");

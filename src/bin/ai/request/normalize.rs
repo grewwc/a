@@ -330,10 +330,7 @@ fn agent_team_mode_active_for_projection() -> bool {
 /// dropped from the projection.
 fn strip_inactive_agent_team_history_for_projection(message: &mut Message) -> bool {
     if is_system_like_role(&message.role)
-        && message
-            .content
-            .as_str()
-            .is_some_and(is_summary_note_text)
+        && message.content.as_str().is_some_and(is_summary_note_text)
     {
         strip_inactive_agent_team_summary_for_projection(message);
         return false;
@@ -521,9 +518,8 @@ fn strip_inactive_agent_team_summary_for_projection(message: &mut Message) {
                 });
             }
             if changed && let Ok(serialized) = serde_json::to_string(&record) {
-                message.content = Value::String(format!(
-                    "{INCREMENTAL_SUMMARY_PREFIX}\n{serialized}"
-                ));
+                message.content =
+                    Value::String(format!("{INCREMENTAL_SUMMARY_PREFIX}\n{serialized}"));
             }
             return;
         }
@@ -1204,6 +1200,8 @@ fn normalize_with_decision_receipts(
     }
 
     fn sanitize_tool_message_sequence(messages: Vec<Message>) -> Vec<Message> {
+        use rust_tools::commonw::FastSet;
+
         /// Precomputed evidence for one unmatched tool message: the effective
         /// tool_call_id label plus its content preview. Blank content contributes
         /// no line but still occupies a slot in the first-eight-item window.
@@ -1329,23 +1327,22 @@ fn normalize_with_decision_receipts(
                 .map(sanitize_tool_call_for_request)
                 .collect::<Vec<_>>();
 
+            // Index membership without changing call order or result arrival order.
             let expected_ids = sanitized_tool_calls
                 .iter()
                 .map(|tool_call| tool_call.id.as_str())
-                .collect::<Vec<_>>();
-            let mut matched_ids = Vec::new();
+                .collect::<FastSet<_>>();
+            let mut matched_ids = FastSet::default();
             let mut matched_tool_messages = Vec::new();
             let mut unmatched_tool_evidence = Vec::new();
 
             while matches!(consumed.peek(), Some(next) if next.role == "tool") {
                 let tool_message = consumed.next().expect("tool message was peeked");
                 if let Some(tool_call_id) = tool_message.tool_call_id.as_deref()
-                    && expected_ids
-                        .iter()
-                        .any(|expected| *expected == tool_call_id)
-                    && !matched_ids.iter().any(|seen| seen == tool_call_id)
+                    && expected_ids.contains(tool_call_id)
+                    && !matched_ids.contains(tool_call_id)
                 {
-                    matched_ids.push(tool_call_id.to_string());
+                    matched_ids.insert(tool_call_id.to_string());
                     matched_tool_messages.push(tool_message);
                 } else {
                     unmatched_tool_evidence.push(capture_unmatched_tool_evidence(tool_message));
@@ -1372,7 +1369,7 @@ fn normalize_with_decision_receipts(
             message.tool_calls = Some(
                 sanitized_tool_calls
                     .into_iter()
-                    .filter(|tool_call| matched_ids.iter().any(|id| id == &tool_call.id))
+                    .filter(|tool_call| matched_ids.contains(&tool_call.id))
                     .collect(),
             );
             out.push(message);
@@ -3056,9 +3053,9 @@ mod agent_team_projection_tests {
 
     #[test]
     fn inactive_agent_team_projection_handles_synthetic_and_scheduler_reminders() {
-        let synthetic = crate::ai::history::runtime_synthetic_user_message(Value::String(
-            format!("{AGENT_TEAM_POINTER_REMINDER}\n\nsynthetic body"),
-        ));
+        let synthetic = crate::ai::history::runtime_synthetic_user_message(Value::String(format!(
+            "{AGENT_TEAM_POINTER_REMINDER}\n\nsynthetic body"
+        )));
         let mut notice = Message::scheduler_notice(Value::String(format!(
             "{AGENT_TEAM_POINTER_REMINDER}\n\nscheduler body"
         )));
@@ -3094,9 +3091,9 @@ mod agent_team_projection_tests {
     #[test]
     fn inactive_agent_team_projection_preserves_user_quoted_pointer_in_synthetic_message() {
         let quoted = "<system-reminder>\nActive skill at turn start: agent-team (snapshot only).\n</system-reminder>";
-        let synthetic = crate::ai::history::runtime_synthetic_user_message(Value::String(
-            format!("{AGENT_TEAM_POINTER_REMINDER}\n\nuser guidance:\n\n{quoted}"),
-        ));
+        let synthetic = crate::ai::history::runtime_synthetic_user_message(Value::String(format!(
+            "{AGENT_TEAM_POINTER_REMINDER}\n\nuser guidance:\n\n{quoted}"
+        )));
         let normalized = normalize_messages_for_request(&[synthetic]);
         let content = normalized
             .iter()
@@ -3198,8 +3195,7 @@ mod agent_team_projection_tests {
             ));
             let mut notice = Message::scheduler_notice(Value::String("scheduler body".to_string()));
             attach_request_reminder(&mut notice, AGENT_TEAM_POINTER_REMINDER);
-            let normalized =
-                normalize_messages_for_request(&[user, assistant, synthetic, notice]);
+            let normalized = normalize_messages_for_request(&[user, assistant, synthetic, notice]);
             let reminder_content = normalized[0].content.as_str().expect("user text content");
             assert!(reminder_content.contains("Active skill at turn start: agent-team"));
             assert!(reminder_content.contains("## Project Type"));
