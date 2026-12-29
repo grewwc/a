@@ -1,13 +1,10 @@
 use serde_json::Value;
-use std::{
-    fs::File,
-    io::{IsTerminal, Read},
-    path::Path,
-};
+use std::{fs::File, io::Read, path::Path, sync::atomic::AtomicBool};
 
 use crate::ai::config_schema::AiConfig;
 use crate::ai::shell_quote::shell_single_quote;
 use crate::ai::tools::storage::{command_output, command_runner};
+use crate::ai::{confirmation::NativeConfirmation, driver::runtime_ctx};
 use crate::cmd::run::CommandRunResult;
 
 use super::command_session::{non_empty_str_arg, resolve_session_yield};
@@ -921,35 +918,28 @@ fn confirm_gated_git_subcommand(command: &str) -> Option<&'static str> {
 
 /// Ask the user to confirm confirm-gated git subcommands (`git commit` /
 /// `git push` / `git stash` / `git checkout` / `git switch`) before running
-/// them.
-/// - Interactive terminal: red-highlighted prompt; y proceeds, n / Ctrl+C /
-///   Esc cancels.
-/// - Serve turn child with a remote confirmation channel: the question travels
-///   to the serve client (phone/browser) and the answer arrives on stdin.
-/// - Other non-interactive environments: rejected outright (fail-closed), both
-///   to avoid background processes hanging on input and to avoid silent
-///   execution.
+/// them. Native workers use the owning session's confirmation channel.
 fn confirm_git_confirm_gated_if_needed(command: &str) -> Result<(), String> {
     let Some(subcommand) = confirm_gated_git_subcommand(command) else {
         return Ok(());
     };
     let prompt = format!("\nConfirm git {subcommand}:\n{command}\nProceed? (y/n): ");
-    let confirmed = if crate::ai::serve_confirm::active() {
-        crate::ai::serve_confirm::confirm(&prompt)
-    } else {
-        if !std::io::stdin().is_terminal() {
-            return Err(format!(
-                "Command blocked: git {subcommand} requires user confirmation, but stdin is not \
-                 an interactive terminal. Do not retry the command; report to the user and wait \
-                 for explicit confirmation (or have them run it in an interactive session)."
-            ));
-        }
-        crate::commonw::prompt::prompt_yes_or_no_danger(&prompt)
-    };
-    match confirmed {
-        Some(true) => Ok(()),
-        Some(false) => Err(format!("git {subcommand} canceled by user")),
-        None => Err(format!("git {subcommand} canceled by user (Ctrl+C)")),
+    let context = runtime_ctx::try_current();
+    let unset = AtomicBool::new(false);
+    let (cancel, shutdown) = context.as_ref().map_or((&unset, &unset), |context| {
+        (
+            &*context.app_proto.cancel_stream,
+            &*context.app_proto.shutdown,
+        )
+    });
+    match NativeConfirmation::new(cancel, shutdown).ask(&prompt, true) {
+        Ok(Some(true)) => Ok(()),
+        Ok(Some(false)) => Err(format!("git {subcommand} canceled by user")),
+        Ok(None) => Err(format!("git {subcommand} canceled by user (Ctrl+C)")),
+        Err(reason) => Err(format!(
+            "Command blocked: git {subcommand} requires user confirmation, but {reason}. \
+             Do not retry the command. Report to the user and wait for explicit confirmation."
+        )),
     }
 }
 
@@ -1641,10 +1631,9 @@ mod tests {
     use super::{
         CommandOutcome, CommandOutputMetadata, MAX_COMMAND_INPUT_BYTES, MAX_COMMAND_OUTPUT_CHARS,
         SLEEP_WARNING, STALL_EXPLANATION, confirm_gated_git_subcommand,
-        confirm_git_confirm_gated_if_needed,
-        contains_sleep, execute_command, finalize_command_output, format_command_result,
-        format_command_result_with_assets, materialize_safe_shell_substitutions,
-        resolve_command_timeout, truncate_chars,
+        confirm_git_confirm_gated_if_needed, contains_sleep, execute_command,
+        finalize_command_output, format_command_result, format_command_result_with_assets,
+        materialize_safe_shell_substitutions, resolve_command_timeout, truncate_chars,
     };
     use crate::cmd::run::CommandRunResult;
     use serde_json::json;

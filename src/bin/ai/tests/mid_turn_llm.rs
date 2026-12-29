@@ -4,7 +4,10 @@ use serde_json::Value;
 use std::sync::{Arc, atomic::AtomicBool};
 
 use super::super::{
-    history::{Message, SessionStore, messages_total_chars_pub, mid_turn_llm_summarize},
+    history::{
+        Message, SessionStore, messages_total_chars_pub, mid_turn_llm_summarize,
+        mid_turn_llm_summarize_forced,
+    },
     types::{FunctionCall, ToolCall},
 };
 use super::*;
@@ -769,4 +772,56 @@ async fn mid_turn_llm_summary_caps_evidence_created_by_progressive_folding() {
         })
     }));
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn forced_summary_attempts_even_when_target_equals_current_size() {
+    let draft = "Goals:\n- Manual compaction can summarize older dialogue.";
+    let mut fixture = SummaryFixture::new("200 OK", draft).await;
+    let app = &fixture.app;
+    let messages = vec![
+        Message {
+            role: "system".to_string(),
+            content: Value::String("system prompt".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+        Message {
+            role: "user".to_string(),
+            content: Value::String(format!("早期目标 {}", "u".repeat(4_000))),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+        Message {
+            role: "assistant".to_string(),
+            content: Value::String(format!("早期结论 {}", "a".repeat(4_000))),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+        Message {
+            role: "user".to_string(),
+            content: Value::String("继续当前任务".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+    ];
+    // Manual `/compact` sets its hard target to the current size.
+    let target = messages_total_chars_pub(&messages);
+    let (compressed, before, after, effective, inserted) =
+        mid_turn_llm_summarize_forced(app, messages, 1, 4_000, target, None).await;
+    assert!(after < before, "before={before}, after={after}");
+    assert!(effective);
+    assert!(inserted);
+    assert_eq!(after, messages_total_chars_pub(&compressed));
+    let request = fixture.request().await;
+    assert!(
+        request["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("早期目标")
+    );
 }

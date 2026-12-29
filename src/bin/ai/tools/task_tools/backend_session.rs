@@ -100,7 +100,7 @@ impl Drop for BackendRunGuard {
 }
 
 /// Wait until the actual backend runner has released its guard. Aborting the async waiter is not
-/// enough: a TraeCLI `spawn_blocking` worker can still drain queued events into the progress slot.
+/// enough: the CLI runner can still drain queued events into the progress slot.
 /// Callers must invoke this outside the kernel lock, then take their terminal evidence snapshot.
 pub(crate) fn wait_for_backend_run(backend: BackendId, task_id: &str) {
     let key = (backend, task_id.to_string());

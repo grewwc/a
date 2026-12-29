@@ -602,6 +602,11 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
     if execution_mode == task_tools::ExecutionMode::External {
         wrapped = Box::pin(runtime_ctx::SUBAGENT_TASK_ID.scope(task_id.clone(), wrapped));
     }
+    if execution_mode == task_tools::ExecutionMode::KernelDriver || parent_agent_team_mode {
+        wrapped = Box::pin(crate::ai::confirmation::inherit_worker_confirmation(
+            wrapped,
+        ));
+    }
 
     let mut memory_merge = None;
     if let Some(mem_path) = private_memory_path {
@@ -682,8 +687,23 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
     }
     // `abort` only sends a cancel request; the DB, which the task may still be writing to, must
     // not be deleted until the task has actually exited.
-    let _ =
-        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(subagent_handle));
+    let drain_external_worker = join_result.is_err()
+        && parent_agent_team_mode
+        && execution_mode == task_tools::ExecutionMode::External;
+    tokio::task::block_in_place(|| {
+        let _ = tokio::runtime::Handle::current().block_on(subagent_handle);
+        if drain_external_worker {
+            task_tools::backend_session::wait_for_backend_run(backend_id, &task_id);
+        }
+    });
+    if drain_external_worker
+        && let Some(payload) = runtime_ctx::subagent_partial_evidence_payload(&phase_slot)
+        && let Ok(mut result) = result_slot.try_lock()
+        && result.parent_payload.trim().is_empty()
+        && result.final_assistant_text.trim().is_empty()
+    {
+        result.parent_payload = payload;
+    }
 
     let duration = started.elapsed();
     let elapsed_secs = duration.as_secs_f64();

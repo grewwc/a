@@ -1,11 +1,11 @@
 use std::future::Future;
-use std::io::IsTerminal;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use rust_tools::cw::SkipMap;
 
+use crate::ai::confirmation::NativeConfirmation;
 use crate::ai::middleware::tool::ToolMiddleware;
 use crate::ai::ports::tool::{ToolExecOutput, ToolExecutor};
 use crate::ai::types::{App, ToolCall, ToolResult};
@@ -250,43 +250,43 @@ enum CallDecision {
 }
 
 impl PermissionExecutor {
-    /// Resolve decisions in call order. Serve prompts observe the task's
-    /// cancellation flags while the client answers.
+    /// Resolve decisions in call order before dispatching approved tools.
     fn decide(
         &self,
         tool_calls: &[ToolCall],
         cancel: &AtomicBool,
         shutdown: &AtomicBool,
     ) -> Vec<CallDecision> {
-        let worker = crate::ai::driver::runtime_ctx::current_subagent_depth() > 0;
-        let remote = crate::ai::serve_confirm::active();
+        let confirmation = NativeConfirmation::new(cancel, shutdown);
         let mut decisions = Vec::with_capacity(tool_calls.len());
         for call in tool_calls {
             let decision = match self.permissions.check(&call.function.name) {
                 ToolPermission::Allow => CallDecision::Allow,
                 ToolPermission::Deny => CallDecision::Deny("policy=deny".to_string()),
-                ToolPermission::Ask if !remote && (worker || !std::io::stdin().is_terminal()) => {
-                    CallDecision::Deny(
-                        "policy=ask but no interactive terminal; failing closed".to_string(),
-                    )
-                }
                 ToolPermission::Ask => {
                     let question = format!("Allow tool '{}' to run? (y/n): ", call.function.name);
-                    let answer = if remote {
-                        crate::ai::serve_confirm::confirm_with_cancellation(
-                            &question, cancel, shutdown, worker,
-                        )
-                    } else {
-                        crate::commonw::prompt::prompt_yes_or_no_interruptible(&question)
-                    };
-                    match answer {
-                        Some(true) => CallDecision::Allow,
-                        Some(false) => CallDecision::Deny("declined by user".to_string()),
-                        None => CallDecision::Deny("prompt interrupted".to_string()),
+                    match confirmation.ask(&question, false) {
+                        Ok(Some(true)) => CallDecision::Allow,
+                        Ok(Some(false)) => CallDecision::Deny("declined by user".to_string()),
+                        Ok(None) => CallDecision::Deny("prompt interrupted".to_string()),
+                        Err(reason) => {
+                            CallDecision::Deny(format!("policy=ask but {reason}; failing closed"))
+                        }
                     }
                 }
             };
             decisions.push(decision);
+        }
+        // A later prompt can block long enough for the worker or parent to stop
+        // after an earlier prompt was approved. Recheck before dispatch.
+        if confirmation.is_cancelled() {
+            for (call, decision) in tool_calls.iter().zip(&mut decisions) {
+                if matches!(decision, CallDecision::Allow)
+                    && self.permissions.needs_ask(&call.function.name)
+                {
+                    *decision = CallDecision::Deny("prompt interrupted".to_string());
+                }
+            }
         }
         decisions
     }
@@ -542,9 +542,14 @@ mod tests {
 
     // ── PermissionMiddleware gating ──────────────────────
 
+    use crate::ai::background::ServeLiveKind;
+    use crate::ai::confirmation::{inherit_worker_confirmation, with_worker_confirmations};
+    use crate::ai::driver::runtime_ctx;
     use crate::ai::middleware::test_util::test_app;
+    use crate::ai::serve_confirm::{TestConfirmationChannel, with_test_confirmation_channel};
     use crate::ai::types::{FunctionCall, ToolCall};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn call(id: &str, name: &str) -> ToolCall {
         ToolCall {
@@ -605,7 +610,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_team_kernel_worker_enforces_the_parent_permission_rules() {
+    async fn native_worker_confirmation_enforces_parent_policy_without_channel() {
         use crate::ai::middleware::tool::build_tool_executor_chain;
 
         let mut parent = test_app();
@@ -643,6 +648,300 @@ mod tests {
         assert_eq!(output.tool_results[0].content, "ok:read_file");
         assert!(output.tool_results[1].content.contains("policy=deny"));
         assert!(output.tool_results[2].content.contains("policy=ask"));
+    }
+
+    fn confirmation_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    fn spawn_confirmation_worker<F: Future + Send + 'static>(
+        task_id: &str,
+        work: F,
+    ) -> tokio::task::JoinHandle<F::Output>
+    where
+        F::Output: Send + 'static,
+    {
+        tokio::spawn(inherit_worker_confirmation(
+            runtime_ctx::SUBAGENT_DEPTH.scope(
+                1,
+                runtime_ctx::SUBAGENT_TASK_ID.scope(task_id.to_string(), work),
+            ),
+        ))
+    }
+
+    async fn worker_ask_tools(mut worker: App, names: &[&str]) -> (ToolExecOutput, usize) {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let middleware =
+            PermissionMiddleware::new(ToolPermissions::new().with_default(ToolPermission::Ask));
+        let exec = middleware.wrap(Box::new(EchoExecutor { seen: seen.clone() }));
+        let calls = names.iter().map(|name| call(name, name)).collect();
+        let output = exec.execute(&mut worker, calls).await.unwrap();
+        (output, seen.load(Ordering::SeqCst))
+    }
+
+    async fn worker_confirmation_frame(
+        control: &mut TestConfirmationChannel,
+        expected: ServeLiveKind,
+    ) -> (u64, String) {
+        let (kind, payload) = tokio::time::timeout(Duration::from_secs(3), control.frames.recv())
+            .await
+            .expect("worker confirmation frame")
+            .unwrap();
+        assert_eq!(kind, expected, "{payload}");
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        (
+            payload["id"].as_u64().unwrap(),
+            payload["prompt"].as_str().unwrap_or_default().to_string(),
+        )
+    }
+
+    #[test]
+    fn native_worker_confirmation_serve_correlates_concurrent_permission_and_git() {
+        let _env = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        with_test_confirmation_channel(|mut control| {
+            confirmation_runtime().block_on(with_worker_confirmations(
+                false,
+                Arc::new(AtomicBool::new(false)),
+                async {
+                    let permission = spawn_confirmation_worker("permission-worker", async {
+                        worker_ask_tools(test_app(), &["write_file"]).await
+                    });
+                    let (first, prompt) =
+                        worker_confirmation_frame(&mut control, ServeLiveKind::ConfirmRequest)
+                            .await;
+                    assert!(
+                        prompt.contains("[Subagent permission-worker] Allow tool 'write_file'"),
+                        "{prompt}"
+                    );
+
+                    let (started, waiting) = tokio::sync::oneshot::channel();
+                    let git = spawn_confirmation_worker("git-worker", async {
+                        started.send(()).unwrap();
+                        crate::ai::tools::command_tools::execute_command(&serde_json::json!({
+                            "command": "git -C /dev/null switch confirmation-fixture"
+                        }))
+                    });
+                    waiting.await.unwrap();
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(75), control.frames.recv())
+                            .await
+                            .is_err()
+                    );
+
+                    control.reply(first, Some("yes"));
+                    assert_eq!(
+                        worker_confirmation_frame(&mut control, ServeLiveKind::ConfirmDone)
+                            .await
+                            .0,
+                        first
+                    );
+                    let (second, prompt) =
+                        worker_confirmation_frame(&mut control, ServeLiveKind::ConfirmRequest)
+                            .await;
+                    assert_ne!(first, second);
+                    assert!(prompt.contains("[Subagent git-worker]"), "{prompt}");
+                    assert!(
+                        prompt.contains("git -C /dev/null switch confirmation-fixture"),
+                        "{prompt}"
+                    );
+                    control.reply(first, Some("yes"));
+                    control.reply(second, Some("no"));
+                    assert_eq!(
+                        worker_confirmation_frame(&mut control, ServeLiveKind::ConfirmDone)
+                            .await
+                            .0,
+                        second
+                    );
+                    let (permission, executed) = permission.await.unwrap();
+                    assert_eq!(executed, 1);
+                    assert_eq!(permission.tool_results[0].content, "ok:write_file");
+                    assert_eq!(
+                        git.await.unwrap().unwrap_err(),
+                        "git switch canceled by user"
+                    );
+                },
+            ));
+        });
+    }
+
+    #[test]
+    fn native_worker_confirmation_parent_exit_releases_active_and_queued_asks() {
+        let _env = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        with_test_confirmation_channel(|mut control| {
+            confirmation_runtime().block_on(async {
+                let (active, queued, pending_id) =
+                    with_worker_confirmations(false, Arc::new(AtomicBool::new(false)), async {
+                        let active = spawn_confirmation_worker("active", async {
+                            worker_ask_tools(test_app(), &["read_file", "write_file"]).await
+                        });
+                        let (first, _) =
+                            worker_confirmation_frame(&mut control, ServeLiveKind::ConfirmRequest)
+                                .await;
+                        control.reply(first, Some("yes"));
+                        worker_confirmation_frame(&mut control, ServeLiveKind::ConfirmDone).await;
+                        let (pending_id, _) =
+                            worker_confirmation_frame(&mut control, ServeLiveKind::ConfirmRequest)
+                                .await;
+                        let queued = spawn_confirmation_worker("queued", async {
+                            worker_ask_tools(test_app(), &["apply_patch"]).await
+                        });
+                        (active, queued, pending_id)
+                    })
+                    .await;
+
+                assert_eq!(
+                    worker_confirmation_frame(&mut control, ServeLiveKind::ConfirmDone)
+                        .await
+                        .0,
+                    pending_id
+                );
+                for worker in [active, queued] {
+                    let (output, executed) = tokio::time::timeout(Duration::from_secs(3), worker)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(executed, 0);
+                    assert!(
+                        output
+                            .tool_results
+                            .iter()
+                            .all(|result| result.content.contains("prompt interrupted"))
+                    );
+                }
+                assert!(control.frames.try_recv().is_err());
+            });
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_worker_confirmation_local_pty_serializes_answers() {
+        const FIXTURE: &str = "A_NATIVE_WORKER_CONFIRMATION_PTY_TEST";
+        if std::env::var_os(FIXTURE).is_some() {
+            use crate::commonw::prompt::{
+                acquire_background_stdin, acquire_foreground_stdin_without_queueing,
+                foreground_stdin_requested,
+            };
+            use std::{thread, time::Instant};
+
+            confirmation_runtime().block_on(async {
+                // A TTY by itself grants no input to a worker.
+                let (output, executed) = spawn_confirmation_worker("detached", async {
+                    worker_ask_tools(test_app(), &["read_file"]).await
+                })
+                .await
+                .unwrap();
+                assert_eq!(executed, 0);
+                assert!(output.tool_results[0].content.contains("failing closed"));
+
+                let (ready, acquired) = tokio::sync::oneshot::channel();
+                let listener = thread::spawn(move || {
+                    let _stdin = acquire_background_stdin().unwrap();
+                    ready.send(()).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !foreground_stdin_requested() {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                });
+                acquired.await.unwrap();
+                with_worker_confirmations(true, Arc::new(AtomicBool::new(false)), async {
+                    let tasks = ["read_file", "write_file"].map(|name| {
+                        spawn_confirmation_worker(name, async move {
+                            worker_ask_tools(test_app(), &[name]).await
+                        })
+                    });
+                    listener.join().unwrap();
+                    assert!(acquire_foreground_stdin_without_queueing().is_none());
+                    println!("status redraw yielded");
+                    let [first, second] = tasks;
+                    let (first, first_count) = first.await.unwrap();
+                    let (second, second_count) = second.await.unwrap();
+                    assert_eq!(first_count + second_count, 1);
+                    assert!(
+                        [first, second]
+                            .into_iter()
+                            .any(|out| out.tool_results[0].content.contains("declined by user"))
+                    );
+                })
+                .await;
+            });
+            return;
+        }
+
+        let output = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"
+import errno
+import os
+import pty
+import select
+import subprocess
+import sys
+import time
+
+master, slave = pty.openpty()
+child = subprocess.Popen([sys.argv[1], '--exact', sys.argv[2], '--nocapture'],
+                         stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+os.close(slave)
+output = bytearray()
+answers = 0
+try:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([master], [], [], 0.1)
+        if ready:
+            try:
+                output.extend(os.read(master, 4096))
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+        prompts = output.count(b'(y/n): ')
+        if answers == 0 and prompts == 1 and b'status redraw yielded' in output:
+            os.write(master, b'yy')
+            answers = 1
+        elif answers == 1 and prompts == 2:
+            os.write(master, b'n')
+            answers = 2
+    assert child.wait(timeout=1) == 0
+    assert answers == 2
+    for name in (b'read_file', b'write_file'):
+        assert b'[Subagent ' + name + b']' in output
+    assert b'[Subagent detached]' not in output
+except BaseException:
+    sys.stderr.buffer.write(output)
+    raise
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    os.close(master)
+"#,
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .arg(format!(
+                "{}::native_worker_confirmation_local_pty_serializes_answers",
+                module_path!().split_once("::").unwrap().1
+            ))
+            .env(FIXTURE, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]

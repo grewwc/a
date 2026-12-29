@@ -40,6 +40,17 @@ pub(in crate::ai::tools::task_tools) struct ActiveItems {
 }
 
 impl ActiveItems {
+    pub(super) fn start_item(&mut self, id: String, phase: &'static str) {
+        if !self.completed_ids.contains(&id) {
+            self.identified.insert(id, phase);
+        }
+    }
+
+    pub(super) fn complete_item(&mut self, id: String) -> bool {
+        self.identified.remove(&id);
+        self.completed_ids.insert(id)
+    }
+
     fn start(&mut self, value: &Value) {
         let phase = item_phase(value);
         if let Some(id) = item_id(value) {
@@ -116,21 +127,10 @@ pub(in crate::ai::tools::task_tools) fn record_event(
     if let Ok(value) = serde_json::from_str::<Value>(line) {
         if let Some(kind) = value.get("type").and_then(Value::as_str) {
             let (phase, activity) = event_progress(kind, &value, active_items);
-            let mut checkpoints = Vec::new();
             if let Some(text) = completed_agent_message(&value)
-                && let Some(slot) = spec.phase_slot.as_ref()
+                && spec.phase_slot.is_some()
             {
-                let remaining = message_text(text, |summary, body| {
-                    checkpoints.push((summary.to_string(), body.to_string()));
-                });
-                crate::ai::driver::runtime_ctx::append_subagent_completed_message_to_slot(
-                    slot, &remaining,
-                );
-                for (summary, body) in checkpoints {
-                    crate::ai::driver::runtime_ctx::publish_subagent_checkpoint_to_slot(
-                        slot, &summary, &body,
-                    );
-                }
+                publish_completed_message(spec, text);
             }
             publish_activity(spec, phase, &activity);
         }
@@ -139,6 +139,24 @@ pub(in crate::ai::tools::task_tools) fn record_event(
         stdout.push('\n');
     }
     stdout.push_str(line);
+}
+
+pub(super) fn publish_completed_message(spec: &ExternalSubagentSpec, text: &str) -> String {
+    let mut checkpoints = Vec::new();
+    let remaining = message_text(text, |summary, body| {
+        if spec.phase_slot.is_some() {
+            checkpoints.push((summary.to_owned(), body.to_owned()));
+        }
+    });
+    if let Some(slot) = &spec.phase_slot {
+        crate::ai::driver::runtime_ctx::append_subagent_completed_message_to_slot(slot, &remaining);
+        for (summary, body) in checkpoints {
+            crate::ai::driver::runtime_ctx::publish_subagent_checkpoint_to_slot(
+                slot, &summary, &body,
+            );
+        }
+    }
+    remaining
 }
 
 /// Only complete explicit checkpoint blocks become parent progress; ordinary messages,

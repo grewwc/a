@@ -26,6 +26,10 @@ fn pty_pair() -> (std::fs::File, std::fs::File) {
 
 /// Spawn the host fixture on a temp registry root and return (root, socket).
 fn start_host(worker: Command) -> (PathBuf, PathBuf) {
+    start_host_with(|_| worker)
+}
+
+fn start_host_with(worker: impl FnOnce(&Path) -> Command) -> (PathBuf, PathBuf) {
     // macOS caps Unix socket paths at SUN_LEN (104 bytes); temp_dir() on macOS
     // is already ~70 bytes, so keep the test root short and under /tmp.
     let root = std::path::PathBuf::from("/tmp")
@@ -34,10 +38,94 @@ fn start_host(worker: Command) -> (PathBuf, PathBuf) {
     let name = registry::bootstrap_name(&uuid::Uuid::new_v4().to_string()).unwrap();
     let token = "test-token".to_string();
     let socket = root.join(&name);
+    let worker = worker(&socket);
     let root2 = root.clone();
     let name2 = name.clone();
     thread::spawn(move || host::fixture(root2, name2, token, worker));
     (root, socket)
+}
+
+#[test]
+fn foreground_confirmation_cancels_on_client_eof_without_consuming_reattached_input() {
+    const WORKER_SOCKET: &str = "A_TEST_CONFIRMATION_HOST_SOCKET";
+    const QUESTION: &str = "Allow foreground command?";
+    if let Some(socket) = std::env::var_os(WORKER_SOCKET) {
+        super::WORKER
+            .set(super::Worker {
+                socket: socket.into(),
+                token: "test-token".into(),
+                initial_terminal: "first".into(),
+            })
+            .ok()
+            .unwrap();
+        let channel = crate::ai::confirmation::ConfirmationChannel::current(true, false).unwrap();
+        assert_eq!(channel.ask(QUESTION, QUESTION, || false), None);
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        assert_eq!(line, "yes for the next input\n");
+        println!("next input received");
+        return;
+    }
+
+    let (root, socket) = start_host_with(|socket| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        let module = module_path!().split_once("::").unwrap().1;
+        command
+            .arg("--exact")
+            .arg(format!("{module}::foreground_confirmation_cancels_on_client_eof_without_consuming_reattached_input"))
+            .arg("--nocapture")
+            .env(WORKER_SOCKET, socket);
+        command
+    });
+    let attach_peer = |terminal: &str| {
+        let mut stream = connect_socket(&socket, Duration::from_secs(3));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        wire::write_json(
+            &mut stream,
+            wire::REQUEST,
+            &wire::Request::Attach {
+                terminal: terminal.into(),
+                window: window(),
+            },
+        )
+        .unwrap();
+        let (kind, data) = wire::read_frame(&mut stream).unwrap();
+        assert_eq!(kind, wire::REPLY);
+        assert!(
+            serde_json::from_slice::<wire::Reply>(&data)
+                .unwrap()
+                .error
+                .is_none()
+        );
+        stream
+    };
+    let mut first = attach_peer("first");
+    let mut output = String::new();
+    while !output.contains(QUESTION) {
+        let (kind, data) = wire::read_frame(&mut first).unwrap();
+        assert_eq!(kind, wire::OUTPUT);
+        output.push_str(&String::from_utf8_lossy(&data));
+    }
+    drop(first);
+
+    let mut second = attach_peer("second");
+    second
+        .write_all(&wire::frame(wire::INPUT, b"yes for the next input\n").unwrap())
+        .unwrap();
+    output.clear();
+    loop {
+        let (kind, data) = wire::read_frame(&mut second).unwrap();
+        if kind == wire::EXIT {
+            assert_eq!(i32::from_be_bytes(data.try_into().unwrap()), 0, "{output}");
+            break;
+        }
+        assert_eq!(kind, wire::OUTPUT);
+        output.push_str(&String::from_utf8_lossy(&data));
+    }
+    assert!(output.contains("next input received"), "{output}");
+    let _ = std::fs::remove_dir_all(root);
 }
 
 fn connect_socket(socket: &Path, timeout: Duration) -> UnixStream {
@@ -274,6 +362,16 @@ fn detach_keeps_worker_and_reattach_replays_output() {
     let mut worker = Command::new("/bin/sh");
     worker.args(["-c", "printf 'first\\n'; read line"]);
     let (root, socket) = start_host(worker);
+    let attachment = || {
+        wire::rpc(
+            &socket,
+            wire::Request::Terminal {
+                token: "test-token".into(),
+            },
+        )
+        .unwrap()
+        .attachment
+    };
     // First client attaches, then the host detaches it (the `/bg` path).
     let (master1, slave1) = pty_pair();
     let before1 = termios_of(slave1.as_raw_fd());
@@ -286,6 +384,7 @@ fn detach_keeps_worker_and_reattach_replays_output() {
         tx1.send(end).unwrap();
     });
     let output1 = read_until(master1.as_raw_fd(), b"first\r\n", Duration::from_secs(5));
+    let first_attachment = attachment().unwrap();
     wire::rpc(
         &socket,
         wire::Request::Detach {
@@ -296,6 +395,7 @@ fn detach_keeps_worker_and_reattach_replays_output() {
     let end1 = rx1.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
     assert!(end1.detached);
     assert_eq!(end1.code, 0);
+    assert!(attachment().is_none());
     assert!(same_termios(&termios_of(slave1_fd), &before1));
     assert_client_reset(master1.as_raw_fd(), slave1_fd, output1);
     // Second client re-attaches and receives the replayed output, including a
@@ -311,6 +411,7 @@ fn detach_keeps_worker_and_reattach_replays_output() {
     });
     let replay = read_until(master2.as_raw_fd(), b"first\r\n", Duration::from_secs(5));
     assert!(replay.windows(4).any(|w| w == b"\x1b[2J"));
+    assert_ne!(attachment().unwrap(), first_attachment);
     write_all(master2.as_raw_fd(), b"bye\n");
     let end2 = rx2.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
     assert_eq!(end2.code, 0);

@@ -1125,6 +1125,17 @@ pub(crate) fn publish_serve_input_committed() {
     }
 }
 
+/// Report whether the whole question or close frame reached the live FIFO.
+pub(super) fn publish_serve_prompt_frame(kind: ServeLiveKind, text: &str) -> bool {
+    serve_live_streaming()
+        && text.len() <= MAX_SERVE_FRAME_BYTES
+        && write_serve_frame_inner(
+            kind,
+            text,
+            matches!(kind, ServeLiveKind::ConfirmDone | ServeLiveKind::InputDone),
+        )
+}
+
 fn write_serve_frame(kind: ServeLiveKind, text: &str) -> bool {
     write_serve_frame_inner(kind, text, false)
 }

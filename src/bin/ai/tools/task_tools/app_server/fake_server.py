@@ -3,13 +3,14 @@ import os
 from pathlib import Path
 import select
 import sys
+import time
 import uuid
 
 
 backend, scenario, fixture_dir, *args = sys.argv[1:]
 root = Path(fixture_dir)
 trae = backend == "traecli"
-if scenario == "serve-legacy" or (root / "exec-fallback").exists():
+if scenario in ("serve-legacy", "worker-unsupported") or (root / "exec-fallback").exists():
     if args[0] == "app-server":
         if trae:
             assert "--session-source" in args, args
@@ -38,9 +39,17 @@ paginated = scenario in (
     "same-turn-paginated", "serve-deferred-unwritten-paginated", "serve-disconnect-output-paginated",
     "serve-disconnect-output-delta-paginated",
 )
-assert args == ["app-server", "--listen", "stdio://"] + (
+server_args = ["app-server", "--listen", "stdio://"] + (
     ["--session-source", "exec"] if trae else ["--disable", "multi_agent", "--disable", "multi_agent_v2"]
-), args
+)
+fresh_thread_config = {} if trae else {"agents.enabled": False}
+if scenario.startswith("worker-"):
+    assert args[:len(server_args)] == server_args, args
+    overrides = args[len(server_args):]
+    assert len(overrides) == 2 and overrides[0] == "-c", args
+    assert overrides[1].startswith("mcp_servers.") and "--session-mcp" in overrides[1], args
+else:
+    assert args == server_args, args
 assert os.environ["AI_AGENT_COMMAND"] == "1"
 assert os.environ["APP_SERVER_FIXTURE_ENV"] == "inherited"
 
@@ -84,6 +93,14 @@ def turn_event(method, turn_id, status, thread=None):
 
 def event(method, **params):
     notify(method, threadId=thread_id, turnId=active, **params)
+
+
+def command_approval_fields():
+    fields = {"startedAtMs": 0}
+    if not trae:
+        assert managed_human_approval, "Codex requires both initialize capabilities"
+        fields.update(kind="humanCommand", availableDecisions=["accept", "decline", "cancel"])
+    return fields
 
 
 def usage(input_tokens, output_tokens, cached, reasoning):
@@ -132,6 +149,230 @@ def serve_ok(request, item, turn_id=active):
     else:
         item["clientId"] = params["clientUserMessageId"]
     return result
+
+
+def approval_turn(start, record):
+    command_id = start["id"]
+    file_id = str(command_id)
+    all_requests = scenario in ("serve-confirm", "serve-confirm-unavailable")
+    scope = {"threadId": thread_id, "turnId": active}
+    command_method = "item/commandExecution/requestApproval"
+    command = {
+        "id": command_id,
+        "method": command_method,
+        "params": {**scope, **command_approval_fields(), "itemId": "cmd-approval", "command": "printf fixture",
+                   "cwd": cwd, "reason": "exercise CLI approval"},
+    }
+
+    def read_response(id):
+        response = record(json.loads(sys.stdin.readline()))
+        assert type(response["id"]) is type(id) and response["id"] == id, response
+        return response
+
+    def ask(id, method, **params):
+        emit({"id": id, "method": method, "params": params})
+        return read_response(id)
+
+    emit(command)
+    if scenario == "serve-confirm":
+        # Same-direction duplicates cannot answer the opposite-direction RPC
+        # or present this approval twice.
+        emit(command)
+    turn_event("turn/started", active, "inProgress")
+    if scenario not in ("serve-confirm-stop", "serve-confirm-shutdown", "serve-confirm-eof"):
+        event("item/started", item={
+            "type": "commandExecution", "id": "cmd-approval", "command": "printf fixture",
+        })
+
+    if scenario in ("serve-confirm-disconnect", "serve-confirm-resolved", "serve-confirm-completed"):
+        deadline = time.monotonic() + 5
+        while not (root / "release-approval").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (root / "release-approval").exists()
+        if scenario == "serve-confirm-disconnect":
+            return
+        if scenario == "serve-confirm-completed":
+            reply(start, {"turn": turn(active, "completed")})
+            turn_event("turn/completed", active, "completed")
+            for line in sys.stdin:
+                record(json.loads(line))
+            return
+        notify("serverRequest/resolved", threadId=thread_id, requestId=command_id)
+    else:
+        early_interrupt = None
+        if scenario in ("serve-confirm-stop", "serve-confirm-shutdown"):
+            response = record(json.loads(sys.stdin.readline()))
+            if response.get("method") == "turn/interrupt":
+                early_interrupt = response
+            else:
+                assert response["id"] == command_id, response
+            if early_interrupt is not None:
+                read_response(command_id)
+        else:
+            read_response(command_id)
+
+    # The first approval must be handled before the start reply is available.
+    reply(start, {"turn": turn(active, "inProgress")})
+    if scenario in ("serve-confirm-stop", "serve-confirm-shutdown"):
+        interrupt = early_interrupt or record(receive("turn/interrupt"))
+        reply(interrupt, {})
+        turn_event("turn/completed", active, "interrupted")
+        sys.stdin.read()
+        return
+
+    if all_requests or scenario in ("serve-confirm-resolved", "serve-confirm-local"):
+        event("item/started", item={
+            "type": "fileChange", "id": "patch", "status": "inProgress",
+            "changes": [{"path": "fixture.txt", "kind": {"type": "add"}, "diff": "+fixture"}],
+        })
+        ask(file_id, "item/fileChange/requestApproval", **scope, itemId="patch", grantRoot=cwd)
+    if all_requests:
+        ask("command-denied", command_method, **scope, **command_approval_fields(),
+            itemId="second-command", command="printf denied")
+        event("item/started", item={"type": "commandExecution", "id": "legacy-command",
+                                   "command": "printf legacy"})
+        ask("legacy-command", "execCommandApproval", conversationId=thread_id,
+            callId="legacy-command", command=["printf", "legacy"], cwd=cwd)
+        event("item/started", item={"type": "fileChange", "id": "legacy-patch"})
+        ask("legacy-patch", "applyPatchApproval", conversationId=thread_id,
+            callId="legacy-patch", fileChanges={"old.txt": {"type": "delete", "content": ""}})
+        ask("permissions", "item/permissions/requestApproval", **scope, itemId="permissions",
+            cwd=cwd, permissions={"network": {"enabled": True}, "fileSystem": None})
+        ask("wrong-turn", command_method, threadId=thread_id, turnId="another-turn",
+            itemId="other", command="printf another")
+        ask("input", "item/tool/requestUserInput", **scope)
+        ask("elicitation", "mcpServer/elicitation/request", **scope)
+        ask("unknown", "fixture/unknown", **scope)
+    event("item/completed", item={"type": "agentMessage", "id": "final", "text": "Approval reply"})
+    turn_event("turn/completed", active, "completed")
+    for line in sys.stdin:
+        record(json.loads(line))
+
+
+def worker_fixture():
+    global thread_id, active
+    thread_id = (root / "thread-id").read_text().strip()
+
+    def record(frame):
+        with (root / "wire.jsonl").open("a") as log:
+            log.write(json.dumps(frame) + "\n")
+        return frame
+
+    record(initialize)
+    opening = record(receive(("thread/start", "thread/resume")))
+    resumed = opening["method"] == "thread/resume"
+    params = opening["params"]
+    if resumed:
+        active = "continued-turn"
+    assert params["approvalsReviewer"] == "user" and "approvalPolicy" not in params, params
+    assert params["model"] == "worker-model", params
+    if resumed:
+        assert params["threadId"] == thread_id and "config" not in params, params
+    else:
+        assert params["ephemeral"] is False, params
+        config = params.get("config", {})
+        assert config.get("agents.enabled") is fresh_thread_config.get("agents.enabled"), params
+    saved_cwd = cwd
+    if resumed and trae:
+        assert "cwd" not in params, params
+        saved_cwd = str(root / "working dir")
+    else:
+        assert params["cwd"] == cwd, params
+    sandbox = {"danger-full-access": "dangerFullAccess",
+               "workspace-write": "workspaceWrite", "read-only": "readOnly"}[params["sandbox"]]
+    result = thread_result(model=params["model"])
+    result["cwd"] = result["thread"]["cwd"] = saved_cwd
+    result["sandbox"] = {"type": sandbox}
+    if sandbox == "workspaceWrite" and not resumed:
+        roots = params["config"]["sandbox_workspace_write"]["writable_roots"]
+        assert str(root / "extra root") in roots, params
+        result["sandbox"]["writableRoots"] = roots
+    if sandbox == "readOnly":
+        if not resumed and fresh_thread_config:
+            assert params["config"] == fresh_thread_config, params
+        else:
+            assert "config" not in params, params
+    result["approvalsReviewer"] = "user"
+    if resumed:
+        result["tokenUsage"] = {"total": usage(10, 5, 2, 1), "last": usage(3, 2, 1, 1)}
+    reply(opening, result)
+
+    def report_usage():
+        baseline = (10, 5, 2, 1) if resumed else (0, 0, 0, 0)
+        total = tuple(a + b for a, b in zip(baseline, (7, 3, 1, 1)))
+        for _ in range(2):
+            event("thread/tokenUsage/updated", tokenUsage={
+                "total": usage(*total), "last": usage(7, 3, 1, 1),
+            })
+
+    start = record(receive("turn/start"))
+    assert start["params"]["effort"] == "high", start
+    assert start["params"]["threadId"] == thread_id, start
+    user_input = start["params"]["input"]
+    assert "Do the task." in user_input[0]["text"], start
+    assert ("Inherited instructions." in user_input[0]["text"]) == (not resumed), start
+    assert any(item["type"] == "localImage" for item in user_input) == (not resumed), start
+    checkpoint = "<context_checkpoint>\nsummary: Saved work\nfixture evidence\n</context_checkpoint>"
+    notify("item/completed", threadId=other_thread, turnId=active,
+           item={"type": "agentMessage", "id": "foreign", "text": "foreign result"})
+    turn_event("turn/started", active, "inProgress")
+    notify("item/completed", threadId=thread_id, turnId="stale-turn",
+           item={"type": "agentMessage", "id": "stale", "text": "stale result"})
+    event("item/completed", item={"type": "agentMessage", "id": "checkpoint", "text": checkpoint})
+    scope = {"threadId": thread_id, "turnId": active, "cwd": saved_cwd}
+    emit({
+        "id": start["id"], "method": "item/commandExecution/requestApproval",
+        "params": {**scope, **command_approval_fields(), "itemId": "command", "command": "printf worker"},
+    })
+    (root / "awaiting-approval").touch()
+    if scenario == "worker-disconnect":
+        deadline = time.monotonic() + 5
+        while not (root / "release-approval").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return
+
+    response = record(json.loads(sys.stdin.readline()))
+    if scenario in ("worker-stop-drain", "worker-stop-stalled"):
+        if response.get("method") != "turn/interrupt":
+            assert response["result"] == {"decision": "cancel"}, response
+            response = record(receive("turn/interrupt"))
+        assert response["params"] == {"threadId": thread_id, "turnId": active}, response
+        checkpoint = "<context_checkpoint>\nsummary: Saved during stop\nqueued checkpoint\n</context_checkpoint>"
+        event("item/completed", item={"type": "agentMessage", "id": "stop-checkpoint", "text": checkpoint})
+        if scenario == "worker-stop-drain":
+            reply(response, {})
+            turn_event("turn/completed", active, "interrupted")
+        event("item/completed", item={"type": "agentMessage", "id": "stop-report", "text": "Queued worker report"})
+        if scenario == "worker-stop-drain":
+            turn_event("turn/completed", active, "interrupted")
+        report_usage()
+        sys.stdin.read()
+        return
+    if response.get("method") == "turn/interrupt":
+        reply(response, {})
+        turn_event("turn/completed", active, "interrupted")
+        return
+    assert response["id"] == start["id"], response
+    reply(start, {"turn": turn(active, "inProgress")})
+    if scenario == "worker-approval":
+        emit({
+            "id": "patch", "method": "item/fileChange/requestApproval",
+            "params": {**scope, "itemId": "file", "grantRoot": saved_cwd,
+                       "changes": [{"path": "fixture.txt", "kind": {"type": "add"}}]},
+        })
+        assert record(json.loads(sys.stdin.readline()))["id"] == "patch"
+        emit({
+            "id": "cancel", "method": "item/commandExecution/requestApproval",
+            "params": {**scope, **command_approval_fields(), "itemId": "second-command", "command": "printf second"},
+        })
+        assert record(json.loads(sys.stdin.readline()))["id"] == "cancel"
+    event("item/completed", item={"type": "agentMessage", "id": "report", "text": "Worker report"})
+    event("item/completed", item={"type": "agentMessage", "id": "final", "text": "Worker final"})
+    event("item/completed", item={"type": "agentMessage", "id": "final", "text": "Duplicate final"})
+    turn_event("turn/completed", active, "completed")
+    report_usage()
+    for line in sys.stdin:
+        record(json.loads(line))
 
 
 def serve_fixture():
@@ -183,6 +424,7 @@ def serve_fixture():
     assert thread["params"]["sandbox"] == "danger-full-access"
     assert thread["params"]["cwd"] == cwd
     assert thread["params"]["model"] == "fixture-model"
+    assert "approvalPolicy" not in thread["params"], thread
     if thread["method"] == "thread/resume":
         assert thread["params"]["threadId"] == thread_id
     opened.touch()
@@ -250,8 +492,27 @@ def serve_fixture():
     start = read("turn/start")
     assert start["params"]["threadId"] == thread_id
     assert start["params"]["effort"] == "high"
-    for value in start["params"]["input"][1:]:
-        assert value["type"] == "localImage" and Path(value["path"]).read_bytes() == b"fixture image"
+    for index, value in enumerate(start["params"]["input"][1:]):
+        assert value["type"] == "localImage", value
+        image = Path(value["path"]).read_bytes()
+        if scenario == "serve-inline-images":
+            (root / f"image-{index}").write_bytes(image)
+        else:
+            assert image == b"fixture image", value
+    if scenario.startswith("serve-confirm"):
+        approval_turn(start, record)
+        return
+    if scenario in ("serve-local-compaction-only", "serve-local-command-only"):
+        reply(start, {"turn": turn(active, "inProgress")})
+        turn_event("turn/started", active, "inProgress")
+        event("queue/status", operation="contextCompaction", state="queued")
+        event("thread/compacted")
+        if scenario == "serve-local-command-only":
+            event("item/started", item={"type": "commandExecution", "id": "command",
+                                       "command": "printf fixture"})
+        turn_event("turn/completed", active, "completed")
+        sys.stdin.read()
+        return
     if scenario == "serve-missing-thread":
         # End the first turn before any queued note can be admitted.
         reply(start, {"turn": turn(active, "interrupted")})
@@ -323,7 +584,7 @@ def serve_fixture():
         sys.stdin.read()
         return
 
-    if scenario == "serve-upload":
+    if scenario in ("serve-upload", "serve-inline-images"):
         turn_event("turn/completed", active, "completed")
         sys.stdin.read()
         return
@@ -517,11 +778,28 @@ def serve_fixture():
 initialize = receive("initialize")
 client = initialize["params"]["clientInfo"]
 assert client["name"] == "a" and client["version"], client
-assert set(initialize["params"]) == {"clientInfo"}, initialize
+capabilities = initialize["params"].get("capabilities", {})
+managed_human_approval = (
+    capabilities.get("experimentalApi") is True and capabilities.get("requiredHumanApproval") is True
+)
+if trae:
+    assert set(initialize["params"]) == {"clientInfo"}, initialize
+elif scenario != "managed-handshake-incomplete":
+    assert set(initialize["params"]) == {"clientInfo", "capabilities"}, initialize
+    assert managed_human_approval, initialize
 print(json.dumps({
     "id": initialize["id"],
     "error": {"code": -1, "message": "stderr-only diagnostic"},
 }), file=sys.stderr, flush=True)
+if scenario.startswith("serve-confirm"):
+    emit({
+        "id": "initialize-approval", "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": (root / "thread-id").read_text().strip(), "turnId": active,
+                   "itemId": "startup", "command": "printf startup"},
+    })
+    assert json.loads(sys.stdin.readline()) == {
+        "id": "initialize-approval", "result": {"decision": "decline"},
+    }
 reply(initialize, {
     "userAgent": backend + "/fixture",
     "traeHome" if trae else "codexHome": os.path.dirname(cwd),
@@ -530,8 +808,50 @@ reply(initialize, {
 })
 assert json.loads(sys.stdin.readline()) == {"method": "initialized"}
 
+if scenario == "managed-handshake-incomplete":
+    start = receive("turn/start")
+    assert not managed_human_approval
+    result = turn(active, "failed")
+    result["error"] = {"message": "The client did not opt into required human approval"}
+    reply(start, {"turn": result})
+    sys.stdin.read()
+    sys.exit()
+
+if scenario == "approval-turn-scope":
+    first = receive("turn/start")
+    reply(first, {"turn": turn("retired-turn", "completed")})
+    # The next request arrives before any completion notification.
+    next_start = receive("turn/start")
+    assert next_start["params"]["threadId"] == thread_id
+
+    def request_approval(id, turn_id):
+        emit({"id": id, "method": "item/commandExecution/requestApproval",
+              "params": {"threadId": thread_id, "turnId": turn_id, "itemId": id,
+                         "command": "printf fixture", **command_approval_fields()}})
+
+    request_approval("stale", "retired-turn")
+    assert json.loads(sys.stdin.readline()) == {"id": "stale", "result": {"decision": "decline"}}
+    turn_event("turn/started", "retired-turn", "inProgress")
+    request_approval("unmatched", "unmatched-turn")
+    request_approval("current", active)
+    turn_event("turn/completed", "retired-turn", "completed")
+    turn_event("turn/started", active, "inProgress")
+    assert json.loads(sys.stdin.readline()) == {"id": "unmatched", "result": {"decision": "decline"}}
+    assert json.loads(sys.stdin.readline()) == {"id": "current", "result": {"decision": "accept"}}
+    emit({"id": "unscoped", "method": "execCommandApproval",
+          "params": {"conversationId": thread_id, "callId": "retired-call",
+                     "command": ["printf", "stale"]}})
+    assert json.loads(sys.stdin.readline())["result"]["decision"].get("denied")
+    reply(next_start, {"turn": turn(active, "inProgress")})
+    sys.stdin.read()
+    sys.exit()
+
 if scenario.startswith("serve-"):
     serve_fixture()
+    sys.exit()
+
+if scenario.startswith("worker-"):
+    worker_fixture()
     sys.exit()
 
 if scenario == "resume-errors":
@@ -571,7 +891,10 @@ base_params = {
     }},
 }
 start_thread = receive("thread/start")
-assert start_thread["params"] == {**base_params, "ephemeral": False}, start_thread
+assert start_thread["params"] == {
+    **base_params, "ephemeral": False,
+    "config": {**base_params["config"], **fresh_thread_config},
+}, start_thread
 reply(start_thread, thread_result())
 resume = receive("thread/resume")
 resume_options = {"ephemeral": False} if trae else {"excludeTurns": True}

@@ -267,6 +267,7 @@ pub(in crate::ai) fn handle_sigint(
             ForegroundSubagentProbe::None => {}
         }
 
+        crate::ai::confirmation::interrupt_worker_confirmations();
         match PARKED_FOREGROUND_WAIT_STATE.compare_exchange(
             PARKED_FOREGROUND_WAIT_ACTIVE,
             PARKED_FOREGROUND_WAIT_INTERRUPTED,

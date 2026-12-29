@@ -800,7 +800,7 @@ fn execute_task_cancel_with_progress(
             Ok(true)
         })?;
         let was_pending = if cancellation_requested {
-            // The blocking TraeCLI worker drains queued stdout after the async waiter is aborted.
+            // External runners drain queued output after their async waiter is aborted.
             // Wait outside the kernel lock so its progress updates cannot deadlock with collection.
             backend_session::wait_for_backend_run(entry.backend.unwrap_or_default(), &tid);
             // Another terminal path may have won while the backend was stopping.

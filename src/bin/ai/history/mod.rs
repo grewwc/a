@@ -65,7 +65,8 @@ pub(in crate::ai) use compress::{
 #[allow(unused_imports)]
 pub(in crate::ai) use compress::{
     is_summary_note_text, message_billable_chars, messages_total_chars_pub, mid_turn_compress,
-    mid_turn_llm_summarize, truncate_last_real_user_message_to_fit,
+    mid_turn_llm_summarize, mid_turn_llm_summarize_forced,
+    truncate_last_real_user_message_to_fit,
 };
 #[allow(unused_imports)]
 pub(in crate::ai) use markdown::{messages_to_markdown, messages_to_markdown_capped};
@@ -922,7 +923,8 @@ fn context_projection_fingerprint(
     // v55: folded projections use clearer no-archive recovery wording and source-bound summary metadata.
     // v56: keep proxy transcripts out of the native context projection.
     // v57: exclude proxy inputs with captured upload bindings.
-    const PROJECTION_VERSION: u8 = 57;
+    // v58: coalesce legacy summaries only within contiguous note runs.
+    const PROJECTION_VERSION: u8 = 58;
     projection_policy_cache_key(
         PROJECTION_VERSION,
         history_count,
@@ -1125,10 +1127,12 @@ pub(crate) async fn compact_session_history_manually_with_app(
     cwd: Option<&Path>,
 ) -> Result<ManualCompactionOutcome, Box<dyn std::error::Error>> {
     compact_session_history_manually_with(app, cwd, |messages| async move {
-        // Manual compaction summarizes older dialogue, without forcing the hard
-        // budget backstop to shrink protected content just to meet a made-up cap.
+        // Manual compaction summarizes older dialogue via the forced entry:
+        // `hard_target` is the current size, so the ordinary under-budget
+        // shortcut would otherwise skip the summarizer entirely. Candidate net
+        // reduction and archive safeguards still apply inside the compressor.
         let target = messages_total_chars_pub(&messages);
-        let (messages, _, _, _, summary_inserted) = compress::mid_turn_llm_summarize(
+        let (messages, _, _, _, summary_inserted) = compress::mid_turn_llm_summarize_forced(
             app,
             messages,
             1,
@@ -1764,7 +1768,12 @@ mod tests {
         let live = context_projection_fingerprint(0, params.0, params.1, params.2, params.3, None);
         assert_eq!(
             live,
-            projection_policy_cache_key(55, 0, params.0, params.1, params.2, params.3, None)
+            projection_policy_cache_key(58, 0, params.0, params.1, params.2, params.3, None)
+        );
+        assert_ne!(
+            live,
+            projection_cache_key(57, params.0, params.1, params.2, params.3),
+            "v57 snapshots used the old cross-message summary merge"
         );
         assert_ne!(
             live,

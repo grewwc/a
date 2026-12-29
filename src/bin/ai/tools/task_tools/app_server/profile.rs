@@ -33,8 +33,8 @@ impl AppServerProfile {
         }
     }
 
-    pub(super) fn command(self, cwd: &Path) -> Command {
-        let mut command = Command::new((self.binary)());
+    pub(super) fn command(self, cwd: &Path, binary: Option<&str>) -> Command {
+        let mut command = Command::new(binary.map_or_else(self.binary, str::to_owned));
         self.configure(&mut command, cwd);
         command
     }
@@ -52,6 +52,19 @@ impl AppServerProfile {
                 command.args(["--session-source", "exec"]);
             }
         }
+    }
+
+    pub(super) fn initialize_params(self) -> Value {
+        let mut params = json!({
+            "clientInfo": {"name": "a", "version": env!("CARGO_PKG_VERSION")},
+        });
+        if self.protocol == AppServerProtocol::Codex {
+            params["capabilities"] = json!({
+                "experimentalApi": true,
+                "requiredHumanApproval": true,
+            });
+        }
+        params
     }
 
     pub(super) fn steer_id(self, delivery_id: &str) -> SteerId {
@@ -275,19 +288,4 @@ pub(super) fn startup_failure(error: AppServerError, stderr: &str) -> AppServerE
         return AppServerError::Unsupported(line.trim().to_owned());
     }
     error
-}
-
-pub(super) fn decline_server_request(method: &str) -> Option<Value> {
-    Some(match method {
-        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-            json!({"decision": "decline"})
-        }
-        "execCommandApproval" | "applyPatchApproval" => {
-            json!({"decision": {"denied": {"rejection": "No approval was granted"}}})
-        }
-        "item/permissions/requestApproval" => json!({"permissions": {}, "scope": "turn"}),
-        "mcpServer/elicitation/request" => json!({"action": "decline"}),
-        "item/tool/requestUserInput" => json!({"answers": {}}),
-        _ => return None,
-    })
 }

@@ -45,6 +45,15 @@ pub(crate) enum AppServerEventKind {
         item_id: String,
         text: String,
         failed: bool,
+        started: bool,
+        phase: &'static str,
+    },
+    ItemFinished {
+        item_id: String,
+    },
+    ItemStarted {
+        item_id: String,
+        phase: &'static str,
     },
     Compaction(AppServerCompaction),
     Usage(AppServerUsage),
@@ -90,6 +99,7 @@ impl AppServerUsage {
 pub(crate) struct AppServerEvents {
     notifications: RpcNotifications,
     protocol: AppServerProtocol,
+    track_items: bool,
 }
 
 pub(crate) struct AppServerSteerResponse {
@@ -107,11 +117,15 @@ impl AppServerEvents {
         Self {
             notifications,
             protocol,
+            track_items: false,
         }
     }
 
+    pub(in crate::ai::tools::task_tools) fn track_items(&mut self) {
+        self.track_items = true;
+    }
+
     /// Events are independent of RPC responses. Compare the whole turn ID when routing them.
-    #[cfg(test)]
     pub(crate) async fn next(&mut self) -> Result<AppServerEvent, AppServerError> {
         loop {
             if let AppServerMessage::Event(event) = self.next_message().await? {
@@ -174,12 +188,16 @@ impl AppServerEvents {
                     .to_owned(),
             },
             "item/started" | "item/completed" => {
-                let Some(item) =
-                    item_event(&params["item"], method == "item/started", self.protocol)?
-                else {
-                    return Ok(None);
-                };
-                item
+                let item = &params["item"];
+                let started = method == "item/started";
+                match item_event(item, started, self.protocol)? {
+                    Some(event) => event,
+                    None if self.track_items => match item_lifecycle(item, started)? {
+                        Some(event) => event,
+                        None => return Ok(None),
+                    },
+                    None => return Ok(None),
+                }
             }
             "thread/compacted" => Compaction(AppServerCompaction::Completed),
             "queue/status"
@@ -266,6 +284,8 @@ fn item_event(
                     |text| format!("web search: {}", truncate_head(text, 80)),
                 ),
                 failed: false,
+                started,
+                phase: "running tool",
             }
         }
         Some("dynamicToolCall") => {
@@ -281,6 +301,8 @@ fn item_event(
                 item_id: id()?,
                 text: format!("tool {}", truncate_head(&name, 80)),
                 failed: !started && (item["status"] == "failed" || item["success"] == false),
+                started,
+                phase: "running tool",
             }
         }
         Some(kind @ ("commandExecution" | "fileChange" | "mcpToolCall")) => {
@@ -302,11 +324,39 @@ fn item_event(
                 item_id: id()?,
                 text,
                 failed,
+                started,
+                phase: if kind == "commandExecution" {
+                    "running command"
+                } else {
+                    "running tool"
+                },
             }
         }
         _ => return Ok(None),
     };
     Ok(Some(kind))
+}
+
+fn item_lifecycle(
+    item: &Value,
+    started: bool,
+) -> Result<Option<AppServerEventKind>, AppServerError> {
+    use AppServerEventKind::*;
+    let id = || required_string(item, "id").map(str::to_owned);
+    Ok(Some(match (item["type"].as_str(), started) {
+        (Some("reasoning"), true) => ItemStarted {
+            item_id: id()?,
+            phase: "thinking",
+        },
+        (Some("agentMessage"), true) => ItemStarted {
+            item_id: id()?,
+            phase: "writing response",
+        },
+        (Some("reasoning" | "commandExecution" | "fileChange" | "mcpToolCall"), false) => {
+            ItemFinished { item_id: id()? }
+        }
+        _ => return Ok(None),
+    }))
 }
 
 fn message_phase(item: &Value) -> Option<ProxyMessagePhase> {

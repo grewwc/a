@@ -7,17 +7,17 @@
 //!
 //! Frame payloads are JSON: `{"id":<u64>,"prompt":"..."}` for the request and
 //! `{"id":<u64>}` for the resolution. The stdin line carries the request id
-//! and an answer (`yes`, `no`, input text, or null on input cancellation).
+//! and an answer (`yes`, `no`, input text, or null on cancellation).
 //! The id prevents a late answer to a canceled request from deciding a later one.
 
 use std::io::BufRead;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::ai::{
     background::{self, ServeLiveKind},
-    driver::runtime_ctx,
+    confirmation::WORKER_CONFIRMATION_TIMEOUT,
 };
 
 /// Confirmation requests issued by this process, monotonic per turn child.
@@ -36,9 +36,13 @@ static ANSWERS: OnceLock<Option<Arc<AnswerChannel>>> = OnceLock::new();
 thread_local! {
     static TEST_ANSWERS: std::cell::RefCell<Option<(Arc<AnswerChannel>, Duration)>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_PUBLISHER: std::cell::RefCell<Option<TestPublisher>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-const WORKER_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(test)]
+type TestPublisher = Arc<dyn Fn(ServeLiveKind, &str) -> bool + Send + Sync>;
+
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Starting budget for the prompt text inside one frame's payload.
@@ -64,70 +68,67 @@ pub(crate) fn active() -> bool {
     background::serve_confirm_channel()
 }
 
-/// Use the current turn's cancellation flags when a synchronous tool asks.
-pub(crate) fn confirm(prompt: &str) -> Option<bool> {
-    let context = runtime_ctx::try_current();
-    let unset = AtomicBool::new(false);
-    let (cancel, shutdown) = context.as_ref().map_or((&unset, &unset), |context| {
-        (&*context.app_proto.cancel_stream, &*context.app_proto.shutdown)
-    });
-    confirm_with_cancellation(
-        prompt,
-        cancel,
-        shutdown,
-        runtime_ctx::current_subagent_depth() > 0,
-    )
+/// Capture the owning Serve child's answer channel before moving an ask to a worker.
+#[derive(Clone)]
+pub(super) struct ConfirmationChannel {
+    answers: Arc<AnswerChannel>,
+    worker_timeout: Duration,
+    #[cfg(test)]
+    publisher: Option<TestPublisher>,
 }
 
-/// The tool round drives middleware synchronously. Task timeout and cancellation
-/// set the worker's flag before aborting, so check it while queued and waiting.
-pub(super) fn confirm_with_cancellation(
-    prompt: &str,
-    cancel: &AtomicBool,
-    shutdown: &AtomicBool,
-    worker: bool,
-) -> Option<bool> {
-    let channel = answer_channel()?;
-    let worker_timeout = WORKER_CONFIRMATION_TIMEOUT;
-    #[cfg(test)]
-    let worker_timeout = TEST_ANSWERS.with(|answers| {
-        answers.borrow().as_ref().map_or(worker_timeout, |(_, timeout)| *timeout)
-    });
-    let wait = ConfirmationWait {
-        cancel,
-        shutdown,
-        deadline: worker.then(|| Instant::now() + worker_timeout),
-    };
-    let ask = || {
-        parse_confirmation(channel.exchange(
+impl ConfirmationChannel {
+    pub(super) fn current() -> Option<Self> {
+        let worker_timeout = WORKER_CONFIRMATION_TIMEOUT;
+        #[cfg(test)]
+        let worker_timeout = TEST_ANSWERS.with(|answers| {
+            answers
+                .borrow()
+                .as_ref()
+                .map_or(worker_timeout, |(_, timeout)| *timeout)
+        });
+        Some(Self {
+            answers: answer_channel()?,
+            worker_timeout,
+            #[cfg(test)]
+            publisher: TEST_PUBLISHER.with(|publisher| publisher.borrow().clone()),
+        })
+    }
+
+    pub(super) fn ask(
+        &self,
+        prompt: &str,
+        worker: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<bool> {
+        let wait = ConfirmationWait {
+            cancelled: &cancelled,
+            deadline: worker.then(|| Instant::now() + self.worker_timeout),
+        };
+        parse_confirmation(self.answers.exchange(
             prompt,
             ServeLiveKind::ConfirmRequest,
             ServeLiveKind::ConfirmDone,
             Some(&wait),
-            background::publish_serve_frame,
+            |kind, text| {
+                #[cfg(test)]
+                if let Some(publish) = &self.publisher {
+                    return publish(kind, text);
+                }
+                background::publish_serve_prompt_frame(kind, text)
+            },
         ))
-    };
-    // Keep the runtime available for the task timeout and other workers while
-    // a Serve client decides. The channel also works without a Tokio runtime.
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(ask)
-    } else {
-        ask()
     }
 }
 
 struct ConfirmationWait<'a> {
-    cancel: &'a AtomicBool,
-    shutdown: &'a AtomicBool,
+    cancelled: &'a dyn Fn() -> bool,
     deadline: Option<Instant>,
 }
 
 impl ConfirmationWait<'_> {
     fn interrupted(&self) -> bool {
-        self.cancel.load(Ordering::Acquire)
-            || self.shutdown.load(Ordering::Acquire)
+        (self.cancelled)()
             || self
                 .deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -156,14 +157,17 @@ pub(crate) fn native(request: &serde_json::Value) -> Option<String> {
         ServeLiveKind::InputRequest,
         ServeLiveKind::InputDone,
         None,
-        background::publish_serve_frame,
+        background::publish_serve_prompt_frame,
     )
 }
 
 fn answer_channel() -> Option<Arc<AnswerChannel>> {
     #[cfg(test)]
     if let Some(channel) = TEST_ANSWERS.with(|answers| {
-        answers.borrow().as_ref().map(|(channel, _)| channel.clone())
+        answers
+            .borrow()
+            .as_ref()
+            .map(|(channel, _)| channel.clone())
     }) {
         return Some(channel);
     }
@@ -212,7 +216,7 @@ impl AnswerChannel {
 
     fn deliver(&self, answer: ServeAnswer) {
         let mut state = self.lock();
-        if state.question == Some(answer.id) {
+        if !state.closed && state.question == Some(answer.id) && state.answer.is_none() {
             state.answer = Some(answer);
             self.changed.notify_all();
         }
@@ -246,7 +250,7 @@ impl AnswerChannel {
         request_kind: ServeLiveKind,
         done_kind: ServeLiveKind,
         confirmation: Option<&ConfirmationWait<'_>>,
-        publish: impl Fn(ServeLiveKind, &str),
+        publish: impl Fn(ServeLiveKind, &str) -> bool,
     ) -> Option<String> {
         let interrupted = || confirmation.is_some_and(ConfirmationWait::interrupted);
         let mut state = self.lock();
@@ -266,21 +270,23 @@ impl AnswerChannel {
         if payload.len() > MAX_PAYLOAD_BYTES {
             return None;
         }
+        if !publish(request_kind, &payload) {
+            eprintln!("[serve] Could not publish the user prompt.");
+            return None;
+        }
         state.question = Some(id);
-        publish(request_kind, &payload);
         let answer = loop {
-            if interrupted() {
+            if interrupted() || state.closed {
                 break None;
             }
             if let Some(reply) = state.answer.take() {
                 break reply.answer;
             }
-            if state.closed {
-                break None;
-            }
             state = self.wait(state, confirmation);
         };
-        publish(done_kind, &serde_json::json!({ "id": id }).to_string());
+        if !publish(done_kind, &serde_json::json!({ "id": id }).to_string()) {
+            eprintln!("[serve] Could not publish that the user prompt closed.");
+        }
         state.question = None;
         state.answer = None;
         self.changed.notify_all();
@@ -314,6 +320,15 @@ fn request_payload(id: u64, prompt: &str) -> String {
     }
 }
 
+/// Approval details must fit without using the native prompt truncation path.
+pub(super) fn fits_confirmation_frame(prompt: &str) -> bool {
+    prompt.len() <= MAX_PROMPT_BYTES
+        && serde_json::json!({"id": u64::MAX, "prompt": prompt})
+            .to_string()
+            .len()
+            <= MAX_PAYLOAD_BYTES
+}
+
 /// Truncate `text` to `budget` bytes on a char boundary.
 fn clamp_prompt(text: &str, budget: usize) -> &str {
     if text.len() <= budget {
@@ -327,9 +342,59 @@ fn clamp_prompt(text: &str, budget: usize) -> &str {
 }
 
 #[cfg(test)]
+pub(crate) struct TestConfirmationChannel {
+    answers: Arc<AnswerChannel>,
+    pub(crate) frames: tokio::sync::mpsc::UnboundedReceiver<(ServeLiveKind, String)>,
+}
+
+#[cfg(test)]
+impl TestConfirmationChannel {
+    pub(crate) fn reply(&self, id: u64, answer: Option<&str>) {
+        self.answers.deliver(ServeAnswer {
+            id,
+            answer: answer.map(str::to_owned),
+        });
+    }
+
+    pub(crate) fn close(&self) {
+        self.answers.close();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_confirmation_channel<T>(
+    test: impl FnOnce(TestConfirmationChannel) -> T,
+) -> T {
+    struct Reset;
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_ANSWERS.with(|slot| *slot.borrow_mut() = None);
+            TEST_PUBLISHER.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    let answers = Arc::new(AnswerChannel::default());
+    let (publish, frames) = tokio::sync::mpsc::unbounded_channel();
+    TEST_ANSWERS.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some((answers.clone(), WORKER_CONFIRMATION_TIMEOUT));
+    });
+    TEST_PUBLISHER.with(|slot| {
+        *slot.borrow_mut() = Some(Arc::new(move |kind, text| {
+            publish.send((kind, text.to_owned())).is_ok()
+        }));
+    });
+    let _reset = Reset;
+    test(TestConfirmationChannel { answers, frames })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    use crate::ai::driver::runtime_ctx;
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{self, Sender};
     use std::thread;
 
@@ -339,10 +404,8 @@ mod tests {
         cancel: &AtomicBool,
         timeout: Duration,
     ) -> Option<bool> {
-        let shutdown = AtomicBool::new(false);
         let wait = ConfirmationWait {
-            cancel,
-            shutdown: &shutdown,
+            cancelled: &|| cancel.load(Ordering::Acquire),
             deadline: Some(Instant::now() + timeout),
         };
         parse_confirmation(answers.exchange(
@@ -354,9 +417,111 @@ mod tests {
                 let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
                 frames
                     .send((kind as u8, payload["id"].as_u64().unwrap()))
-                    .unwrap();
+                    .is_ok()
             },
         ))
+    }
+
+    #[test]
+    fn duplicate_confirmation_answer_keeps_the_first_verdict() {
+        let answers = AnswerChannel::default();
+        answers.lock().question = Some(1);
+        for answer in ["no", "yes"] {
+            answers.deliver(ServeAnswer {
+                id: 1,
+                answer: Some(answer.to_owned()),
+            });
+        }
+        assert_eq!(
+            answers.lock().answer.as_ref().unwrap().answer.as_deref(),
+            Some("no")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_confirmation_fails_immediately_when_fifo_cannot_publish() {
+        use std::{
+            ffi::CString,
+            fs::OpenOptions,
+            io::{ErrorKind, Write},
+            os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+            process::{Command, Stdio},
+        };
+
+        const CHILD: &str = "A_TEST_CONFIRMATION_FIFO_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            background::open_serve_live_fifo_from_env();
+            background::mark_serve_child_from_env();
+            let channel = ConfirmationChannel::current().expect("Serve confirmation channel");
+            assert_eq!(channel.ask("Allow tool?", false, || false), None);
+            let state = channel.answers.lock();
+            assert!(state.question.is_none());
+            assert!(!state.closed, "the answer pipe is still open");
+            return;
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("a-confirmation-fifo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let fifo = root.join("live");
+        let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path points to a NUL-terminated path in the test directory.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        for fill_fifo in [false, true] {
+            let _reader = fill_fifo.then(|| {
+                let reader = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                    .unwrap();
+                let mut writer = OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                    .unwrap();
+                // One-byte writes leave no capacity for an atomic request.
+                loop {
+                    match writer.write(b"x") {
+                        Ok(1) => {}
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                        result => panic!("unexpected FIFO write result: {result:?}"),
+                    }
+                }
+                reader
+            });
+            let module = module_path!().split_once("::").unwrap().1;
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(format!(
+                    "{module}::serve_confirmation_fails_immediately_when_fifo_cannot_publish"
+                ))
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .env(background::SERVE_LIVE_FIFO_ENV, &fifo)
+                .env(background::SERVE_CONFIRM_ENV, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _stdin = child.stdin.take().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Could not publish the user prompt")
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -449,13 +614,15 @@ mod tests {
     fn git_confirmation_cancel_timeout_and_stop_release_the_sync_command() {
         use crate::ai::{mcp::McpClient, tools::command_tools::execute_command};
 
-        for cause in ["cancel", "timeout", "stop"] {
+        for cause in ["cancel", "timeout", "shutdown", "stop"] {
             let answers = Arc::new(AnswerChannel::default());
             let cancel = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(AtomicBool::new(false));
             let (done, result) = mpsc::channel();
             thread::scope(|scope| {
                 let worker_answers = answers.clone();
                 let worker_cancel = cancel.clone();
+                let worker_shutdown = shutdown.clone();
                 let worker = scope.spawn(move || {
                     let timeout = if cause == "timeout" {
                         Duration::from_millis(100)
@@ -463,7 +630,8 @@ mod tests {
                         Duration::from_secs(10)
                     };
                     TEST_ANSWERS.with(|slot| *slot.borrow_mut() = Some((worker_answers, timeout)));
-                    let app = crate::ai::tests::test_app_with_cancel_stream(worker_cancel);
+                    let mut app = crate::ai::tests::test_app_with_cancel_stream(worker_cancel);
+                    app.shutdown = worker_shutdown;
                     let context = runtime_ctx::DriverContext::new(
                         app,
                         Arc::new(Mutex::new(McpClient::new())),
@@ -494,11 +662,10 @@ mod tests {
                         answers.close();
                         panic!("Git question did not open for {cause}");
                     }
-                    if cause == "stop" {
-                        // Stop closes the answer pipe, which reports EOF on this channel.
-                        answers.close();
-                    } else {
-                        cancel.store(true, Ordering::Release);
+                    match cause {
+                        "stop" => answers.close(),
+                        "shutdown" => shutdown.store(true, Ordering::Release),
+                        _ => cancel.store(true, Ordering::Release),
                     }
                 }
                 let exchange = result.recv_timeout(Duration::from_secs(2));
@@ -510,14 +677,21 @@ mod tests {
                     "git commit canceled by user (Ctrl+C)",
                     "{cause}"
                 );
-                let [(ServeLiveKind::ConfirmRequest, request), (ServeLiveKind::ConfirmDone, done)] =
-                    frames.as_slice()
+                let [
+                    (ServeLiveKind::ConfirmRequest, request),
+                    (ServeLiveKind::ConfirmDone, done),
+                ] = frames.as_slice()
                 else {
                     panic!("expected a Git confirmation and its close frame")
                 };
                 let request: serde_json::Value = serde_json::from_str(request).unwrap();
                 let done: serde_json::Value = serde_json::from_str(done).unwrap();
-                assert!(request["prompt"].as_str().unwrap().contains("Confirm git commit"));
+                assert!(
+                    request["prompt"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Confirm git commit")
+                );
                 assert_eq!(request["id"], done["id"]);
                 assert!(answers.lock().question.is_none());
             });

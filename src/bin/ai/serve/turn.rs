@@ -3,6 +3,10 @@
 //! parsers defined here.
 
 use super::*;
+use std::{sync::Weak, time::Duration};
+use tokio::time::{Instant, timeout_at};
+
+pub(super) const PROXY_CONFIRM_RECONNECT_GRACE: Duration = Duration::from_secs(30);
 
 /// Server-default model, used when neither the turn nor its session specifies
 /// a model.
@@ -274,10 +278,8 @@ pub(crate) enum ConfirmKind {
 pub(crate) static NEXT_CONFIRM_TOKEN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
-/// Per-turn confirmation channel: the question the child is blocked on (if
-/// any) and the pipe that answers it. The slot lives in [`ServeState`], not in
-/// the SSE handler, so a question asked while the page is away (phone in the
-/// background, connection dropped) is still there to be answered later.
+/// The event log and confirmation endpoints share this slot. Use the same
+/// lock for attachment changes and answers so either can enforce the deadline.
 #[derive(Debug, Default)]
 pub(crate) struct ConfirmSlot {
     pub(crate) pending: Option<PendingConfirm>,
@@ -285,6 +287,77 @@ pub(crate) struct ConfirmSlot {
     /// Held here so the answer path never depends on the client that started
     /// the turn.
     pub(crate) answers: Option<std::process::ChildStdin>,
+    pub(super) clients: StreamClients,
+}
+
+#[derive(Debug)]
+pub(super) struct StreamClients {
+    count: usize,
+    detached_at: Instant,
+    grace: Duration,
+    log: Weak<SessionEventLog>,
+    expired_confirm_id: Option<u64>,
+}
+
+impl Default for StreamClients {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            detached_at: Instant::now(),
+            grace: PROXY_CONFIRM_RECONNECT_GRACE,
+            log: Weak::new(),
+            expired_confirm_id: None,
+        }
+    }
+}
+
+impl ConfirmSlot {
+    pub(super) fn attach_client(&mut self) -> bool {
+        self.check_proxy_confirmation_expiry();
+        self.clients.count += 1;
+        self.clients.count == 1
+    }
+
+    pub(super) fn detach_client(&mut self) -> bool {
+        self.clients.count -= 1;
+        if self.clients.count == 0 {
+            self.clients.detached_at = Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn expired_confirm_id(&self) -> Option<u64> {
+        self.clients.expired_confirm_id
+    }
+
+    /// Withdraw an expired proxy approval, or return the deadline still to watch.
+    fn check_proxy_confirmation_expiry(&mut self) -> Option<Instant> {
+        let pending = self.pending.as_ref()?;
+        if self.clients.count != 0 || pending.kind != ConfirmKind::Confirm {
+            return None;
+        }
+        let log = self.clients.log.upgrade()?;
+        log.proxy_backend()?;
+        let deadline = self.clients.detached_at + self.clients.grace;
+        if Instant::now() < deadline {
+            return Some(deadline);
+        }
+        let id = pending.id;
+        self.clients.expired_confirm_id = Some(id);
+        // Reconnecting clients get the close even before EOF reaches the child
+        // and cancels the backend approval.
+        log.publish("confirm_done", &serde_json::json!({ "id": id }).to_string());
+        self.dismiss_pending();
+        None
+    }
+
+    fn dismiss_pending(&mut self) {
+        if self.pending.take().is_some() {
+            self.answers = None;
+        }
+    }
 }
 
 /// Owns the session's confirmation entry for one turn: inserted before the
@@ -293,20 +366,31 @@ pub(crate) struct ConfirmGuard {
     map: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<ConfirmSlot>>>>>,
     session_id: String,
     slot: Arc<std::sync::Mutex<ConfirmSlot>>,
+    disconnect_watch: tokio::task::JoinHandle<()>,
 }
 
 impl ConfirmGuard {
     pub(crate) fn register(
         map: &Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<ConfirmSlot>>>>>,
         session_id: &str,
-        slot: Arc<std::sync::Mutex<ConfirmSlot>>,
+        answers: std::process::ChildStdin,
+        log: &Arc<SessionEventLog>,
+        reconnect_grace: Duration,
     ) -> Self {
+        let slot = Arc::clone(&log.confirmation);
+        {
+            let mut slot = slot.lock().unwrap();
+            slot.answers = Some(answers);
+            slot.clients.grace = reconnect_grace;
+            slot.clients.log = Arc::downgrade(log);
+        }
         if let Ok(mut confirms) = map.lock() {
             confirms.insert(session_id.to_string(), Arc::clone(&slot));
         }
         Self {
             map: Arc::clone(map),
             session_id: session_id.to_string(),
+            disconnect_watch: tokio::spawn(cancel_detached_proxy_confirmation(Arc::clone(log))),
             slot,
         }
     }
@@ -318,6 +402,11 @@ impl ConfirmGuard {
 
 impl Drop for ConfirmGuard {
     fn drop(&mut self) {
+        self.disconnect_watch.abort();
+        if let Ok(mut slot) = self.slot.lock() {
+            slot.pending = None;
+            slot.answers = None;
+        }
         if let Ok(mut confirms) = self.map.lock() {
             // Only clear our own entry: a stale guard must never hide a newer
             // turn's channel on the same session.
@@ -327,6 +416,22 @@ impl Drop for ConfirmGuard {
             {
                 confirms.remove(&self.session_id);
             }
+        }
+    }
+}
+
+async fn cancel_detached_proxy_confirmation(log: Arc<SessionEventLog>) {
+    let mut changes = log.subscribe();
+    loop {
+        let deadline = log
+            .confirmation
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.check_proxy_confirmation_expiry());
+        if let Some(deadline) = deadline {
+            let _ = timeout_at(deadline, changes.changed()).await;
+        } else {
+            let _ = changes.changed().await;
         }
     }
 }
@@ -359,6 +464,13 @@ pub(crate) fn confirm_slot(
     state.confirms.lock().ok()?.get(id).map(Arc::clone)
 }
 
+pub(super) fn pending_confirm(state: &ServeState, id: &str) -> Option<PendingConfirm> {
+    let slot = confirm_slot(state, id)?;
+    let mut slot = slot.lock().ok()?;
+    slot.check_proxy_confirmation_expiry();
+    slot.pending.clone()
+}
+
 /// Unblock a turn that is parked on a confirmation question.
 ///
 /// The child is blocked reading its own stdin, and neither a delivered SIGINT
@@ -384,9 +496,7 @@ pub(crate) fn dismiss_pending_confirm(
     };
     // Only a question in flight needs unblocking: dropping the pipe on a turn
     // that is merely streaming would also cancel the *next* question it asks.
-    if slot.pending.take().is_some() {
-        slot.answers = None;
-    }
+    slot.dismiss_pending();
 }
 
 pub(crate) fn conflict(msg: String) -> (StatusCode, Json<serde_json::Value>) {
@@ -419,7 +529,7 @@ pub(crate) async fn get_confirm(
     if SessionStore::validate_session_id(&id).is_err() {
         return bad_request(format!("invalid session id: {id}")).into_response();
     }
-    let pending = confirm_slot(&state, &id).and_then(|slot| slot.lock().ok()?.pending.clone());
+    let pending = pending_confirm(&state, &id);
     let local_turn = state
         .active_turns
         .lock()
@@ -517,6 +627,7 @@ pub(crate) struct ClientQuery {
 }
 
 struct AttachState {
+    _attachment: Option<StreamAttachment>,
     log: Arc<SessionEventLog>,
     /// Subscribed before the backlog snapshot, so a change landing between
     /// the snapshot and a wait is reported instead of lost.
@@ -576,8 +687,10 @@ pub(crate) async fn stream_session_events(
     let replay_proxy_backend = log
         .proxy_backend()
         .filter(|_| running || !backlog.is_empty());
+    let stream_id = log.stream_id.clone();
     let stream = stream::unfold(
         AttachState {
+            _attachment: running.then(|| log.attach_client()),
             log,
             changes,
             pending: backlog.into(),
@@ -589,6 +702,9 @@ pub(crate) async fn stream_session_events(
             loop {
                 if let Some(record) = state.pending.pop_front() {
                     state.next_seq = record.seq;
+                    if !state.log.can_replay(&record) {
+                        continue;
+                    }
                     return Some((
                         Ok::<_, std::convert::Infallible>(record.into_event()),
                         state,
@@ -619,6 +735,9 @@ pub(crate) async fn stream_session_events(
     let mut response = Sse::new(stream)
         .keep_alive(axum::response::sse::KeepAlive::default())
         .into_response();
+    response
+        .headers_mut()
+        .insert(TURN_STREAM_ID_HEADER, stream_id);
     if let Some(id) = replay_user_message_id {
         response
             .headers_mut()
@@ -692,6 +811,9 @@ pub(crate) struct ConfirmAnswerReq {
     /// Echo of the token the question was shown with.
     pub(crate) token: u64,
     pub(crate) allow: bool,
+    /// Dismiss the prompt with a cancellation, including for yes/no questions.
+    #[serde(default)]
+    pub(crate) cancel: bool,
     /// Free-text answer for an `Input` question; ignored for `Confirm` kinds.
     #[serde(default)]
     pub(crate) text: Option<String>,
@@ -723,6 +845,7 @@ pub(crate) async fn post_confirm(
             return conflict("confirmation state is unavailable".to_string()).into_response();
         }
     };
+    slot.check_proxy_confirmation_expiry();
     let Some(pending) = slot.pending.as_ref().map(|p| (p.id, p.token)) else {
         return conflict("no confirmation is pending for this session".to_string()).into_response();
     };
@@ -733,6 +856,7 @@ pub(crate) async fn post_confirm(
         return conflict("no such confirmation is pending".to_string()).into_response();
     }
     let answer = match slot.pending.as_ref() {
+        _ if req.cancel => None,
         Some(p) if p.kind == ConfirmKind::Input && req.allow => {
             let text = req.text.as_deref().unwrap_or("").trim();
             if text.is_empty() {

@@ -797,12 +797,16 @@ pub(in crate::ai) async fn run_with_cli(
     // title model request block the input UI from starting.
     turn_runtime::maybe_generate_session_title(&app, true).await;
 
-    run_loop(
-        &mut app,
-        &mcp_client,
-        mcp_probe,
-        &mut skill_manifests,
-        &mut agent_manifests,
+    crate::ai::confirmation::with_worker_confirmations(
+        !app.cli.auto_talk && !app.cli.background,
+        app.cancel_stream.clone(),
+        run_loop(
+            &mut app,
+            &mcp_client,
+            mcp_probe,
+            &mut skill_manifests,
+            &mut agent_manifests,
+        ),
     )
     .await
 }

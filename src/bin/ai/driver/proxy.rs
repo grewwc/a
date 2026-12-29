@@ -33,9 +33,9 @@ use super::{
 };
 
 mod app_server;
-mod reply;
 #[cfg(all(test, unix))]
 mod app_server_tests;
+mod reply;
 
 pub(super) const COMMANDS: [&str; 2] = ["/proxy", ":proxy"];
 
@@ -474,7 +474,8 @@ struct ProxyInput {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProxyTransport {
-    PreferAppServer,
+    AppServer,
+    #[cfg(test)]
     Exec,
 }
 
@@ -484,12 +485,7 @@ async fn submit_in_mode(
     serve_child: bool,
     uploads: &[(String, PathBuf)],
 ) -> io::Result<()> {
-    let transport = if serve_child {
-        ProxyTransport::PreferAppServer
-    } else {
-        ProxyTransport::Exec
-    };
-    submit_with_transport(app, prompt, serve_child, uploads, transport).await
+    submit_with_transport(app, prompt, serve_child, uploads, ProxyTransport::AppServer).await
 }
 
 async fn submit_with_transport(
@@ -607,29 +603,13 @@ async fn relay_submission(
     account: &LlmUsageAccount,
     transport: ProxyTransport,
 ) -> io::Result<bool> {
-    let try_app_server = transport == ProxyTransport::PreferAppServer
-        && serve_child
-        && identity.backend.resolve().app_server_profile().is_some();
-    if try_app_server
-        && let Some(result) = app_server::relay(app, prompt, input, cwd, identity, account).await?
-    {
-        return Ok(result);
+    if transport == ProxyTransport::AppServer {
+        return app_server::relay(app, prompt, input, cwd, identity, account, serve_child).await;
     }
     let input_message_id = serve_child
         .then(|| append_serve_input(app, prompt, identity.backend, &input.captured))
         .transpose()?;
-    // A startup fallback can deliver the explicit prompt through exec.
-    // Side notes wait for an app-server session to own their delivery.
-    relay_exec(
-        app,
-        input,
-        input_message_id,
-        cwd,
-        identity,
-        account,
-        !try_app_server,
-    )
-    .await
+    relay_exec(app, input, input_message_id, cwd, identity, account).await
 }
 
 fn append_serve_input(
@@ -689,7 +669,6 @@ async fn relay_exec(
     cwd: &Path,
     identity: &ExecutionIdentity,
     account: &LlmUsageAccount,
-    drain_side_notes: bool,
 ) -> io::Result<bool> {
     let serve_child = input_message_id.is_some();
     let backend = identity.backend;
@@ -819,7 +798,8 @@ async fn relay_exec(
             )?;
             outcome.publish_buffered_output(note_message_id);
         }
-        if !drain_side_notes || !serve_child || session.is_none()
+        if !serve_child
+            || session.is_none()
             || read_proxy_delivery_attempt(&app.session_history_file)?.is_some()
         {
             return Ok(true);
@@ -1141,10 +1121,7 @@ mod tests {
         use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, time::Duration};
 
         const PROMPT: &str = "  initial @skills:raw\n";
-        const NOTES: [&str; 2] = [
-            "@skills:review\n第一条",
-            "/proxy off\nsecond note",
-        ];
+        const NOTES: [&str; 2] = ["@skills:review\n第一条", "/proxy off\nsecond note"];
 
         struct FakeProxyExec {
             root: PathBuf,
@@ -1310,70 +1287,8 @@ printf '%s\n' '{"type":"turn.completed"}'
             result.unwrap();
         }
 
-        #[tokio::test]
-        async fn proxy_local_inline_image_paths_are_forwarded_to_exec() {
-            let _guard = crate::ai::test_support::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            for backend in [BackendId::CODEX, BackendId::TRAECLI] {
-                let fixture = FakeProxyExec::for_backend(backend, "fixture-thread", "");
-                let mut app = fixture.app();
-                let cwd = fixture.root.canonicalize().unwrap();
-                let assets =
-                    SessionStore::new(&app.config.history_file).session_assets_dir(&app.session_id);
-                fs::create_dir_all(&assets).unwrap();
-                let paths = [
-                    cwd.join("relative.png"),
-                    cwd.join("absolute.png"),
-                    assets.join("paste.png"),
-                ];
-                for (index, path) in paths.iter().enumerate() {
-                    fs::write(path, format!("image {index}")).unwrap();
-                }
-                let raw = format!(
-                    "Look [[image:./relative.png]]at [[image:{}]]these[[image:paste.png]]",
-                    paths[1].display()
-                );
-                let input::Submission::Proxy(prompt) =
-                    input::prepare_submission(&mut app, raw.clone(), true).unwrap()
-                else {
-                    panic!("expected a terminal proxy submission");
-                };
-                assert_eq!(prompt, raw);
-                fixture.release(1);
-                runtime_ctx::SUBAGENT_CWD
-                    .scope(cwd, submit_in_mode(&mut app, &prompt, false, &[]))
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    fs::read_to_string(fixture.root.join("1.prompt")).unwrap(),
-                    "Look at these"
-                );
-                let argv = fs::read_to_string(fixture.root.join("1.argv")).unwrap();
-                let image_args = argv
-                    .lines()
-                    .zip(argv.lines().skip(1))
-                    .filter_map(|(flag, path)| (flag == "--image").then_some(Path::new(path)))
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    image_args,
-                    paths
-                        .iter()
-                        .map(|path| path.canonicalize().unwrap())
-                        .collect::<Vec<_>>()
-                );
-                for index in 0..paths.len() {
-                    assert_eq!(
-                        fs::read_to_string(fixture.root.join(format!("1.image.{}", index + 1)))
-                            .unwrap(),
-                        format!("image {index}"),
-                    );
-                }
-            }
-        }
-
         #[test]
-        fn proxy_local_inline_image_rejects_missing_and_empty_paths_before_exec() {
+        fn proxy_local_inline_image_rejects_missing_and_empty_paths_before_startup() {
             use crate::ai::background::{capture_serve_frames, with_serve_live_streaming_for_test};
 
             let _guard = crate::ai::test_support::ENV_LOCK
@@ -1463,9 +1378,17 @@ printf '%s\n' '{"type":"turn.completed"}'
             let codex_thread = format!("codex:{id}");
 
             for (thread, sandbox, backend) in [
-                (codex_thread.as_str(), Some(HOST_SANDBOX), BackendId::TRAECLI),
+                (
+                    codex_thread.as_str(),
+                    Some(HOST_SANDBOX),
+                    BackendId::TRAECLI,
+                ),
                 (codex_thread.as_str(), None, BackendId::CODEX),
-                ("traecli:fixture-thread", Some(HOST_SANDBOX), BackendId::CODEX),
+                (
+                    "traecli:fixture-thread",
+                    Some(HOST_SANDBOX),
+                    BackendId::CODEX,
+                ),
             ] {
                 original.thread_id = Some(thread.to_owned());
                 original.thread_sandbox = sandbox.map(str::to_owned);

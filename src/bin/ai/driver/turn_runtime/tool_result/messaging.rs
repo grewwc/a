@@ -632,22 +632,18 @@ fn first_relevant_line(content: &str) -> Option<String> {
 }
 
 fn extract_tool_result_key_lines(content: &str, max: usize) -> Vec<String> {
-    let tags = diff_line_tags(content);
+    let scan = crate::ai::files::bounded_line_prefix(content, TOOL_RESULT_PREVIEW_SCAN_MAX_BYTES);
+    let tags = diff_line_tags(scan);
     let mut out = Vec::with_capacity(max);
-    let mut scanned_bytes = 0usize;
-    for (idx, line) in content.lines().enumerate() {
+    for (idx, line) in scan.lines().enumerate() {
         if out.len() >= max {
             break;
         }
-        scanned_bytes = scanned_bytes.saturating_add(line.len()).saturating_add(1);
         let anchor = preview_anchor(idx, line, tags.get(idx).copied().flatten());
         // Match on the marker-stripped body: a diff's added lines (`+    /// x`) never
         // match the raw text, which left the index full of unchanged context.
         let trimmed = line_sample(&anchor.body, 512);
         if trimmed.is_empty() {
-            if scanned_bytes >= TOOL_RESULT_PREVIEW_SCAN_MAX_BYTES {
-                break;
-            }
             continue;
         }
         if crate::ai::files::is_key_line(&trimmed) {
@@ -656,9 +652,6 @@ fn extract_tool_result_key_lines(content: &str, max: usize) -> Vec<String> {
                 anchor.prefix,
                 truncate_inline(&normalize_anchor_text(&trimmed), 200)
             ));
-        }
-        if scanned_bytes >= TOOL_RESULT_PREVIEW_SCAN_MAX_BYTES {
-            break;
         }
     }
     out
@@ -1331,32 +1324,37 @@ fn summarize_tool_result(tool_name: &str, content: &str) -> String {
         return truncate_inline(first_line, 120);
     }
 
-    let lines = content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter(|line| !line.starts_with("- tail_preview:"))
-        .collect::<Vec<_>>();
-    if let Some(summary_line) = lines
-        .iter()
-        .find(|line| line.starts_with("- summary:") || line.starts_with("summary:"))
-    {
-        return truncate_inline(summary_line, 160);
+    // Stream the canonical result instead of collecting every line: a large
+    // multi-line output would otherwise allocate a line-index Vec proportional
+    // to the text size even though only one summary line is kept.
+    let mut first_nonempty: Option<&str> = None;
+    let mut error_like: Option<&str> = None;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("- tail_preview:") {
+            continue;
+        }
+        if line.starts_with("- summary:") || line.starts_with("summary:") {
+            return truncate_inline(line, 160);
+        }
+        if first_nonempty.is_none() {
+            first_nonempty = Some(line);
+        }
+        if error_like.is_none() {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("panic")
+                || lower.contains("missing")
+            {
+                error_like = Some(line);
+            }
+        }
     }
-
-    if let Some(error_like) = lines.iter().find(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.contains("error")
-            || lower.contains("failed")
-            || lower.contains("panic")
-            || lower.contains("missing")
-    }) {
+    if let Some(error_like) = error_like {
         return truncate_inline(error_like, 160);
     }
-
-    lines
-        .into_iter()
-        .next()
+    first_nonempty
         .map(|line| truncate_inline(line, 160))
         .unwrap_or_default()
 }

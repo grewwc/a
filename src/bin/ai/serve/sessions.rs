@@ -50,8 +50,7 @@ const MAX_WAITING_PROMPT_CHARS: usize = 160;
 /// confirm slot the answer path writes to. `None` while the turn merely runs:
 /// only an unanswered question is a call for the user.
 pub(super) fn session_waiting(state: &ServeState, id: &str) -> Option<(SessionWaiting, String)> {
-    let slot = state.confirms.lock().ok()?.get(id).cloned()?;
-    let pending = slot.lock().ok()?.pending.clone()?;
+    let pending = pending_confirm(state, id)?;
     let kind = match pending.kind {
         ConfirmKind::Confirm => SessionWaiting::Confirm,
         ConfirmKind::Input => SessionWaiting::Input,
@@ -363,6 +362,7 @@ mod tests {
                 token: 21,
             }),
             answers: None,
+            ..ConfirmSlot::default()
         }));
         state
             .confirms

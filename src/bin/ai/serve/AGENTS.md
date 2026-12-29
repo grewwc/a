@@ -55,8 +55,16 @@ HTTP/SSE surface lives in `mod.rs`.
    Serve launches Codex directly from the daemon's `PATH` or `CODEX_BIN`. For
    a shell alias, use an executable wrapper or symlink on `PATH`, or point
    `CODEX_BIN` at the executable.
-   Fresh proxy launches forward additional native writable roots with `--add-dir`.
-   Each backend owns its tool approval policy.
+   `AppServer::open_thread_with_options` (`tools/task_tools/app_server/mod.rs`)
+   passes additional native writable roots in the thread's sandbox configuration.
+   Each backend owns its tool approval policy. Live proxy turns forward
+   app-server approvals through `serve_confirm` when the client can answer.
+   The pending approval survives a brief SSE disconnect. If no client
+   reattaches within the grace period, the daemon closes the answer pipe
+   and the child cancels the approval.
+   App-server connections without an answer channel decline approvals.
+   Structured input and MCP elicitation receive empty or declined responses.
+   Proxy turns require app-server support in the backend CLI.
    `restore_serve_mode` (`driver/proxy.rs`) reads the current session's proxy
    record and exits the mode if the working directory or inherited backend
    changed. It clears an incompatible thread ID or sandbox so the next relay

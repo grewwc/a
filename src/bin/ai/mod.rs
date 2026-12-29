@@ -5,6 +5,7 @@ mod terminal_session;
 mod cli;
 mod config;
 pub mod config_schema;
+mod confirmation;
 mod driver;
 mod errors;
 mod exe_path;

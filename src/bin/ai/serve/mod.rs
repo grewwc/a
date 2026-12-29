@@ -165,7 +165,10 @@ fn apply_title_seed_env(
 fn apply_turn_storage_env(cmd: &mut std::process::Command, history_file: &std::path::Path) {
     use super::tools::storage::token_usage_store;
     cmd.env(super::persona::SERVE_SESSION_HISTORY_ENV, history_file)
-        .env(token_usage_store::SERVE_DB_ENV, token_usage_store::store_path());
+        .env(
+            token_usage_store::SERVE_DB_ENV,
+            token_usage_store::store_path(),
+        );
 }
 
 #[cfg(feature = "serve")]
@@ -687,6 +690,8 @@ async fn post_turn_sse(
     // running turn's log while that turn still owns the session.
     let bus = Arc::clone(&state.events);
     let bus_session = id.clone();
+    let log = Arc::new(SessionEventLog::default());
+    let response = turn_event_response(&log, rx);
     let session_id = id.clone();
     let active_turns = Arc::clone(&state.active_turns);
     let active_turns_file = state.active_turns_file.clone();
@@ -706,6 +711,8 @@ async fn post_turn_sse(
     // in its tools then resolves per session, not against the daemon's cwd.
     tokio::task::spawn(async move {
         let guard = lock.lock().await;
+        bus.install(&bus_session, &log);
+        let tx = TurnEventSink::new(log, client_tx);
         // Read defaults only after the previous writer has finished, including
         // config patches queued behind a running turn.
         let write_roots::TurnWriteContext {
@@ -724,9 +731,8 @@ async fn post_turn_sse(
             }) {
             Ok(context) => context,
             Err(error) => {
-                let sink = TurnEventSink::new(bus.begin(&bus_session), client_tx);
                 for event in [error_event(error), done_event()] {
-                    sink.send(event);
+                    tx.send(event);
                 }
                 return;
             }
@@ -742,7 +748,6 @@ async fn post_turn_sse(
             title_seed.clone(),
             Arc::clone(&bus),
         );
-        let tx = TurnEventSink::new(bus.begin(&bus_session), client_tx);
         let turn_metadata =
             history::ServeTurnMetadata::new(SessionStore::new(&history_file), bus_session.clone());
         for warning in warnings {
@@ -782,14 +787,29 @@ async fn post_turn_sse(
             Arc::clone(&bus),
         );
     });
-    let stream = stream::unfold(rx, |mut rx| async move {
-        rx.recv()
-            .await
-            .map(|event| (event.map(ServeSse::into_event), rx))
-    });
-    Sse::new(stream)
+    response
+}
+
+#[cfg(feature = "serve")]
+fn turn_event_response(
+    log: &Arc<SessionEventLog>,
+    rx: mpsc::Receiver<Result<ServeSse, std::convert::Infallible>>,
+) -> Response {
+    let stream = stream::unfold(
+        (rx, log.attach_client()),
+        |(mut rx, attachment)| async move {
+            rx.recv()
+                .await
+                .map(|event| (event.map(ServeSse::into_event), (rx, attachment)))
+        },
+    );
+    let mut response = Sse::new(stream)
         .keep_alive(axum::response::sse::KeepAlive::default())
-        .into_response()
+        .into_response();
+    response
+        .headers_mut()
+        .insert(TURN_STREAM_ID_HEADER, log.stream_id.clone());
+    response
 }
 
 /// Maximum post-reap drain time, even if descendants keep writing to a pipe.
@@ -838,12 +858,12 @@ impl TurnEventSink {
         self.send(event);
     }
 
-    fn send(&self, event: ServeSse) {
+    fn send(&self, mut event: ServeSse) {
         let mut client = self.0.client.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(id) = event.user_message_id {
             self.0.log.record_user_message_id(id);
         }
-        self.0.log.publish(&event.kind, &event.data);
+        event.seq = self.0.log.publish(&event.kind, &event.data);
         if let Some(sender) = client.as_ref() {
             if sender.try_send(Ok(event)).is_err() {
                 // Once full or closed, detach permanently. Letting a slow
@@ -980,10 +1000,9 @@ fn stream_child_turn(
             ConfirmGuard::register(
                 &confirms,
                 &session_id,
-                Arc::new(std::sync::Mutex::new(ConfirmSlot {
-                    pending: None,
-                    answers: Some(stdin),
-                })),
+                stdin,
+                &tx.0.log,
+                PROXY_CONFIRM_RECONNECT_GRACE,
             )
         })
     } else {
@@ -1759,6 +1778,7 @@ struct ServeSse {
     kind: String,
     data: String,
     user_message_id: Option<i64>,
+    seq: Option<u64>,
 }
 
 #[cfg(feature = "serve")]
@@ -1768,6 +1788,7 @@ impl ServeSse {
             kind: kind.into(),
             data: data.into(),
             user_message_id: None,
+            seq: None,
         }
     }
 
@@ -1775,6 +1796,9 @@ impl ServeSse {
         let mut event = Event::default();
         if !self.kind.is_empty() {
             event = event.event(&self.kind);
+        }
+        if let Some(seq) = self.seq {
+            event = event.id(seq.to_string());
         }
         event.data(self.data)
     }
@@ -1875,9 +1899,15 @@ fn forward_live_event(
     }
     // Confirmation frames carry live state (the pending question) as well as a
     // client event, so they are built here; every other kind maps 1:1. The
-    // slot is filled before the send: an answer can only arrive after a client
-    // saw the event, and a client that lost the stream instead of receiving it
-    // reads the slot through `GET .../confirm`.
+    // slot stays locked through publication so expiry cannot publish a close
+    // ahead of its request.
+    let mut slot = match &event {
+        ServeLiveEvent::ConfirmRequest(_)
+        | ServeLiveEvent::ConfirmDone(_)
+        | ServeLiveEvent::InputRequest(_)
+        | ServeLiveEvent::InputDone(_) => confirm.and_then(|slot| slot.lock().ok()),
+        _ => None,
+    };
     let mut sse = match event {
         ServeLiveEvent::ConfirmRequest(payload) => {
             let Some((id, prompt)) = parse_confirm_request(&payload) else {
@@ -1885,15 +1915,16 @@ fn forward_live_event(
                 return;
             };
             let token = NEXT_CONFIRM_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Some(slot) = confirm {
-                if let Ok(mut slot) = slot.lock() {
-                    slot.pending = Some(PendingConfirm {
-                        id,
-                        prompt: prompt.clone(),
-                        kind: ConfirmKind::Confirm,
-                        token,
-                    });
+            if let Some(slot) = slot.as_mut() {
+                if tx.0.log.proxy_backend().is_some() && slot.answers.is_none() {
+                    return;
                 }
+                slot.pending = Some(PendingConfirm {
+                    id,
+                    prompt: prompt.clone(),
+                    kind: ConfirmKind::Confirm,
+                    token,
+                });
             }
             ServeSse::new(
                 "confirm_request",
@@ -1903,13 +1934,14 @@ fn forward_live_event(
         ServeLiveEvent::ConfirmDone(payload) => {
             // A close that cannot name its question must not hide one: only a
             // matching id clears the slot.
-            if let Some(id) = parse_confirm_id(&payload) {
-                if let Some(slot) = confirm {
-                    if let Ok(mut slot) = slot.lock() {
-                        if slot.pending.as_ref().is_some_and(|p| p.id == id) {
-                            slot.pending = None;
-                        }
-                    }
+            if let Some(id) = parse_confirm_id(&payload)
+                && let Some(slot) = slot.as_mut()
+            {
+                if slot.expired_confirm_id() == Some(id) {
+                    return;
+                }
+                if slot.pending.as_ref().is_some_and(|p| p.id == id) {
+                    slot.pending = None;
                 }
             }
             ServeSse::new("confirm_done", payload)
@@ -1919,15 +1951,13 @@ fn forward_live_event(
                 return;
             };
             let token = NEXT_CONFIRM_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Some(slot) = confirm {
-                if let Ok(mut slot) = slot.lock() {
-                    slot.pending = Some(PendingConfirm {
-                        id,
-                        prompt: prompt.clone(),
-                        kind: ConfirmKind::Input,
-                        token,
-                    });
-                }
+            if let Some(slot) = slot.as_mut() {
+                slot.pending = Some(PendingConfirm {
+                    id,
+                    prompt: prompt.clone(),
+                    kind: ConfirmKind::Input,
+                    token,
+                });
             }
             ServeSse::new(
                 "input_request",
@@ -1935,14 +1965,11 @@ fn forward_live_event(
             )
         }
         ServeLiveEvent::InputDone(payload) => {
-            if let Some(id) = parse_confirm_id(&payload) {
-                if let Some(slot) = confirm {
-                    if let Ok(mut slot) = slot.lock() {
-                        if slot.pending.as_ref().is_some_and(|p| p.id == id) {
-                            slot.pending = None;
-                        }
-                    }
-                }
+            if let Some(id) = parse_confirm_id(&payload)
+                && let Some(slot) = slot.as_mut()
+                && slot.pending.as_ref().is_some_and(|p| p.id == id)
+            {
+                slot.pending = None;
             }
             ServeSse::new("input_done", payload)
         }

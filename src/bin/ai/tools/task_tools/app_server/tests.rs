@@ -68,6 +68,73 @@ fn identity(backend: BackendId, model: Option<&str>) -> ExecutionIdentity {
 }
 
 #[tokio::test]
+async fn app_server_approval_requires_both_codex_initialize_capabilities() {
+    let workspace = TestWorkspace::new();
+    let backend = BackendId::CODEX;
+    let profile = backend.resolve().app_server_profile().unwrap();
+    for incomplete in [
+        json!({}),
+        json!({"experimentalApi": true}),
+        json!({"requiredHumanApproval": true}),
+    ] {
+        let mut command = workspace.fixture_command(backend, "managed-handshake-incomplete");
+        profile.configure(&mut command, &workspace.cwd);
+        let (rpc, _events) = RpcClient::spawn(command).unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut params = profile.initialize_params();
+            params["capabilities"] = incomplete;
+            rpc.request("initialize", params).await.unwrap();
+            rpc.notify("initialized").await.unwrap();
+            let result = rpc
+                .request("turn/start", json!({"threadId": THREAD_ID}))
+                .await
+                .unwrap();
+            let turn = AppServerTurn::decode(THREAD_ID, &result["turn"]).unwrap();
+            assert_eq!(turn.status, AppServerTurnStatus::Failed);
+            assert_eq!(
+                turn.error.as_deref(),
+                Some("The client did not opt into required human approval")
+            );
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn app_server_approval_binds_to_current_turn_after_terminal_start_ack() {
+    let workspace = TestWorkspace::new();
+    let (server, _events) = workspace
+        .server(BackendId::CODEX, "approval-turn-scope")
+        .await;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (_old_handler, mut old_approvals) = server.rpc.handle_approvals(THREAD_ID).unwrap();
+        let first = server
+            .start_turn(THREAD_ID, "first", &[], None, None)
+            .await
+            .unwrap();
+        assert_eq!(first.status, AppServerTurnStatus::Completed);
+        assert_eq!(first.id.turn_id, "retired-turn");
+        assert!(old_approvals.recv().await.is_none());
+
+        let (handler, mut approvals) = server.rpc.handle_approvals(THREAD_ID).unwrap();
+        let answer = async {
+            let approval = approvals.recv().await.expect("current turn approval");
+            assert_eq!(approval.request.id, "current");
+            assert_eq!(approval.request.params["turnId"], "active-turn");
+            handler.respond(&approval, || json!({"decision": "accept"}));
+        };
+        let (started, ()) = tokio::join!(
+            server.start_turn(THREAD_ID, "second", &[], None, None),
+            answer,
+        );
+        assert_eq!(started.unwrap().id.turn_id, "active-turn");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn embedded_serve_fixture_reads_the_explicit_fixture_directory() {
     let workspace = TestWorkspace::new();
     let backend = BackendId::CODEX;
@@ -185,7 +252,7 @@ async fn exercise_same_turn(backend: BackendId, scenario: &str) {
             assert_eq!(event.turn, active);
             assert!(matches!(
                 event.kind,
-                Activity { item_id, text, failed: actual }
+                Activity { item_id, text, failed: actual, .. }
                     if item_id == item && text.starts_with(expected) && actual == failed
             ));
         }

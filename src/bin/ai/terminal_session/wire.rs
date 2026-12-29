@@ -24,6 +24,7 @@ pub(super) enum Request {
     Rollback { token: String },
     Detach { token: String },
     Terminal { token: String },
+    Confirm { token: String, attachment: u64 },
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -31,6 +32,8 @@ pub(super) struct Reply {
     pub error: Option<String>,
     pub terminal: Option<String>,
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<u64>,
 }
 
 pub(super) fn frame(kind: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -57,15 +60,35 @@ pub(super) fn read_frame(reader: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
 }
 
 pub(super) fn rpc(socket: &Path, request: Request) -> io::Result<Reply> {
+    rpc_with_timeout(socket, request, Duration::from_secs(5))
+}
+
+pub(super) fn rpc_with_timeout(
+    socket: &Path,
+    request: Request,
+    timeout: Duration,
+) -> io::Result<Reply> {
+    open_rpc(socket, request, timeout).map(|(_, reply)| reply)
+}
+
+pub(super) fn open_rpc(
+    socket: &Path,
+    request: Request,
+    timeout: Duration,
+) -> io::Result<(UnixStream, Reply)> {
     let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     write_json(&mut stream, REQUEST, &request)?;
     let (kind, data) = read_frame(&mut stream)?;
-    if kind != REPLY { return Err(io::Error::other("invalid PTY reply")); }
+    if kind != REPLY {
+        return Err(io::Error::other("invalid PTY reply"));
+    }
     let reply: Reply = serde_json::from_slice(&data)?;
-    if let Some(error) = &reply.error { return Err(io::Error::other(error.clone())); }
-    Ok(reply)
+    if let Some(error) = &reply.error {
+        return Err(io::Error::other(error.clone()));
+    }
+    Ok((stream, reply))
 }
 
 #[derive(Default)]

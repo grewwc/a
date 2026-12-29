@@ -19,12 +19,14 @@ use super::backend::{
 use super::backend_session::{self, SessionSlot};
 use super::registry::lock_unpoisoned;
 
+mod app_server_worker;
 pub(super) mod args;
 pub(super) mod diagnostics;
 pub(super) mod events;
 pub(super) mod process;
 pub(super) mod usage;
 
+use app_server_worker::WorkerTransport;
 use events::{ActiveItems, publish_activity, record_event, truncate_head};
 use process::{
     ExecChildGuard, drain_stdout_events, spawn_exec_stdout, take_stderr_snapshot, write_exec_prompt,
@@ -63,6 +65,16 @@ impl ExecOutcome {
 }
 
 pub(super) type EvidenceSlot = Arc<Mutex<Option<ExecOutcome>>>;
+
+struct StopWorkerOnDrop<'a>(Option<&'a AtomicBool>);
+
+impl Drop for StopWorkerOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0 {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+}
 
 pub(super) struct ExecProfile {
     pub backend: BackendId,
@@ -271,7 +283,7 @@ pub(super) async fn run_backend(
         .get_or_insert_with(|| Arc::new(Mutex::new(None)))
         .clone();
     let evidence_slot = Arc::new(Mutex::new(None));
-    let result = run_with_session(
+    let result = run_session(
         profile,
         &spec,
         cancel,
@@ -280,6 +292,7 @@ pub(super) async fn run_backend(
         Some(session_slot),
         Some(evidence_slot.clone()),
         events.usage_account.clone(),
+        spec.agent_team_mode.then(WorkerTransport::current),
     )
     .await;
     let evidence = lock_unpoisoned(&evidence_slot).take();
@@ -330,6 +343,7 @@ pub(super) fn execution_outcome(
     outcome
 }
 
+#[cfg(test)]
 pub(super) async fn run_with_session(
     profile: &'static ExecProfile,
     spec: &ExternalSubagentSpec,
@@ -339,6 +353,31 @@ pub(super) async fn run_with_session(
     supplied_session_slot: Option<SessionSlot>,
     evidence_slot: Option<EvidenceSlot>,
     usage_account: Option<crate::ai::request::LlmUsageAccount>,
+) -> Result<ExecOutcome, String> {
+    run_session(
+        profile,
+        spec,
+        cancel,
+        binary,
+        timeouts,
+        supplied_session_slot,
+        evidence_slot,
+        usage_account,
+        None,
+    )
+    .await
+}
+
+async fn run_session(
+    profile: &'static ExecProfile,
+    spec: &ExternalSubagentSpec,
+    cancel: Arc<AtomicBool>,
+    binary: &str,
+    timeouts: ExecTimeouts,
+    supplied_session_slot: Option<SessionSlot>,
+    evidence_slot: Option<EvidenceSlot>,
+    usage_account: Option<crate::ai::request::LlmUsageAccount>,
+    transport: Option<WorkerTransport>,
 ) -> Result<ExecOutcome, String> {
     use crate::ai::driver::runtime_ctx;
 
@@ -371,44 +410,76 @@ pub(super) async fn run_with_session(
     let mut attempt_spec = spec.clone();
     let total_attempts = MAX_RETRIES + 1;
     for attempt in 1..=total_attempts {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire)
+            || transport
+                .as_ref()
+                .is_some_and(|worker| worker.stopping(&cancel))
+        {
             return Err(format!("{name} subagent cancelled"));
         }
         let launch = (profile.prepare_launch)(&attempt_spec)?;
         let attempt_slot = Arc::new(Mutex::new(None));
-        let owned = attempt_spec.clone();
-        let usage = settlement.clone().and_then(|settlement| {
-            profile
-                .backend
-                .resolve()
-                .usage_accounting(settlement, owned.resume_session.as_deref())
-        });
         let guard = backend_session::BackendRunGuard::start(
             profile.backend,
             &run_id,
             session_slot.clone(),
-            owned.resume_session.as_deref(),
+            attempt_spec.resume_session.as_deref(),
         )?;
+        let worker_slots = [session_slot.clone(), attempt_slot.clone()];
+        let mut stop_on_drop = StopWorkerOnDrop(transport.as_ref().map(|_| cancel.as_ref()));
+        let worker = transport.clone();
+        let owned = attempt_spec.clone();
+        let attempt_settlement = settlement.clone();
         let blocking_context = runtime_ctx::try_current();
         let blocking_task_id = task_id.clone();
         let worker_cancel = cancel.clone();
-        let worker_slots = vec![session_slot.clone(), attempt_slot.clone()];
         let worker_evidence = evidence_slot.clone();
         let binary = binary.to_owned();
+        // The task may be aborted before the scheduler takes its terminal snapshot.
+        // Keep the runner and its guard alive until it has drained its output.
         let result = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let run = || {
-                run_attempt(
-                    profile,
-                    &owned,
-                    launch,
-                    worker_cancel,
-                    &binary,
-                    timeouts,
-                    worker_slots,
-                    worker_evidence,
-                    usage,
-                )
+            let run = || match worker {
+                Some(transport) => {
+                    // Cancellation callers can wait synchronously on the scheduler runtime.
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| AttemptFailure::permanent(format!("{name}: {error}")))?;
+                    let result = runtime.block_on(transport.run_attempt(
+                        profile,
+                        &owned,
+                        launch,
+                        &worker_cancel,
+                        &binary,
+                        timeouts,
+                        &worker_slots,
+                        worker_evidence.as_ref(),
+                        attempt_settlement.as_ref(),
+                    ));
+                    // A cancelled launch record writer can still be finishing its transaction.
+                    runtime.shutdown_background();
+                    result
+                }
+                None => {
+                    let usage = attempt_settlement.and_then(|settlement| {
+                        profile
+                            .backend
+                            .resolve()
+                            .usage_accounting(settlement, owned.resume_session.as_deref())
+                    });
+                    run_attempt(
+                        profile,
+                        &owned,
+                        launch,
+                        worker_cancel,
+                        &binary,
+                        timeouts,
+                        worker_slots.to_vec(),
+                        worker_evidence,
+                        usage,
+                    )
+                }
             };
             let run = || match blocking_context {
                 Some(context) => runtime_ctx::DRIVER_CTX.sync_scope(context, run),
@@ -419,9 +490,9 @@ pub(super) async fn run_with_session(
                 None => run(),
             }
         })
-        .await
-        .map_err(|err| format!("{name} join failed: {err}"))?;
-        let failure = match result {
+        .await;
+        stop_on_drop.0 = None;
+        let failure = match result.map_err(|error| format!("{name} join failed: {error}"))? {
             Ok(outcome) => return Ok(outcome),
             Err(failure) => failure,
         };
@@ -440,9 +511,11 @@ pub(super) async fn run_with_session(
         attempt_spec.resume_session = backend_session::captured_session(&attempt_slot)
             .or_else(|| backend_session::captured_session(&session_slot))
             .or_else(|| original_resume_session.clone());
-        // A retryable attempt already spawned and consumed these notes. Its
-        // prompt is frozen, so do not remove any newly queued notes on retry.
-        attempt_spec.side_note_files.clear();
+        if transport.is_none() {
+            // A retryable exec attempt already consumed these notes. Its
+            // prompt is frozen, so do not remove any newly queued notes on retry.
+            attempt_spec.side_note_files.clear();
+        }
         let delay = retry_backoff(attempt);
         let mode = if attempt_spec
             .resume_session
@@ -462,7 +535,14 @@ pub(super) async fn run_with_session(
                 delay.as_secs()
             ),
         );
-        wait_for_retry(delay, &cancel, name).await?;
+        if let Some(transport) = &transport {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = transport.wait_for_stop(&cancel) => return Err(format!("{name} subagent cancelled")),
+            }
+        } else {
+            wait_for_retry(delay, &cancel, name).await?;
+        }
     }
     unreachable!("the last failed attempt returns its error")
 }
@@ -503,14 +583,7 @@ pub(super) fn run_attempt(
         )));
     }
     let cwd = &launch.cwd;
-    let roots = if spec.agent_team_mode
-        && spec.resume_session.is_none()
-        && launch.sandbox != BackendSandbox::ReadOnly.as_str()
-    {
-        crate::ai::tools::storage::file_store::configured_write_roots(cwd)
-    } else {
-        Vec::new()
-    };
+    let roots = writable_roots(spec, &launch);
     publish_activity(
         spec,
         &format!("starting {name}"),
@@ -655,6 +728,17 @@ pub(super) fn run_attempt(
         evidence_slot,
         timeouts,
     })
+}
+
+fn writable_roots(spec: &ExternalSubagentSpec, launch: &ExecLaunch) -> Vec<PathBuf> {
+    if spec.agent_team_mode
+        && spec.resume_session.is_none()
+        && launch.sandbox != BackendSandbox::ReadOnly.as_str()
+    {
+        crate::ai::tools::storage::file_store::configured_write_roots(&launch.cwd)
+    } else {
+        Vec::new()
+    }
 }
 
 pub(super) fn publish_session(slots: &[SessionSlot], session: &str) {

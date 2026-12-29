@@ -1224,13 +1224,14 @@ pub(in crate::ai) fn sanitize_persisted_history_messages(messages: Vec<Message>)
 /// source-bound increments.
 ///
 /// Folding policy:
-/// - **Legacy summary notes**: dedupe and concatenate each body (header stripped)
-///   in original order into **one** note at the first legacy summary/archive slot.
-/// - **Archive-pointer notes**: keep only one when contents are identical, keep
-///   all when they differ, placed right after the merged summary — avoids losing
-///   back-references to other archive files when importing/migrating sessions.
-/// - All other messages are kept verbatim and in order (non-summary/archive
-///   messages are never touched).
+/// - **Legacy summary notes**: dedupe and concatenate bodies only within one
+///   contiguous run of summary/archive notes. A real user or assistant message
+///   between summaries is a hard boundary: merging across it would move a later
+///   summary ahead of a user correction and invert model-visible chronology.
+/// - **Archive-pointer notes**: keep the first occurrence of identical content
+///   in place and drop later duplicates; never relocate them across a non-note
+///   message.
+/// - All other messages are kept verbatim and in order.
 /// - Source-bound increments stay separate and verbatim: concatenating their
 ///   bodies would destroy record boundaries and obscure chronological provenance.
 ///
@@ -1240,6 +1241,7 @@ pub(in crate::ai) fn sanitize_persisted_history_messages(messages: Vec<Message>)
 /// skips persisting).
 pub(in crate::ai) fn coalesce_accumulated_summary_notes(messages: Vec<Message>) -> Vec<Message> {
     let legacy_summary = |m: &Message| is_summary_message(m) && !is_incremental_summary(m);
+    let note = |m: &Message| legacy_summary(m) || is_archive_note_message(m);
     let summary_count = messages.iter().filter(|m| legacy_summary(m)).count();
     let mut seen_archive_texts = rustc_hash::FxHashSet::default();
     let has_duplicate_archive = messages
@@ -1251,68 +1253,76 @@ pub(in crate::ai) fn coalesce_accumulated_summary_notes(messages: Vec<Message>) 
         return messages;
     }
 
-    // Merge legacy summary bodies and dedupe archive pointers with identical
-    // content; both keep their original order.
-    let mut merged_bodies: Vec<String> = Vec::new();
-    let mut seen_summary_bodies = rustc_hash::FxHashSet::<String>::default();
-    let mut first_summary_role: Option<String> = None;
-    let mut archive_notes: Vec<Message> = Vec::new();
+    // Merge legacy summary bodies and dedupe archive pointers only inside
+    // adjacent note runs; positions relative to every non-note message stay
+    // unchanged.
     let mut seen_archive_texts = rustc_hash::FxHashSet::default();
-    for m in &messages {
-        if legacy_summary(m) {
-            if first_summary_role.is_none() {
-                first_summary_role = Some(m.role.clone());
-            }
-            let text = value_to_string(&m.content);
-            let body = automatic_summary_body(&text).unwrap_or_else(|| text.trim());
-            let body = body.trim();
-            if !body.is_empty() && !seen_summary_bodies.contains(body) {
-                seen_summary_bodies.insert(body.to_string());
-                merged_bodies.push(body.to_string());
-            }
-        } else if is_archive_note_message(m) {
-            let text = value_to_string(&m.content);
-            if seen_archive_texts.insert(text) {
-                archive_notes.push(m.clone());
-            }
-        }
-    }
-
-    let mut merged_summary = if merged_bodies.is_empty() {
-        None
-    } else {
-        Some(Message {
-            role: first_summary_role.unwrap_or_else(|| ROLE_INTERNAL_NOTE.to_string()),
-            content: Value::String(format!(
-                "长期记忆摘要（压缩保留）:\n{}",
-                merged_bodies.join("\n")
-            )),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-        })
-    };
-
-    // Rebuild the sequence: put the merged summary plus deduped archive pointers
-    // at the position of "the first summary/archive note", drop the other
-    // summary/archive notes, and keep every other message as-is.
     let mut out = Vec::with_capacity(messages.len());
-    let mut inserted = false;
-    for m in messages {
-        if legacy_summary(&m) || is_archive_note_message(&m) {
-            if !inserted {
-                if let Some(summary) = merged_summary.take() {
-                    out.push(summary);
-                }
-                out.append(&mut archive_notes);
-                inserted = true;
-            }
-            // Remaining summaries and already-collected archive notes are dropped.
-        } else {
-            out.push(m);
+    let mut index = 0usize;
+    while index < messages.len() {
+        if !note(&messages[index]) {
+            out.push(messages[index].clone());
+            index += 1;
+            continue;
         }
+        let run_start = index;
+        while index < messages.len() && note(&messages[index]) {
+            index += 1;
+        }
+        let run = &messages[run_start..index];
+        let run_summary_count = run.iter().filter(|m| legacy_summary(m)).count();
+        if run_summary_count <= 1 {
+            for m in run {
+                if is_archive_note_message(m)
+                    && !seen_archive_texts.insert(value_to_string(&m.content))
+                {
+                    continue;
+                }
+                out.push(m.clone());
+            }
+            continue;
+        }
+        let mut merged_bodies: Vec<String> = Vec::new();
+        let mut seen_summary_bodies = rustc_hash::FxHashSet::<String>::default();
+        let mut first_summary_role: Option<String> = None;
+        let mut archive_notes: Vec<Message> = Vec::new();
+        for m in run {
+            if legacy_summary(m) {
+                if first_summary_role.is_none() {
+                    first_summary_role = Some(m.role.clone());
+                }
+                let text = value_to_string(&m.content);
+                let body = automatic_summary_body(&text).unwrap_or_else(|| text.trim());
+                let body = body.trim();
+                if !body.is_empty() && seen_summary_bodies.insert(body.to_string()) {
+                    merged_bodies.push(body.to_string());
+                }
+            } else if is_archive_note_message(m) {
+                let text = value_to_string(&m.content);
+                if seen_archive_texts.insert(text) {
+                    archive_notes.push(m.clone());
+                }
+            }
+        }
+        if !merged_bodies.is_empty() {
+            out.push(Message {
+                role: first_summary_role.unwrap_or_else(|| ROLE_INTERNAL_NOTE.to_string()),
+                content: Value::String(format!(
+                    "长期记忆摘要（压缩保留）:\n{}",
+                    merged_bodies.join("\n")
+                )),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            });
+        }
+        out.extend(archive_notes);
     }
-    out
+    if out == messages {
+        messages
+    } else {
+        out
+    }
 }
 
 pub(in crate::ai) fn is_summary_or_archive_note(m: &Message) -> bool {

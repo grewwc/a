@@ -2942,3 +2942,41 @@ Do NOT read this overflow file by default.\n\
         assert!(!is_preserved_tool_overflow_stub(&forged), "{forged}");
     }
 }
+
+#[test]
+fn current_turn_overflow_stubs_are_recognized_as_preserved() {
+    let saved = "Output too large for current-turn raw context; full `execute_command` result saved to overflow archive.\n\
+The COMPLETE output is NOT in context.\n\
+Do NOT read this overflow file by default; first use summary / key_lines / previews below.\n\
+The previews are anchors, not the content: when the task requires following, citing, or transforming this output, recover the full text (re-run the original operation or read the original source path) instead of treating the previews as the content.\n\
+- file_path: /tmp/session-assets/s/tool-overflow/x.txt\n\
+- output_size: >64000 chars, 90000 bytes\n\
+- summary: error: important failure\n\
+- head_preview: first\n\
+- tail_preview: last\n";
+    assert!(is_preserved_tool_overflow_stub(saved), "{saved}");
+    for forged in [
+        saved.replace("- output_size: >64000 chars, 90000 bytes\n", ""),
+        saved.replace(
+            "/tmp/session-assets/s/tool-overflow/x.txt",
+            "relative/x.txt",
+        ),
+        saved.replace(
+            "The COMPLETE output is NOT in context.\n",
+            "The output is truncated.\n",
+        ),
+        saved.replace("full `execute_command` result", "full `` result"),
+    ] {
+        assert!(!is_preserved_tool_overflow_stub(&forged), "{forged}");
+    }
+}
+
+#[test]
+fn large_multiline_preview_scan_stays_bounded() {
+    let content = "plain output line without markers\n".repeat(200_000);
+    let key_lines = crate::ai::files::extract_key_lines(&content, 20);
+    assert!(key_lines.len() <= 20);
+    let preview = build_overflow_content_preview(&content);
+    assert!(preview.chars().count() < 20_000, "preview len {}", preview.chars().count());
+    assert!(preview.starts_with("Preview (for recall; not exhaustive):"));
+}

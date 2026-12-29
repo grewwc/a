@@ -127,6 +127,64 @@ pub(super) fn current_terminal_key() -> Option<String> {
 }
 
 #[cfg(unix)]
+const CONFIRMATION_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Identify the local confirmation client. A persistent PTY may outlive its client.
+pub(super) fn confirmation_client() -> Option<u64> {
+    #[cfg(unix)]
+    if let Some(worker) = WORKER.get() {
+        return wire::rpc_with_timeout(
+            &worker.socket,
+            wire::Request::Terminal {
+                token: worker.token.clone(),
+            },
+            CONFIRMATION_RPC_TIMEOUT,
+        )
+        .ok()?
+        .attachment;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: these queries do not read from stdin or change the terminal.
+        let (foreground, own_group) =
+            unsafe { (libc::tcgetpgrp(libc::STDIN_FILENO), libc::getpgrp()) };
+        if foreground >= 0 && foreground != own_group {
+            return None;
+        }
+    }
+    Some(0)
+}
+
+pub(super) struct ConfirmationLease {
+    #[cfg(unix)]
+    _connection: Option<std::os::unix::net::UnixStream>,
+}
+
+/// Keep replacement input queued in the host until this prompt releases stdin.
+pub(super) fn hold_confirmation_client(attachment: u64) -> Option<ConfirmationLease> {
+    #[cfg(unix)]
+    if let Some(worker) = WORKER.get() {
+        let (connection, _) = wire::open_rpc(
+            &worker.socket,
+            wire::Request::Confirm {
+                token: worker.token.clone(),
+                attachment,
+            },
+            CONFIRMATION_RPC_TIMEOUT,
+        )
+        .ok()?;
+        return Some(ConfirmationLease {
+            _connection: Some(connection),
+        });
+    }
+    let _ = attachment;
+    Some(ConfirmationLease {
+        #[cfg(unix)]
+        _connection: None,
+    })
+}
+
+#[cfg(unix)]
 impl Worker {
     fn request(&self, request: wire::Request) -> io::Result<wire::Reply> {
         wire::rpc(&self.socket, request)

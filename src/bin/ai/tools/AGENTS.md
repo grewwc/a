@@ -54,22 +54,22 @@ Applies to `src/bin/ai/tools/**`. Layers: `registry/` (schema/metadata), `servic
     `task_tools/wait.rs`). Result retention follows the AI guide's
     **History is truth** contract.
 12. **Interactive handoff.** `request_user_input` is a driver-owned control tool injected by name for every interactive turn (skill or not; goal mode, background, and subagent turns exclude it — subagents have no attached user). Scope by `TURN_IDENTITY`; never infer continuation from text.
-13. **Commands are non-interactive by default.** Non-PTY disables pagers/prompts/color; PTY preserves interactive behavior. Mutating commands auto-load scoped instructions. `git commit`/`git push`/`git stash`/`git checkout`/`git switch` family gates in `service/command.rs`: prompt in TTY (serve child: via `serve_confirm`), fail-closed otherwise. The segment audit (`service/audit/`) also covers second-interpretation wrappers: an `osascript` script must be statically visible via `-e`, and System Events GUI input, `do shell script`, and the one-line `quit` forms (`tell application "X" to quit`, `quit app "X"`) stay blocked; a block-form `quit` inside `tell ... end tell` is normalized past the `toquit`/`quitapp` scan (`service/audit/osascript.rs`).
+13. **Commands are non-interactive by default.** Non-PTY disables pagers/prompts/color; PTY preserves interactive behavior. Mutating commands auto-load scoped instructions. `git commit`/`git push`/`git stash`/`git checkout`/`git switch` family gates in `service/command.rs` require an affirmative answer from the shared confirmation channel. The segment audit (`service/audit/`) also covers second-interpretation wrappers: an `osascript` script must be statically visible via `-e`, and System Events GUI input, `do shell script`, and the one-line `quit` forms (`tell application "X" to quit`, `quit app "X"`) stay blocked; a block-form `quit` inside `tell ... end tell` is normalized past the `toquit`/`quitapp` scan (`service/audit/osascript.rs`).
 14. **Mutation log and audit inventory.** Writes/patches append capped, serialized best-effort JSONL, excluding session artifacts. `/audit` and `/audit --deep` both work from frozen previous-turn evidence captured before the audit turn (`capture_previous_turn_scope` in `driver/commands/audit.rs`): the previous turn's canonical tool records bound the scope, since session mutation logs and Git do not carry reliable per-turn ownership. `show_changes` exposes the mutation-log session-first view plus seq/time/turn/task/path windows and `mode=history` per-mutation timelines (seq, timestamp, file version, diff), while the Git fallback stays outside time/seq windows.
 15. **Team/Graph reuses task truth.** `manage_team`/`run_agent_graph` checkpoint orchestration only; all work flows through kernel task registry with integration/cancellation/depth guard.
 16. **Tool permissions are middleware.** `PermissionMiddleware` enforces
     `ai.tools.permissions`; empty rules allow all. Denied calls become aligned
     per-slot error results. Exact names beat prefixes; config order breaks prefix
-    ties. For `ask`, missing input rejects the call only when neither a local TTY
-    nor a serve confirmation channel is available (`PermissionExecutor::decide`
-    in `permissions.rs`); declined or interrupted answers still deny. Re-executed
-    background processes install policy in the driver setup (`driver/mod.rs`).
+    ties. An `ask` rule requires an affirmative answer from an eligible terminal
+    or Serve confirmation channel (`PermissionExecutor::decide` in `permissions.rs`).
+    Re-executed background processes install policy in `driver/mod.rs`.
     In-process agent-team kernel workers share the parent's permissions via
     `inherit_team_tool_permissions` (`src/bin/ai/types.rs`). Their `ask` rules
-    use the serve confirmation channel when available, with a bounded wait that
-    releases the question when the worker is cancelled. The worker's manifest and
-    depth still govern tool visibility. Native workers use the same write-root
-    resolver, parent session grants and session temp as the main agent.
+    and command confirmations use the parent's Serve or interactive terminal
+    channel (`NativeConfirmation` in `src/bin/ai/confirmation.rs`). The worker's
+    bounded wait includes queue time and ends when the worker or parent stops.
+    The worker's manifest and depth still govern tool visibility. Native workers
+    use the main agent's write-root resolver, session grants and session temp.
     `inherit.cwd` selects the parent's cwd or a private scratch directory.
     New agent-team TraeCLI and Codex threads use host filesystem access by default and
     inherit the turn environment. Explicit `backend_sandbox` restrictions set
@@ -79,7 +79,10 @@ Applies to `src/bin/ai/tools/**`. Layers: `registry/` (schema/metadata), `servic
     backend in the parent session. Ordinary continuations
     explicitly select a restricted sandbox and reject a recorded host-access
     thread. `a` publishes the thread as resumable only after saving its launch
-    record. External CLIs manage approval in their own tool catalogs. Fresh
-    writable team launches forward native additional roots through `--add-dir`
-    (`task_tools/exec/args.rs`).
+    record. External team workers use app-server to relay the backend's approval
+    requests through the parent's confirmation channel and decline requests
+    when the channel is unavailable. Fresh writable team threads forward
+    native additional roots in the sandbox configuration. Fresh Codex threads
+    disable subagent tools (`AppServer::open_thread_with_options` in
+    `task_tools/app_server/mod.rs`).
 17. **Plan state is durable.** `plan` atomically creates/replaces active state so it survives compression. `plan_update` failures stay non-mutating; only the unknown-step failure path in `update_plan_steps` (`plan_state/store.rs`) reports the full plan, while parameter errors return plain errors. Inspect stored state with `plan_read`, which neither writes nor changes turn binding; `plan_update` is for status changes, never inspection.

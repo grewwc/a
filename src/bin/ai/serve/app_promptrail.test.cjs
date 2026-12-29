@@ -28,7 +28,7 @@ function node(tag, className = "") {
     children: [],
     parentNode: null,
     dataset: {},
-    style: {},
+    style: { setProperty(name, value) { this[name] = String(value); } },
     hidden: false,
     offsetTop: 0,
     offsetHeight: 0,
@@ -180,6 +180,7 @@ test("desktop rail builds one tick per mounted prompt and follows the reading po
   assert.equal(h.rail.hidden, false);
   assert.equal(h.buttons().length, 4);
   assert.equal(h.rail.style.gap, "2px", "default rhythm keeps tick spacing tight");
+  assert.equal(h.rail.style["--rail-hit"], "10px", "short sessions keep the comfortable tick hit height");
   assert.equal(h.buttons()[0].attributes["aria-label"], "first prompt");
   assert.equal(h.buttons()[1].classList.contains("cur"), true, "middle reading position is active");
   assert.equal(h.buttons()[0].classList.contains("near1"), true);
@@ -245,33 +246,36 @@ test("wheel over the rail rolls its own ticks under the pointer without scrollin
   h.msgs.scrollHeight = 2000;
   h.msgs.clientHeight = 800;
   h.msgs.scrollTop = 0;
-  h.rail.clientHeight = 200;
-  h.rail.scrollHeight = 60 * 12;
+  h.rail.clientHeight = 120;
+  h.rail.scrollHeight = 60 * 2 + 59;
   h.rail.scrollTop = 0;
   h.context.syncPromptRail();
   assert.equal(h.buttons().length, 60, "every prompt keeps its own tick inside the scrollable rail");
-  assert.equal(h.rail.style.gap, "2px");
+  assert.equal(h.rail.style.gap, "1px", "dense ticks keep only a 1px separator");
+  assert.equal(h.rail.style["--rail-hit"], "2px", "dense ticks collapse to a 2px hit strip");
   h.buttons().forEach((button, index) => {
     button.getBoundingClientRect = () => {
-      const top = 100 + index * 12 - h.rail.scrollTop;
-      return { top, bottom: top + 10, height: 10, width: 22 };
+      const top = 100 + index * 3 - h.rail.scrollTop;
+      return { top, bottom: top + 2, height: 2, width: 22 };
     };
   });
-  const clientY = 100 + 5 * 12 + 5; // pointer sits on tick 5
+  const clientY = 100 + 5 * 3 + 1; // pointer sits on tick 5
   h.rail.dispatch("mousemove", { clientY });
   assert.equal(h.buttons()[5].classList.contains("railpick"), true);
   assert.equal(h.title.textContent, "prompt 5");
 
   let prevented = false;
-  h.rail.dispatch("wheel", { deltaY: 40, deltaMode: 0, clientY, preventDefault() { prevented = true; } });
+  h.rail.dispatch("wheel", { deltaY: 9, deltaMode: 0, clientY, preventDefault() { prevented = true; } });
   assert.equal(prevented, true, "wheel over the rail never falls through to page scroll");
-  assert.equal(h.rail.scrollTop, 40, "the rail's own tick viewport scrolls");
+  assert.equal(h.rail.scrollTop, 9, "the rail's own tick viewport scrolls");
   assert.equal(h.msgs.scrollTop, 0, "the transcript page stays put");
   const picked = h.buttons().filter((button) => button.classList.contains("railpick"));
   assert.equal(picked.length, 1);
   assert.equal(picked[0]._railIndex, 8, "the tick now under the pointer becomes the selected one");
   assert.equal(h.title.textContent, "prompt 8");
   assert.equal(h.card.hidden, false, "the preview follows the hovered tick");
+  h.rail.dispatch("wheel", { deltaY: 1, deltaMode: 1, clientY, preventDefault() {} });
+  assert.equal(h.rail.scrollTop, 12, "line-mode wheel steps by the compressed tick pitch");
 
   h.rail.dispatch("wheel", { deltaY: 5000, deltaMode: 0, clientY, preventDefault() {} });
   assert.equal(h.rail.scrollTop, h.rail.scrollHeight - h.rail.clientHeight,
@@ -283,17 +287,17 @@ test("wheel over the rail rolls its own ticks under the pointer without scrollin
 });
 
 test("wheel up over the rail asks for older history when it reaches the top", () => {
-  const turns = Array.from({ length: 60 }, (_, i) => ({ prompt: "prompt " + i }));
+  const turns = Array.from({ length: 100 }, (_, i) => ({ prompt: "prompt " + i }));
   const h = harness({ turns });
   h.msgs.scrollHeight = 2000;
   h.msgs.clientHeight = 800;
   h.rail.clientHeight = 200;
-  h.rail.scrollHeight = 60 * 12;
+  h.rail.scrollHeight = 100 * 2 + 99;
   h.context.syncPromptRail();
   h.buttons().forEach((button, index) => {
     button.getBoundingClientRect = () => {
-      const top = 100 + index * 12 - h.rail.scrollTop;
-      return { top, bottom: top + 10, height: 10, width: 22 };
+      const top = 100 + index * 3 - h.rail.scrollTop;
+      return { top, bottom: top + 2, height: 2, width: 22 };
     };
   });
   let olderLoads = 0;
@@ -366,11 +370,13 @@ test("loading more rail entries keeps the rail's scroll anchored to the visible 
   h.msgs.clientHeight = 800;
   h.msgs.scrollTop = 1000;
   h.rail.clientHeight = 200;
-  h.rail.scrollHeight = 30 * 12;
+  h.rail.scrollHeight = 30 * 5 + 29;
   h.context.syncPromptRail();
   assert.equal(h.buttons().length, 30);
-  h.buttons().forEach((button, index) => { button.offsetTop = index * 12; button.offsetHeight = 10; });
-  h.rail.scrollTop = 84; // first fully visible tick is prompt 7
+  assert.equal(h.rail.style.gap, "1px");
+  assert.equal(h.rail.style["--rail-hit"], "5px", "30 ticks compress to a 6px pitch in a 200px rail");
+  h.buttons().forEach((button, index) => { button.offsetTop = index * 6; button.offsetHeight = 5; });
+  h.rail.scrollTop = 42; // first fully visible tick is prompt 7
   h.buttons()[7].dispatch("mouseenter");
   assert.equal(h.buttons()[7].classList.contains("railpick"), true);
   assert.equal(h.title.textContent, "prompt 7");
@@ -392,7 +398,8 @@ test("loading more rail entries keeps the rail's scroll anchored to the visible 
   h.context.syncPromptRail();
 
   assert.equal(h.buttons().length, 35, "loading older prompts adds ticks to the same fixed-height rail");
-  assert.equal(h.rail.scrollTop, 144, "the visible ticks stay anchored while older prompts prepend");
+  assert.equal(h.rail.style["--rail-hit"], "4px", "prepending prompts tightens the rhythm again");
+  assert.equal(h.rail.scrollTop, 60, "the visible ticks stay anchored while older prompts prepend at a new pitch");
   const picked = h.buttons().filter((button) => button.classList.contains("railpick"));
   assert.equal(picked.length, 1);
   assert.equal(picked[0]._railIndex, 12);
@@ -444,6 +451,44 @@ test("an empty transcript keeps the rail hidden and side notes are marked", () =
   const side = harness({ turns: [{ prompt: "live guidance", sideNote: true, answer: "handled" }] });
   side.context.syncPromptRail();
   assert.equal(side.buttons()[0].classList.contains("side-note"), true);
+});
+
+test("long sessions compress the tick rhythm so more prompts fit in the fixed rail", () => {
+  const h = harness({ turns: Array.from({ length: 94 }, (_, i) => ({ prompt: "prompt " + i })) });
+  h.msgs.scrollHeight = 40000;
+  h.msgs.clientHeight = 800;
+  h.context.syncPromptRail();
+  assert.equal(h.buttons().length, 94);
+  assert.equal(h.rail.style.gap, "1px", "a 94-prompt session keeps only the 1px separator");
+  assert.equal(h.rail.style["--rail-hit"], "2px", "the hit strip compresses to 2px before scrolling resumes");
+  const hit = parseFloat(h.rail.style["--rail-hit"]);
+  const gap = parseFloat(h.rail.style.gap);
+  assert.ok(h.buttons().length * hit + (h.buttons().length - 1) * gap <= 320 - 8,
+    "all 94 ticks fit inside the default 320px rail without scrolling");
+  h.buttons().forEach((button, index) => {
+    button.getBoundingClientRect = () => {
+      const top = 100 + index * 3;
+      return { top, bottom: top + hit, height: hit, width: 22 };
+    };
+  });
+  h.rail.dispatch("mousemove", { clientY: 100 + 5 * 3 + 1 });
+  assert.equal(h.buttons()[5].style["--rail-h"], "2.0px",
+    "dense ticks keep their 2px line height when the hover wave peaks");
+
+  const mid = harness({ turns: Array.from({ length: 60 }, (_, i) => ({ prompt: "mid " + i })) });
+  mid.context.syncPromptRail();
+  assert.equal(mid.rail.style["--rail-hit"], "4px", "60 ticks compress to a 4px hit strip in the fallback 320px rail");
+  mid.rail.clientHeight = 200;
+  mid.context.syncPromptRail(true);
+  assert.equal(mid.rail.style["--rail-hit"], "2px", "a shorter rail recomputes density on resize");
+
+  const huge = harness({ turns: Array.from({ length: 120 }, (_, i) => ({ prompt: "huge " + i })) });
+  huge.rail.clientHeight = 200;
+  huge.context.syncPromptRail();
+  assert.equal(huge.rail.style.gap, "1px");
+  assert.equal(huge.rail.style["--rail-hit"], "2px");
+  assert.ok(120 * 2 + 119 * 1 > 200 - 8,
+    "past the minimum pitch the rail keeps scrolling instead of collapsing ticks further");
 });
 
 test("prompt rail markup sits inside #msgwrap before #msgs and its CSS is desktop-only", () => {

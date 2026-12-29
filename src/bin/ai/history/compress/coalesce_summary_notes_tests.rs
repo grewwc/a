@@ -179,3 +179,40 @@ fn coalesced_summary_is_recognized_by_guard() {
     );
     assert!(is_summary_note_text(&value_to_string(&summary.content)));
 }
+
+/// Merging must not cross a real user message: a later summary stays after
+/// the user correction it followed instead of being moved ahead of it.
+#[test]
+fn coalesce_keeps_summaries_on_their_side_of_user_messages() {
+    let input = vec![
+        summary_note("旧结论 A"),
+        msg("user", "更正：改为方案 B"),
+        summary_note("更正后的结论 B"),
+    ];
+    let out = coalesce_accumulated_summary_notes(input);
+
+    assert_eq!(out.len(), 3);
+    assert!(value_to_string(&out[0].content).contains("旧结论 A"));
+    assert_eq!(out[1].role, "user");
+    assert_eq!(value_to_string(&out[1].content), "更正：改为方案 B");
+    assert!(value_to_string(&out[2].content).contains("更正后的结论 B"));
+}
+
+/// A contiguous pair before a user message still folds, while a later summary
+/// after that user message remains in its own position.
+#[test]
+fn coalesce_folds_only_contiguous_runs_around_user_messages() {
+    let input = vec![
+        summary_note("目标 A"),
+        summary_note("目标 B"),
+        msg("user", "继续"),
+        summary_note("目标 C"),
+    ];
+    let out = coalesce_accumulated_summary_notes(input);
+
+    assert_eq!(out.len(), 3);
+    let first = value_to_string(&out[0].content);
+    assert!(first.contains("目标 A") && first.contains("目标 B"));
+    assert_eq!(out[1].role, "user");
+    assert!(value_to_string(&out[2].content).contains("目标 C"));
+}

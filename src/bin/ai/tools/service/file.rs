@@ -100,6 +100,27 @@ fn render_line_excerpt_from_char(
     }
 }
 
+/// Numbered output spends characters on the `{:>6}\t` prefix before any body
+/// text, so a budget that cannot also hold one body character plus the
+/// truncation ellipsis would report a non-advancing `char_offset`.
+fn validate_read_file_max_chars(
+    max_chars: usize,
+    use_line_numbers: bool,
+    first_line_number: usize,
+) -> Result<(), String> {
+    if !use_line_numbers {
+        return Ok(());
+    }
+    let prefix_chars = format!("{:>6}\t", first_line_number).chars().count();
+    let minimum = prefix_chars + 2;
+    if max_chars < minimum {
+        return Err(format!(
+            "max_chars {max_chars} is too small for numbered output: need at least {minimum} (a line-number prefix, one content character, and an ellipsis), or set use_line_numbers=false"
+        ));
+    }
+    Ok(())
+}
+
 /// Detects whether content carries the outermost line-number prefix of read_file output, and if so strips only that layer.
 ///
 /// read_file output format is `{:>6}\t{content}` (6-char right-aligned line number + tab + content).
@@ -192,12 +213,14 @@ pub(crate) const READ_FILE_DEFAULT_OFFSET: u64 = 1;
 pub(crate) const READ_FILE_DEFAULT_LIMIT: u64 = 200;
 pub(crate) const READ_FILE_DEFAULT_CHAR_OFFSET: u64 = 0;
 pub(crate) const READ_FILE_DEFAULT_USE_LINE_NUMBERS: bool = true;
+pub(crate) const READ_FILE_DEFAULT_MAX_CHARS: u64 = MAX_READ_FILE_RESULT_CHARS as u64;
 
 pub(crate) struct ReadFileWindowArgs<'a> {
     pub(crate) file_path: &'a str,
     pub(crate) offset: u64,
     pub(crate) limit: u64,
     pub(crate) char_offset: u64,
+    pub(crate) max_chars: usize,
     pub(crate) use_line_numbers: bool,
 }
 
@@ -225,6 +248,11 @@ pub(crate) fn parse_read_file_window_args(args: &Value) -> Result<ReadFileWindow
             .get("char_offset")
             .and_then(Value::as_u64)
             .unwrap_or(READ_FILE_DEFAULT_CHAR_OFFSET),
+        max_chars: args
+            .get("max_chars")
+            .and_then(Value::as_u64)
+            .unwrap_or(READ_FILE_DEFAULT_MAX_CHARS)
+            .clamp(1, MAX_READ_FILE_RESULT_CHARS as u64) as usize,
         use_line_numbers: args
             .get("use_line_numbers")
             .and_then(Value::as_bool)
@@ -299,6 +327,7 @@ fn execute_read_file_with_assets(
 
     let offset = read_args.offset as usize;
     let char_offset = read_args.char_offset as usize;
+    let max_chars = read_args.max_chars;
     // Keep the default window small to limit mid-turn overflow pressure.
     // Callers can page with offset/limit; the notice below reports the
     // continuation point from the lines actually shown.
@@ -320,6 +349,7 @@ fn execute_read_file_with_assets(
                 offset,
                 char_offset,
                 limit,
+                max_chars,
                 use_line_numbers,
             );
         }
@@ -364,12 +394,13 @@ to read the last line.]"
             "char_offset {char_offset} exceeds line {offset} length ({first_line_chars} chars)"
         ));
     }
+    validate_read_file_max_chars(max_chars, use_line_numbers, start.saturating_add(1))?;
 
     let excerpt = render_line_excerpt_from_char(
         &content,
         start,
         end,
-        Some(MAX_READ_FILE_RESULT_CHARS),
+        Some(max_chars),
         use_line_numbers,
         char_offset,
         start,
@@ -386,6 +417,7 @@ to read the last line.]"
         size_capped,
         excerpt.truncated_mid_line,
         excerpt.next_char_offset,
+        max_chars,
     );
     Ok(rendered)
 }
@@ -435,6 +467,7 @@ fn append_truncation_notice(
     size_capped: bool,
     truncated_mid_line: bool,
     next_char_offset: Option<usize>,
+    max_chars: usize,
 ) -> String {
     let remaining = total.map(|t| t.saturating_sub(shown_end));
     // When the exact total is known and everything was shown, there is nothing to continue with.
@@ -448,17 +481,22 @@ fn append_truncation_notice(
         rendered.push('\n');
     }
     let continue_offset = shown_end + 1;
+    let max_hint = if max_chars != MAX_READ_FILE_RESULT_CHARS {
+        format!(", max_chars={max_chars}")
+    } else {
+        String::new()
+    };
     if size_capped {
         if truncated_mid_line {
             if let Some(next_char_offset) = next_char_offset {
                 rendered.push_str(&format!(
-                    "... [truncated: capped at {MAX_READ_FILE_RESULT_CHARS} chars; line {shown_end} truncated mid-line. Continue same line: offset={shown_end}, char_offset={next_char_offset}, limit=1.]"
+                    "... [truncated: capped at {max_chars} chars; line {shown_end} truncated mid-line. Continue same line: offset={shown_end}, char_offset={next_char_offset}, limit=1{max_hint}.]"
                 ));
             }
         } else if let Some(total) = total {
             let rem = total.saturating_sub(shown_end);
             rendered.push_str(&format!(
-                "... [truncated: capped at {MAX_READ_FILE_RESULT_CHARS} chars; lines {}-{} of {}; {} more not shown. Continue: offset={}]",
+                "... [truncated: capped at {max_chars} chars; lines {}-{} of {}; {} more not shown. Continue: offset={}{max_hint}]",
                 start + 1,
                 shown_end,
                 total,
@@ -467,7 +505,7 @@ fn append_truncation_notice(
             ));
         } else {
             rendered.push_str(&format!(
-                "... [truncated: capped at {MAX_READ_FILE_RESULT_CHARS} chars; lines {}-{} shown; file continues, line count unknown. Continue: offset={}]",
+                "... [truncated: capped at {max_chars} chars; lines {}-{} shown; file continues, line count unknown. Continue: offset={}{max_hint}]",
                 start + 1,
                 shown_end,
                 continue_offset
@@ -476,7 +514,7 @@ fn append_truncation_notice(
     } else if let Some(total) = total {
         let rem = total.saturating_sub(shown_end);
         rendered.push_str(&format!(
-            "... [truncated: lines {}-{} of {}; {} more not shown. Continue: offset={}]",
+            "... [truncated: lines {}-{} of {}; {} more not shown. Continue: offset={}{max_hint}]",
             start + 1,
             shown_end,
             total,
@@ -485,7 +523,7 @@ fn append_truncation_notice(
         ));
     } else {
         rendered.push_str(&format!(
-            "... [truncated: lines {}-{} shown; file continues, line count unknown. Continue: offset={}]",
+            "... [truncated: lines {}-{} shown; file continues, line count unknown. Continue: offset={}{max_hint}]",
             start + 1,
             shown_end,
             continue_offset
@@ -536,6 +574,7 @@ fn execute_read_file_windowed(
     offset: usize,
     char_offset: usize,
     limit: usize,
+    max_chars: usize,
     use_line_numbers: bool,
 ) -> Result<String, String> {
     let start_abs = offset.saturating_sub(1);
@@ -591,12 +630,13 @@ to read the last line.]"
     preserve_window_line_count(&mut window_content, window_lines);
     // `char_offset` bounds are validated inside `read_window_lines`, which knows the window's
     // first line length exactly (a skip that outruns the line is an error there).
+    validate_read_file_max_chars(max_chars, use_line_numbers, start_abs.saturating_add(1))?;
 
     let excerpt = render_line_excerpt_from_char(
         &window_content,
         0,
         window_lines,
-        Some(MAX_READ_FILE_RESULT_CHARS),
+        Some(max_chars),
         use_line_numbers,
         // The windowed reader already skipped `char_offset` chars of the window's first line, so
         // the renderer must not skip again; its `next_char_offset` is re-based to the full line
@@ -637,6 +677,7 @@ to read the last line.]"
         size_capped,
         truncated_mid_line,
         next_char_offset,
+        max_chars,
     );
     Ok(rendered)
 }
@@ -2038,6 +2079,7 @@ mod tests {
         assert_eq!(defaults.offset, READ_FILE_DEFAULT_OFFSET);
         assert_eq!(defaults.limit, READ_FILE_DEFAULT_LIMIT);
         assert_eq!(defaults.char_offset, READ_FILE_DEFAULT_CHAR_OFFSET);
+        assert_eq!(defaults.max_chars, MAX_READ_FILE_RESULT_CHARS);
         assert_eq!(
             defaults.use_line_numbers,
             READ_FILE_DEFAULT_USE_LINE_NUMBERS
@@ -2047,12 +2089,14 @@ mod tests {
             "path": "tmp/x",
             "offset": 0,
             "limit": 0,
+            "max_chars": 16_000,
             "use_line_numbers": false,
         });
         let alias = parse_read_file_window_args(&alias_args).expect("path alias and zero values");
         assert_eq!(alias.file_path, "tmp/x");
         assert_eq!(alias.offset, 0);
         assert_eq!(alias.limit, 0);
+        assert_eq!(alias.max_chars, 16_000);
         assert!(!alias.use_line_numbers);
 
         let fallback_args = serde_json::json!({
@@ -2060,6 +2104,7 @@ mod tests {
             "offset": -1,
             "limit": "invalid",
             "char_offset": -1,
+            "max_chars": -1,
             "use_line_numbers": "invalid",
         });
         let fallback = parse_read_file_window_args(&fallback_args)
@@ -2067,6 +2112,7 @@ mod tests {
         assert_eq!(fallback.offset, READ_FILE_DEFAULT_OFFSET);
         assert_eq!(fallback.limit, READ_FILE_DEFAULT_LIMIT);
         assert_eq!(fallback.char_offset, READ_FILE_DEFAULT_CHAR_OFFSET);
+        assert_eq!(fallback.max_chars, MAX_READ_FILE_RESULT_CHARS);
         assert_eq!(
             fallback.use_line_numbers,
             READ_FILE_DEFAULT_USE_LINE_NUMBERS
@@ -2077,12 +2123,14 @@ mod tests {
             "offset": u64::MAX,
             "limit": u64::MAX,
             "char_offset": u64::MAX,
+            "max_chars": u64::MAX,
         });
         let oversized = parse_read_file_window_args(&oversized_args)
             .expect("u64 values remain available for checked driver conversion");
         assert_eq!(oversized.offset, u64::MAX);
         assert_eq!(oversized.limit, u64::MAX);
         assert_eq!(oversized.char_offset, u64::MAX);
+        assert_eq!(oversized.max_chars, MAX_READ_FILE_RESULT_CHARS);
 
         for args in [
             serde_json::json!({"filePath": "tmp/x"}),
@@ -2416,6 +2464,76 @@ mod tests {
             output.contains(&format!("char_offset={}", 2 * MAX_READ_FILE_RESULT_CHARS)),
             "output: {output}"
         );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_read_file_max_chars_bounds_recovery_window() {
+        let path = make_temp_path("max_chars_single_line");
+        let line = "z".repeat(50_000);
+        fs::write(&path, &line).unwrap();
+        let args = serde_json::json!({
+            "file_path": path.to_string_lossy(),
+            "limit": 1,
+            "max_chars": 16_000,
+            "use_line_numbers": false,
+        });
+        let output = execute_read_file(&args).unwrap();
+        assert!(
+            output.chars().count() < 16_000 + 1_000,
+            "bounded output, got {} chars",
+            output.chars().count()
+        );
+        assert!(output.contains("capped at 16000 chars"), "{output}");
+        assert!(output.contains("char_offset=15999"), "{output}");
+        assert!(output.contains("max_chars=16000"), "{output}");
+
+        let args = serde_json::json!({
+            "file_path": path.to_string_lossy(),
+            "limit": 1,
+            "char_offset": 15_999,
+            "max_chars": 16_000,
+            "use_line_numbers": false,
+        });
+        let output = execute_read_file(&args).unwrap();
+        assert!(
+            output.chars().count() < 16_000 + 1_000,
+            "bounded continuation, got {} chars",
+            output.chars().count()
+        );
+        assert!(output.starts_with("zzzz"), "{output}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_read_file_rejects_max_chars_too_small_for_line_number_prefix() {
+        let path = make_temp_path("max_chars_tiny");
+        fs::write(&path, "abc\n").unwrap();
+        let numbered = serde_json::json!({
+            "file_path": path.to_string_lossy(),
+            "limit": 1,
+            "max_chars": 1,
+        });
+        let err = execute_read_file(&numbered).unwrap_err();
+        assert!(
+            err.contains("max_chars 1 is too small for numbered output"),
+            "{err}"
+        );
+        let raw = serde_json::json!({
+            "file_path": path.to_string_lossy(),
+            "limit": 1,
+            "max_chars": 1,
+            "use_line_numbers": false,
+        });
+        let output = execute_read_file(&raw).unwrap();
+        assert!(output.contains("char_offset=1"), "{output}");
+        let minimum = serde_json::json!({
+            "file_path": path.to_string_lossy(),
+            "limit": 1,
+            "max_chars": 9,
+        });
+        let output = execute_read_file(&minimum).unwrap();
+        assert!(output.contains("char_offset=1"), "{output}");
         let _ = fs::remove_file(&path);
     }
 

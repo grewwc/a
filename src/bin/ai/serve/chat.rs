@@ -8,7 +8,7 @@
 
 use std::{
     collections::VecDeque,
-    io::IsTerminal,
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -2970,46 +2970,40 @@ mod serve_history_tests {
 /// a local terminal and collapse to one `✓ thinking (N lines)` summary on
 /// close, subagent progress redraws a bounded live block in place instead of
 /// appending scrollback, error events abort with the server detail, and the
-/// done event (or the end of the body) ends the turn.
+/// done event ends the turn.
+#[cfg(test)]
 fn render_turn_stream(resp: reqwest::blocking::Response) -> Result<(), Box<dyn std::error::Error>> {
-    render_turn_stream_with_confirm(resp, None)
+    render_turn_stream_with_connection(resp, None)
 }
 
-/// Same as [`render_turn_stream`], but answers remote confirmation requests
-/// through `confirm` (`None` keeps the fail-closed default and only notes an
-/// unanswerable question instead of hanging the turn on it).
-fn render_turn_stream_with_confirm(
+fn render_turn_stream_with_connection(
     resp: reqwest::blocking::Response,
-    confirm: Option<&ServeConfirmChannel>,
+    turn: Option<&ServeTurnConnection>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::IsTerminal;
     let tty = std::io::stdout().is_terminal();
-    render_turn_stream_to_with_confirm(resp, &mut std::io::stdout(), tty, confirm)
+    render_turn_stream_to_with_connection(resp, &mut std::io::stdout(), tty, turn)
 }
 
 /// Same as [`render_turn_stream`], but writes to `out` so tests can assert
 /// the exact bytes (line breaks between body, footers and fold summaries).
 /// Never answers confirmations (`None` channel): tests stay offline and never
 /// touch stdin.
+#[cfg(test)]
 fn render_turn_stream_to(
     resp: reqwest::blocking::Response,
     out: &mut dyn std::io::Write,
     tty: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    render_turn_stream_to_with_confirm(resp, out, tty, None)
+    render_turn_stream_to_with_connection(resp, out, tty, None)
 }
 
-/// Same as [`render_turn_stream_to`], but `confirm` answers remote
-/// confirmation requests (`confirm_request` events) with a local y/n prompt
-/// and a `POST .../confirm` round-trip so a serve-chat turn can approve
-/// server-side gates.
-fn render_turn_stream_to_with_confirm(
+fn render_turn_stream_to_with_connection(
     resp: reqwest::blocking::Response,
     out: &mut dyn std::io::Write,
     tty: bool,
-    confirm: Option<&ServeConfirmChannel>,
+    turn: Option<&ServeTurnConnection>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    render_turn_stream_to_with_width(resp, out, tty, confirm, || {
+    render_turn_stream_to_with_width(resp, out, tty, turn, || {
         crossterm::terminal::size()
             .map(|(cols, _)| usize::from(cols))
             .unwrap_or(0)
@@ -3022,10 +3016,15 @@ fn render_turn_stream_to_with_width(
     resp: reqwest::blocking::Response,
     out: &mut dyn std::io::Write,
     tty: bool,
-    confirm: Option<&ServeConfirmChannel>,
+    turn: Option<&ServeTurnConnection>,
     mut terminal_width: impl FnMut() -> usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::BufRead;
+    let replay = turn.zip(resp.headers().get(super::TURN_STREAM_ID_HEADER).cloned());
+    let mut last_seq = 0;
+    // Retry once at a given cursor and keep the current prompt through reattach.
+    let mut reconnected_after = None;
+    let mut event_seq = None;
     // `blocking::Response` implements `Read`, so lines are parsed (and
     // printed) as soon as the server flushes them, not after the whole turn.
     let mut reader = std::io::BufReader::new(resp);
@@ -3077,28 +3076,42 @@ fn render_turn_stream_to_with_width(
     // is also printed on stream retries, so only a header after a committed
     // turn starts a new one.
     let mut turn_committed = false;
+    let mut confirmation: Option<PendingServeConfirmation> = None;
     let stream_result = 'events: loop {
-        // Collect one complete event before dispatching it. The server always
-        // terminates an event with a blank line; a final event at EOF is still
-        // dispatched so a truncated trailing frame is not silently dropped.
+        // Advance the replay cursor only when a blank line completes the event.
         let payload = loop {
             raw.clear();
-            match reader.read_line(&mut raw) {
-                Ok(0) => {
+            match (reader.read_line(&mut raw), &replay) {
+                (Ok(count), _) if count > 0 => {}
+                (_, Some((turn, stream_id))) if reconnected_after != Some(last_seq) => {
+                    reconnected_after = Some(last_seq);
+                    match turn.reconnect(stream_id, last_seq) {
+                        Ok(response) => reader = std::io::BufReader::new(response),
+                        Err(error) => break 'events Err(error),
+                    }
+                    event_kind.clear();
+                    event_data.clear();
+                    event_has_data = false;
+                    event_seq = None;
+                    continue;
+                }
+                (Ok(_), Some(_)) => break 'events Err("turn stream ended before done".into()),
+                (Ok(_), None) => {
                     if event_has_data {
                         event_has_data = false;
                         break std::mem::take(&mut event_data);
                     }
                     break 'events Ok(());
                 }
-                Ok(_) => {}
-                Err(err) => break 'events Err(Box::<dyn std::error::Error>::from(err)),
+                (Err(err), _) => break 'events Err(err.into()),
             }
             let line = raw.strip_suffix('\n').unwrap_or(raw.as_str());
             let line = line.strip_suffix('\r').unwrap_or(line);
             if line.is_empty() {
+                let seq = event_seq.take();
                 if event_has_data {
                     event_has_data = false;
+                    last_seq = seq.unwrap_or(last_seq);
                     break std::mem::take(&mut event_data);
                 }
                 event_kind.clear();
@@ -3109,6 +3122,10 @@ fn render_turn_stream_to_with_width(
             }
             if let Some(kind) = line.strip_prefix("event:") {
                 event_kind = kind.trim().to_string();
+                continue;
+            }
+            if let Some(seq) = line.strip_prefix("id:") {
+                event_seq = seq.trim().parse().ok();
                 continue;
             }
             let Some(data) = line.strip_prefix("data:") else {
@@ -3412,8 +3429,26 @@ fn render_turn_stream_to_with_width(
                     ))
                 });
                 match parsed {
-                    Some((id, token, prompt)) => match confirm {
-                        Some(channel) => channel.answer(id, token, prompt, out),
+                    Some((id, token, prompt)) => match turn.filter(|turn| turn.can_confirm) {
+                        Some(turn) => {
+                            if !confirmation
+                                .as_ref()
+                                .is_some_and(|pending| pending.key == (id, token))
+                            {
+                                drop(confirmation.take());
+                                match turn.prompt(id, token, prompt) {
+                                    Ok(pending) => confirmation = Some(pending),
+                                    Err(error) => {
+                                        let _ = writeln!(
+                                            out,
+                                            "[serve-chat] could not open confirmation: {error}"
+                                        );
+                                        let _ =
+                                            writeln!(out, "{}", turn.post_answer(id, token, None));
+                                    }
+                                }
+                            }
+                        }
                         None => {
                             let _ = writeln!(
                                 out,
@@ -3434,19 +3469,35 @@ fn render_turn_stream_to_with_width(
                 observer_rows.last_thinking_summary = None;
                 line_open = false;
                 let _ = out.flush();
-                show_answer_pending_status(
-                    answer_pending,
-                    &mut answer_pending_drawn,
-                    thinking_active,
-                    &mut line_open,
-                    tty,
-                    out,
-                );
+                if confirmation.is_none() {
+                    show_answer_pending_status(
+                        answer_pending,
+                        &mut answer_pending_drawn,
+                        thinking_active,
+                        &mut line_open,
+                        tty,
+                        out,
+                    );
+                }
             }
             "confirm_done" => {
-                // The child's own resolution frame: an answered question already
-                // cleared the slot server-side, so there is nothing to render
-                // (and it must not fall into the `_` arm's footer).
+                let id = serde_json::from_str::<serde_json::Value>(payload)
+                    .ok()
+                    .and_then(|done| done["id"].as_u64());
+                if confirmation
+                    .as_ref()
+                    .is_some_and(|pending| Some(pending.key.0) == id)
+                    && confirmation
+                        .take()
+                        .is_some_and(PendingServeConfirmation::withdraw)
+                {
+                    hide_subagent_status(&mut subagent_status_rows, &mut line_open, tty, out);
+                    hide_answer_pending_status(&mut answer_pending_drawn, &mut line_open, tty, out);
+                    observer_rows.close_tool_row(&mut line_open, out);
+                    close_open_line(&mut line_open, out);
+                    let _ = writeln!(out, "[serve-chat] confirmation withdrawn.");
+                    let _ = out.flush();
+                }
             }
             "replace" => {
                 // The daemon sends the accepted final body after provisional
@@ -3703,6 +3754,7 @@ fn render_turn_stream_to_with_width(
         event_kind.clear();
     };
     // Done, EOF and read/server errors all share cleanup, including open tools.
+    drop(confirmation);
     observer_rows.close_tool_row(&mut line_open, out);
     observer_rows.hide_context_budget_row(&mut line_open, tty, out);
     hide_subagent_status(&mut subagent_status_rows, &mut line_open, tty, out);
@@ -4786,114 +4838,132 @@ fn interrupt_remote_turn(
         .unwrap_or(false))
 }
 
-/// Remote-confirmation answer channel for a serve-chat turn: asks the local
-/// user the question a server-side turn child is blocked on, then POSTs the
-/// answer to `POST /sessions/{id}/confirm`, where the daemon relays it into
-/// the child's stdin. Only built when the turn runs on an interactive
-/// terminal (see [`serve_confirm_channel`]); otherwise the turn is sent
-/// without `"confirm": true` and the child keeps the fail-closed default.
-struct ServeConfirmChannel {
-    poster: reqwest::blocking::Client,
+/// The session connection used for stream replay and remote confirmation answers.
+#[derive(Clone)]
+struct ServeTurnConnection {
+    client: reqwest::blocking::Client,
     base: String,
     token: String,
     session_id: String,
-}
-
-/// Build the [`ServeConfirmChannel`] for a turn, or `None` when this client
-/// cannot answer: without a terminal stdin the y/n prompt could neither show
-/// nor read (`prompt_yes_or_no` spins forever on EOF), so opting in would
-/// hang the turn on a question nobody can see.
-fn serve_confirm_channel(
-    client: &reqwest::blocking::Client,
-    base: &str,
-    token: &str,
-    session_id: &str,
-) -> Option<ServeConfirmChannel> {
-    use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal() {
-        return None;
-    }
-    Some(ServeConfirmChannel {
-        poster: client.clone(),
-        base: base.to_string(),
-        token: token.to_string(),
-        session_id: session_id.to_string(),
-    })
+    can_confirm: bool,
 }
 
 /// Exact body of `POST /sessions/{id}/confirm` (see `turn::ConfirmAnswerReq`):
 /// the question id, the token it was shown with, and the verdict. Pure so
 /// tests can pin the wire shape without touching stdin or the network.
-fn confirm_answer_body(id: u64, token: u64, allow: bool) -> serde_json::Value {
-    serde_json::json!({"id": id, "token": token, "allow": allow})
+fn confirm_answer_body(id: u64, token: u64, allow: Option<bool>) -> serde_json::Value {
+    match allow {
+        Some(allow) => serde_json::json!({"id": id, "token": token, "allow": allow}),
+        None => serde_json::json!({"id": id, "token": token, "allow": false, "cancel": true}),
+    }
 }
 
-impl ServeConfirmChannel {
-    /// Ask the local user and POST the answer. Runs on the render thread: the
-    /// child cannot proceed without the answer, so pausing the stream here is
-    /// correct (pending SSE bytes stay buffered in TCP). The renderer is
-    /// already flushed by the caller, so the question starts on a fresh row.
-    fn answer(&self, id: u64, token: u64, prompt: &str, out: &mut dyn std::io::Write) {
-        let allow = crate::commonw::prompt::prompt_yes_or_no_interruptible(&format!(
-            "[serve-chat] remote confirmation: {prompt} [y/n] "
-        ));
-        let allow = match allow {
-            Some(v) => v,
-            // Ctrl+C / Esc / read failure must not leave the child blocked
-            // forever: deny fail-closed, like the local gate cancelling the
-            // command. Send another key (or Ctrl+C during later output) to
-            // interrupt the turn itself.
-            None => {
-                let _ = writeln!(out, "[serve-chat] confirmation dismissed; answering no.");
-                false
-            }
-        };
-        self.post_answer(id, token, allow, out);
+struct PendingServeConfirmation {
+    key: (u64, u64),
+    cancelled: Arc<AtomicBool>,
+    stdin_released: std::sync::mpsc::Receiver<()>,
+}
+
+impl PendingServeConfirmation {
+    fn withdraw(self) -> bool {
+        matches!(
+            self.stdin_released.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        )
+    }
+}
+
+impl Drop for PendingServeConfirmation {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        // Wait for terminal cleanup before the next question or input box.
+        // The HTTP request runs after stdin has been released.
+        let _ = self.stdin_released.recv();
+    }
+}
+
+impl ServeTurnConnection {
+    fn reconnect(
+        &self,
+        stream_id: &reqwest::header::HeaderValue,
+        after: u64,
+    ) -> Result<reqwest::blocking::Response, Box<dyn std::error::Error>> {
+        let url = format!("{}/sessions/{}/events", self.base, self.session_id);
+        let response = auth(self.client.get(url), &self.token)
+            .query(&[("after", after)])
+            .send()?
+            .error_for_status()?;
+        if response.headers().get(super::TURN_STREAM_ID_HEADER) != Some(stream_id) {
+            return Err("the server no longer retains this turn's event stream".into());
+        }
+        Ok(response)
+    }
+
+    fn prompt(
+        &self,
+        id: u64,
+        token: u64,
+        prompt: &str,
+    ) -> std::io::Result<PendingServeConfirmation> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let (stdin, stdin_released) = std::sync::mpsc::channel();
+        let channel = self.clone();
+        let prompt = format!("[serve-chat] remote confirmation: {prompt} [y/n, Esc to cancel]");
+        std::thread::Builder::new()
+            .name("serve-chat-confirmation".into())
+            .spawn(move || {
+                let answer =
+                    crate::commonw::prompt::prompt_yes_or_no_while_streaming(&prompt, || {
+                        stop.load(Ordering::Acquire)
+                    });
+                drop(stdin);
+                if !stop.load(Ordering::Acquire) {
+                    let status = channel.post_answer(id, token, answer);
+                    if !stop.load(Ordering::Acquire) {
+                        let _ = writeln!(std::io::stdout(), "{status}");
+                    }
+                }
+            })?;
+        Ok(PendingServeConfirmation {
+            key: (id, token),
+            cancelled,
+            stdin_released,
+        })
     }
 
     /// POST one answer; every outcome is reported, none hangs the loop. A 409
     /// is terminal per the route contract (answered elsewhere, superseded, or
     /// the turn ended), not a retry. Other failures leave the child blocked
     /// until the turn ends, which the warning says plainly.
-    fn post_answer(&self, id: u64, token: u64, allow: bool, out: &mut dyn std::io::Write) {
+    fn post_answer(&self, id: u64, token: u64, allow: Option<bool>) -> String {
         let url = format!("{}/sessions/{}/confirm", self.base, self.session_id);
         // Reuse the shared client so private-CA trust is preserved, while the
         // per-request timeout prevents a wedged answer from pinning rendering.
-        match auth(self.poster.post(url), &self.token)
+        match auth(self.client.post(url), &self.token)
             .timeout(Duration::from_secs(15))
             .json(&confirm_answer_body(id, token, allow))
             .send()
         {
-            Ok(resp) if resp.status().is_success() => {
-                let _ = writeln!(
-                    out,
-                    "[serve-chat] confirmation sent ({}).",
-                    if allow { "yes" } else { "no" }
-                );
-            }
+            Ok(resp) if resp.status().is_success() => format!(
+                "[serve-chat] confirmation sent ({}).",
+                match allow {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "canceled",
+                }
+            ),
             Ok(resp) if resp.status().as_u16() == 409 => {
-                let _ = writeln!(
-                    out,
-                    "[serve-chat] confirmation already resolved elsewhere; continuing."
-                );
+                "[serve-chat] confirmation already resolved elsewhere; continuing.".into()
             }
-            Ok(resp) => {
-                let _ = writeln!(
-                    out,
-                    "[serve-chat] warning: confirmation answer rejected ({}); the remote \
-                     command stays blocked until the turn ends.",
-                    resp.status()
-                );
-            }
-            Err(err) => {
-                let _ = writeln!(
-                    out,
-                    "[serve-chat] warning: confirmation answer not delivered ({err}); the remote \
-                     command stays blocked until the turn ends."
-                );
-            }
+            Ok(resp) => format!(
+                "[serve-chat] warning: confirmation answer rejected ({}); the remote command stays blocked until the turn ends.",
+                resp.status()
+            ),
+            Err(err) => format!(
+                "[serve-chat] warning: confirmation answer not delivered ({err}); the remote command stays blocked until the turn ends."
+            ),
         }
-        let _ = out.flush();
     }
 }
 
@@ -5022,11 +5092,14 @@ fn post_turn_stream(
             );
         }
     }
-    // Remote confirmation requires an interactive client stdin. Opt the child
-    // into the channel only when `serve_confirm_channel` can build it; the
-    // daemon relays this terminal's answer into the child's stdin. Otherwise
-    // gates fail closed.
-    let confirm_channel = serve_confirm_channel(client, base, token, session_id);
+    // The daemon relays this terminal's answers into the child's stdin.
+    let turn = ServeTurnConnection {
+        client: client.clone(),
+        base: base.into(),
+        token: token.into(),
+        session_id: session_id.into(),
+        can_confirm: std::io::stdin().is_terminal(),
+    };
     let resp = auth(
         client.post(format!("{base}/sessions/{session_id}/turns/stream")),
         token,
@@ -5050,7 +5123,7 @@ fn post_turn_stream(
             None => serde_json::Value::Null,
         },
         "skills": skills,
-        "confirm": confirm_channel.is_some(),
+        "confirm": turn.can_confirm,
         // The width this terminal draws at. The turn child renders the rows
         // the client displays, but its own stdout is a pipe and cannot know
         // that width, so it is reported here.
@@ -5077,7 +5150,7 @@ fn post_turn_stream(
     } else {
         None
     };
-    let outcome = render_turn_stream_with_confirm(resp, confirm_channel.as_ref());
+    let outcome = render_turn_stream_with_connection(resp, Some(&turn));
     drop(side_note_guard);
     if REMOTE_TURN_INTERRUPT_SENT.swap(false, Ordering::SeqCst) {
         // Leading newline: `delta` events print without a trailing newline, so
@@ -6050,12 +6123,16 @@ mod tests {
         // Wire shape of `turn::ConfirmAnswerReq`: the daemon matches on
         // (id, token) and relays `allow` as one yes/no line on stdin.
         assert_eq!(
-            confirm_answer_body(7, 42, true),
+            confirm_answer_body(7, 42, Some(true)),
             serde_json::json!({"id": 7, "token": 42, "allow": true})
         );
         assert_eq!(
-            confirm_answer_body(7, 42, false),
+            confirm_answer_body(7, 42, Some(false)),
             serde_json::json!({"id": 7, "token": 42, "allow": false})
+        );
+        assert_eq!(
+            confirm_answer_body(7, 42, None),
+            serde_json::json!({"id": 7, "token": 42, "allow": false, "cancel": true})
         );
     }
 
@@ -6098,6 +6175,188 @@ mod tests {
             buf.is_empty(),
             "unexpected: {}",
             String::from_utf8_lossy(&buf)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sse_confirm_prompt_clears_on_withdrawal_and_reconnects_with_same_token() {
+        const SERVER: &str = "A_TEST_SERVE_CONFIRM_STREAM";
+        if let Ok(base) = std::env::var(SERVER) {
+            let client = build_serve_client("", Duration::from_secs(10)).unwrap();
+            let history_file = Path::new("history.sqlite");
+            let mut editor = PromptEditor::new("sid", history_file);
+            let mut selection = ServeTurnSelection::from_info(&ServerInfo::default());
+            post_routed_turn_stream(
+                &client,
+                &base,
+                "fixture-auth",
+                "sid",
+                "exercise worker confirmations",
+                history_file,
+                &mut selection,
+                &mut editor,
+            )
+            .unwrap();
+            return;
+        }
+
+        let result = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"
+import errno
+import http.server
+import json
+import os
+import pty
+import queue
+import select
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+
+withdraw = threading.Event()
+withdrawn = threading.Event()
+disconnect = threading.Event()
+completed = threading.Event()
+posted = queue.Queue()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def start_stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("X-Serve-Turn-Stream-Id", "fixture-stream")
+        self.end_headers()
+
+    def event(self, seq, kind, value):
+        self.wfile.write(f"id: {seq}\nevent: {kind}\ndata: {json.dumps(value)}\n\n".encode())
+        self.wfile.flush()
+
+    def ask(self, seq, id, token, prompt):
+        self.event(seq, "confirm_request", dict(id=id, token=token, prompt=prompt))
+
+    def do_POST(self):
+        assert self.headers["Authorization"] == "Bearer fixture-auth"
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/sessions/sid/turns/stream":
+            assert body["prompt"] == "exercise worker confirmations" and body["confirm"] is True
+            self.start_stream()
+            self.ask(1, 1, 20, "worker timeout")
+            assert withdraw.wait(5)
+            self.event(2, "confirm_done", {"id": 1})
+            assert withdrawn.wait(5)
+            self.event(3, "command_output", {"text": "still streaming"})
+            self.ask(4, 2, 21, "stream disconnect")
+            assert disconnect.wait(5)
+            self.wfile.write(b'id: 5\nevent: command_output\ndata: {"text": "partial frame"}\n')
+            self.wfile.flush()
+            return
+
+        assert self.path == "/sessions/sid/confirm"
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        posted.put(body)
+
+    def do_GET(self):
+        assert self.headers["Authorization"] == "Bearer fixture-auth"
+        assert self.path == "/sessions/sid/events?after=4", self.path
+        self.start_stream()
+        self.event(5, "command_output", {"text": "queued worker evidence"})
+        assert posted.get(timeout=5) == dict(id=2, token=21, allow=False, cancel=True)
+        self.event(6, "confirm_done", {"id": 2})
+        self.ask(7, 3, 22, "explicit decline")
+        assert posted.get(timeout=5) == dict(id=3, token=22, allow=False)
+        self.event(8, "confirm_done", {"id": 3})
+        self.ask(9, 4, 23, "explicit accept")
+        assert posted.get(timeout=5) == dict(id=4, token=23, allow=True)
+        self.event(10, "confirm_done", {"id": 4})
+        self.ask(11, 5, 24, "interrupt confirmation")
+        assert posted.get(timeout=5) == dict(id=5, token=24, allow=False, cancel=True)
+        self.event(12, "done", {})
+        completed.set()
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+master, slave = pty.openpty()
+run_dir = tempfile.TemporaryDirectory()
+child = subprocess.Popen(
+    [sys.argv[1], "--exact", sys.argv[2], "--nocapture"],
+    stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+    cwd=run_dir.name,
+    env={**os.environ, sys.argv[3]: f"http://127.0.0.1:{server.server_port}"},
+)
+os.close(slave)
+output = bytearray()
+deadline = time.monotonic() + 12
+
+def await_output(text):
+    while text not in output and time.monotonic() < deadline:
+        if not select.select([master], [], [], 0.1)[0]:
+            continue
+        try:
+            output.extend(os.read(master, 4096))
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            break
+    assert text in output, text
+
+try:
+    await_output(b"worker timeout [y/n")
+    assert not termios.tcgetattr(master)[3] & termios.ISIG
+    withdraw.set()
+    await_output(b"confirmation withdrawn.")
+    assert termios.tcgetattr(master)[3] & termios.ISIG
+    assert posted.empty()
+    os.write(master, b"y")
+    withdrawn.set()
+    await_output(b"still streaming")
+    await_output(b"stream disconnect [y/n")
+    disconnect.set()
+    await_output(b"queued worker evidence")
+    assert not termios.tcgetattr(master)[3] & termios.ISIG
+    os.write(master, b"\x1b")
+    await_output(b"explicit decline [y/n")
+    os.write(master, b"\x1b[A\x1bOB\x1b[?1$y\x1b]0;yes no\x07" + "猫".encode() + b"\x7fn")
+    await_output(b"explicit accept [y/n")
+    os.write(master, b"\x1b]8;;no yes\x1b\\y")
+    await_output(b"interrupt confirmation [y/n")
+    os.write(master, b"\x03")
+    assert child.wait(timeout=5) == 0
+    assert completed.wait(1)
+    assert posted.empty()
+    assert b"partial frame" not in output
+    assert output.count(b"queued worker evidence") == 1
+    assert output.count(b"stream disconnect [y/n") == 1
+except BaseException:
+    sys.stderr.buffer.write(output)
+    raise
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    os.close(master)
+    run_dir.cleanup()
+"#,
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .arg(format!(
+                "{}::sse_confirm_prompt_clears_on_withdrawal_and_reconnects_with_same_token",
+                module_path!().split_once("::").unwrap().1,
+            ))
+            .arg(SERVER)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
         );
     }
 
@@ -6251,17 +6510,16 @@ mod tests {
     #[test]
     fn confirm_post_answer_hits_confirm_route_with_auth() {
         let (base, captured) = serve_capture_once("{}");
-        let channel = ServeConfirmChannel {
-            poster: reqwest::blocking::Client::builder()
+        let channel = ServeTurnConnection {
+            client: reqwest::blocking::Client::builder()
                 .build()
                 .expect("client"),
             base,
             token: "sekret".to_string(),
             session_id: "sess-9".to_string(),
+            can_confirm: true,
         };
-        let mut buf = Vec::new();
-        channel.post_answer(3, 9, true, &mut buf);
-        let out = String::from_utf8(buf).expect("utf8");
+        let out = channel.post_answer(3, 9, Some(true));
         assert!(out.contains("confirmation sent (yes)"), "unexpected: {out}");
         let head = captured.lock().expect("head").clone();
         assert!(

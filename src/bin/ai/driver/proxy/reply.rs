@@ -66,6 +66,14 @@ impl Reply {
             Some(id) if background::serve_live_streaming() => ProxyOutputMode::Streaming(id),
             _ => ProxyOutputMode::Quiet,
         };
+        Self::with_output(input_id, mode)
+    }
+
+    pub(super) fn terminal() -> Self {
+        Self::with_output(None, ProxyOutputMode::Terminal)
+    }
+
+    fn with_output(input_id: Option<i64>, mode: ProxyOutputMode) -> Self {
         Self {
             input_id,
             output: ProxyTranscript::new(mode),

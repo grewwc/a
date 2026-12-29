@@ -437,6 +437,37 @@ pub(in crate::ai) async fn mid_turn_llm_summarize(
     )
 }
 
+/// Manual `/compact` counterpart: attempt the LLM summary even when the
+/// projection already fits `hard_target`. The caller sets `hard_target` to the
+/// current size on purpose, so the normal "already under budget" shortcut
+/// would skip the summarizer entirely.
+pub(in crate::ai) async fn mid_turn_llm_summarize_forced(
+    app: &App,
+    messages: Vec<Message>,
+    keep_recent_turns: usize,
+    summary_max_chars: usize,
+    hard_target: usize,
+    cwd: Option<&Path>,
+) -> (Vec<Message>, usize, usize, bool, bool) {
+    let outcome = mid_turn_llm_summarize_with_summarizer_forced(
+        app,
+        app,
+        messages,
+        keep_recent_turns,
+        summary_max_chars,
+        hard_target,
+        cwd,
+    )
+    .await;
+    (
+        outcome.messages,
+        outcome.before_chars,
+        outcome.after_chars,
+        outcome.effective,
+        outcome.summary_inserted,
+    )
+}
+
 /// Try a source-bound summary of older turns, then progressively fold tool groups.
 /// If still over budget, spill protected results before emergency field caps.
 /// Protected user/system text can leave the target unmet.
@@ -450,6 +481,53 @@ pub(in crate::ai) async fn mid_turn_llm_summarize_with_summarizer(
     summary_max_chars: usize,
     hard_target: usize,
     cwd: Option<&Path>,
+) -> MidTurnLlmSummaryOutcome {
+    mid_turn_llm_summarize_impl(
+        app,
+        summarizer,
+        messages,
+        keep_recent_turns,
+        summary_max_chars,
+        hard_target,
+        cwd,
+        false,
+    )
+    .await
+}
+
+/// Like [`mid_turn_llm_summarize_with_summarizer`], but still tries the LLM
+/// summary when the context already fits `hard_target` (manual compaction).
+pub(in crate::ai) async fn mid_turn_llm_summarize_with_summarizer_forced(
+    app: &App,
+    summarizer: &(impl HistoryMessageSummarizer + Sync + ?Sized),
+    messages: Vec<Message>,
+    keep_recent_turns: usize,
+    summary_max_chars: usize,
+    hard_target: usize,
+    cwd: Option<&Path>,
+) -> MidTurnLlmSummaryOutcome {
+    mid_turn_llm_summarize_impl(
+        app,
+        summarizer,
+        messages,
+        keep_recent_turns,
+        summary_max_chars,
+        hard_target,
+        cwd,
+        true,
+    )
+    .await
+}
+
+async fn mid_turn_llm_summarize_impl(
+    app: &App,
+    summarizer: &(impl HistoryMessageSummarizer + Sync + ?Sized),
+    messages: Vec<Message>,
+    keep_recent_turns: usize,
+    summary_max_chars: usize,
+    hard_target: usize,
+    cwd: Option<&Path>,
+    force_summary: bool,
 ) -> MidTurnLlmSummaryOutcome {
     let observed = ObservedSummarizer {
         inner: summarizer,
@@ -471,7 +549,7 @@ pub(in crate::ai) async fn mid_turn_llm_summarize_with_summarizer(
     // Whether Path A actually ran and injected a summary increment (see the return
     // doc).
     let mut llm_summary_inserted = false;
-    if best_after <= hard_target {
+    if !force_summary && best_after <= hard_target {
         return finalize_mid_turn_llm_summary(messages, before, llm_summary_inserted, false);
     }
 

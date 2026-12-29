@@ -16,7 +16,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 use crate::ai::files::{
-    diff_line_tags, extract_key_lines, preview_anchor, split_line_number_prefix,
+    PREVIEW_SCAN_MAX_BYTES, bounded_line_prefix, diff_line_tags, extract_key_lines,
+    preview_anchor, split_line_number_prefix,
 };
 use crate::ai::tools::task_tools::task_evidence_recovery_hint;
 use crate::ai::{
@@ -1876,6 +1877,45 @@ fn valid_model_overflow_locator(locator: &str) -> bool {
         })
 }
 
+/// Whether `text` starts with the live driver's current-turn hard-cap stub
+/// (`build_current_turn_tool_overflow_stub` in messaging.rs): fixed notice
+/// lines, an absolute `tool-overflow` file_path, and an output_size line.
+fn has_current_turn_overflow_stub_header(text: &str) -> bool {
+    const FIRST_PREFIX: &str = "Output too large for current-turn raw context; full `";
+    const FIRST_SUFFIX: &str = "` result saved to overflow archive.";
+    const SECOND: &str = "The COMPLETE output is NOT in context.";
+    const THIRD: &str =
+        "Do NOT read this overflow file by default; first use summary / key_lines / previews below.";
+    const FOURTH: &str = "The previews are anchors, not the content: when the task requires following, citing, or transforming this output, recover the full text (re-run the original operation or read the original source path) instead of treating the previews as the content.";
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let Some(tool) = first
+        .strip_prefix(FIRST_PREFIX)
+        .and_then(|rest| rest.strip_suffix(FIRST_SUFFIX))
+    else {
+        return false;
+    };
+    if tool.is_empty() {
+        return false;
+    }
+    if lines.next() != Some(SECOND)
+        || lines.next() != Some(THIRD)
+        || lines.next() != Some(FOURTH)
+    {
+        return false;
+    }
+    let Some(locator) = lines.next().and_then(|line| line.strip_prefix("- file_path: "))
+    else {
+        return false;
+    };
+    if !valid_model_overflow_locator(locator) {
+        return false;
+    }
+    lines.next().is_some_and(|line| line.starts_with("- output_size: "))
+}
+
 pub(super) fn is_preserved_tool_overflow_stub(text: &str) -> bool {
     let mut text = text.trim_start();
     // Recognize only the complete recovery annotation used around a stub, not
@@ -1898,6 +1938,9 @@ pub(super) fn is_preserved_tool_overflow_stub(text: &str) -> bool {
         return true;
     }
     if has_model_overflow_stub_header(text) {
+        return true;
+    }
+    if has_current_turn_overflow_stub_header(text) {
         return true;
     }
     // Legacy formats (older sessions):
@@ -2119,23 +2162,41 @@ pub(super) fn build_overflow_content_preview(content: &str) -> String {
     const MID_PROBES: usize = 8;
 
     let truncate_line = |line: &str| -> String {
-        if line.chars().count() > MAX_LINE_CHARS {
-            let kept: String = line.chars().take(MAX_LINE_CHARS).collect();
-            format!("{kept} …")
-        } else {
-            line.to_string()
+        let mut kept = String::new();
+        for (index, ch) in line.chars().enumerate() {
+            if index == MAX_LINE_CHARS {
+                kept.push_str(" …");
+                return kept;
+            }
+            kept.push(ch);
         }
+        kept
     };
 
-    let lines: Vec<&str> = content.lines().collect();
-    let total = lines.len();
-    let tags = diff_line_tags(content);
-    // Real line numbers exist only when the archived text carries `read_file`'s
-    // `{:>6}\t` prefix. Otherwise the anchors are 0-based indexes into this output,
-    // and are labeled as such rather than as addresses they cannot resolve.
-    let has_line_numbers = content
-        .lines()
-        .any(|line| split_line_number_prefix(line.trim()).is_some());
+    // One streaming pass collects the line count, head/tail lines, and the
+    // line-number-prefix flag without materializing a Vec of all lines.
+    let mut total = 0usize;
+    let mut head_lines: Vec<&str> = Vec::with_capacity(HEAD_LINES);
+    let mut tail_lines: Vec<&str> = Vec::with_capacity(TAIL_LINES);
+    let mut has_line_numbers = false;
+    for line in content.lines() {
+        total += 1;
+        if head_lines.len() < HEAD_LINES {
+            head_lines.push(line);
+        }
+        if TAIL_LINES > 0 {
+            if tail_lines.len() == TAIL_LINES {
+                tail_lines.remove(0);
+            }
+            tail_lines.push(line);
+        }
+        // Real line numbers exist only when the archived text carries
+        // `read_file`'s `{:>6}\t` prefix. Otherwise the anchors are 0-based
+        // indexes into this output, and are labeled as such.
+        if !has_line_numbers && split_line_number_prefix(line.trim()).is_some() {
+            has_line_numbers = true;
+        }
+    }
     let mut out = String::from("Preview (for recall; not exhaustive):\n");
     // Large source/text results: attach a structural index with line-numbered
     // heads (key lines like fn/struct/impl/use/errors), aligned with the
@@ -2153,12 +2214,12 @@ pub(super) fn build_overflow_content_preview(content: &str) -> String {
         }
     }
     if total <= HEAD_LINES + TAIL_LINES {
-        for line in &lines {
+        for line in content.lines() {
             out.push_str(&truncate_line(line));
             out.push('\n');
         }
     } else {
-        for line in &lines[..HEAD_LINES] {
+        for line in &head_lines {
             out.push_str(&truncate_line(line));
             out.push('\n');
         }
@@ -2180,13 +2241,36 @@ pub(super) fn build_overflow_content_preview(content: &str) -> String {
                 "- middle_samples ({probes} probes across the omitted middle; labels are 0-based indexes into the archived output):\n"
             )
         });
-        for k in 0..probes {
-            let idx = if probes == 1 {
-                middle_start
-            } else {
-                middle_start + k * (middle_len - 1) / (probes - 1)
-            };
-            let anchor = preview_anchor(idx, lines[idx], tags.get(idx).copied().flatten());
+        let probe_indices: Vec<usize> = (0..probes)
+            .map(|k| {
+                if probes == 1 {
+                    middle_start
+                } else {
+                    middle_start + k * (middle_len - 1) / (probes - 1)
+                }
+            })
+            .collect();
+        // Diff tags only cover the bounded scan prefix; probes beyond it keep an
+        // untagged anchor instead of forcing a full-content diff scan.
+        let scan = bounded_line_prefix(content, PREVIEW_SCAN_MAX_BYTES);
+        let tags = diff_line_tags(scan);
+        let mut probe_rows: Vec<Option<(usize, &str, Option<&'static str>)>> =
+            vec![None; probes];
+        let mut next_probe = 0usize;
+        if probes > 0 {
+            for (idx, line) in content.lines().enumerate() {
+                if idx == probe_indices[next_probe] {
+                    probe_rows[next_probe] =
+                        Some((idx, line, tags.get(idx).copied().flatten()));
+                    next_probe += 1;
+                    if next_probe == probes {
+                        break;
+                    }
+                }
+            }
+        }
+        for (idx, line, tag) in probe_rows.into_iter().flatten() {
+            let anchor = preview_anchor(idx, line, tag);
             // Key lines and probes share anchor prefixes; a probe that would
             // duplicate one adds nothing.
             let anchor_prefix = format!("  {}", anchor.prefix);
@@ -2197,7 +2281,7 @@ pub(super) fn build_overflow_content_preview(content: &str) -> String {
             out.push_str(&truncate_line(&anchor.body));
             out.push('\n');
         }
-        for line in &lines[total - TAIL_LINES..] {
+        for line in &tail_lines {
             out.push_str(&truncate_line(line));
             out.push('\n');
         }

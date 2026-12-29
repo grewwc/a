@@ -12,7 +12,13 @@ const COMPLETED_RETENTION: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(PartialEq)]
-enum Role { Pending, Attached, Closing, Exit }
+enum Role {
+    Pending,
+    Attached,
+    Confirming(u64),
+    Closing,
+    Exit,
+}
 
 struct Peer {
     stream: UnixStream,
@@ -41,6 +47,7 @@ struct Host {
     current: Option<Claim>,
     pending: Option<Claim>,
     terminal: Option<String>,
+    attachment: u64,
     peers: Vec<Peer>,
     worker: Option<Worker>,
     command: Option<Command>,
@@ -64,10 +71,26 @@ pub(super) fn run(root: PathBuf, name: String, token: String, worker_args: Vec<S
 impl Host {
     fn new(root: PathBuf, name: String, token: String, worker_args: Vec<String>, command: Option<Command>) -> io::Result<Self> {
         let bootstrap = Lease::bind(root.join(&name))?;
-        Ok(Self { root, name, token, bootstrap, current: None, pending: None, terminal: None,
-            peers: Vec::new(), worker: None, command, worker_args, replay: Replay::default(),
-            completed: None, completion_delivered: false, started: Instant::now(),
-            idle_since: None, retention: COMPLETED_RETENTION })
+        Ok(Self {
+            root,
+            name,
+            token,
+            bootstrap,
+            current: None,
+            pending: None,
+            terminal: None,
+            attachment: 0,
+            peers: Vec::new(),
+            worker: None,
+            command,
+            worker_args,
+            replay: Replay::default(),
+            completed: None,
+            completion_delivered: false,
+            started: Instant::now(),
+            idle_since: None,
+            retention: COMPLETED_RETENTION,
+        })
     }
 
     fn run(mut self) -> io::Result<i32> {
@@ -88,8 +111,15 @@ impl Host {
                     if peer.output.is_empty() { 0 } else { libc::POLLOUT }));
             }
             if let Some(worker) = &self.worker {
-                descriptors.push(pollfd(worker.master.as_raw_fd(), libc::POLLIN |
-                    if worker.input.is_empty() { 0 } else { libc::POLLOUT }));
+                descriptors.push(pollfd(
+                    worker.master.as_raw_fd(),
+                    libc::POLLIN
+                        | if worker.input.is_empty() || self.worker_input_paused() {
+                            0
+                        } else {
+                            libc::POLLOUT
+                        },
+                ));
             }
             let result = unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, 100) };
             if result < 0 {
@@ -101,12 +131,23 @@ impl Host {
             for index in 0..self.peers.len() { self.read_peer(index); }
             self.read_worker();
             for peer in &mut self.peers {
-                if peer.alive && peer.output.flush(&mut peer.stream).is_err() { peer.alive = false; }
-                if peer.alive && matches!(peer.role, Role::Closing | Role::Exit) && peer.output.is_empty() {
-                    if peer.role == Role::Exit { self.completion_delivered = true; }
+                if peer.alive && peer.output.flush(&mut peer.stream).is_err() {
                     peer.alive = false;
                 }
-                if peer.role != Role::Attached && peer.since.elapsed() > CONNECT_TIMEOUT { peer.alive = false; }
+                if peer.alive
+                    && matches!(peer.role, Role::Closing | Role::Exit)
+                    && peer.output.is_empty()
+                {
+                    if peer.role == Role::Exit {
+                        self.completion_delivered = true;
+                    }
+                    peer.alive = false;
+                }
+                if !matches!(peer.role, Role::Attached | Role::Confirming(_))
+                    && peer.since.elapsed() > CONNECT_TIMEOUT
+                {
+                    peer.alive = false;
+                }
             }
             self.peers.retain(|peer| peer.alive);
             // With no connected peers for the retention window, reap the host
@@ -178,9 +219,13 @@ impl Host {
             let request: Request = serde_json::from_slice(payload)?;
             if let Request::Attach { terminal, window } = request { return self.attach(index, terminal, window); }
             let token = match &request {
-                Request::Register { token, .. } | Request::Claim { token, .. } |
-                Request::Commit { token } | Request::Rollback { token } |
-                Request::Detach { token } | Request::Terminal { token } => token,
+                Request::Register { token, .. }
+                | Request::Claim { token, .. }
+                | Request::Commit { token }
+                | Request::Rollback { token }
+                | Request::Detach { token }
+                | Request::Terminal { token }
+                | Request::Confirm { token, .. } => token,
                 Request::Attach { .. } => unreachable!(),
             };
             if token != &self.token { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid PTY control token")); }
@@ -202,6 +247,19 @@ impl Host {
                     }
                 }
                 Request::Terminal { .. } => {},
+                Request::Confirm { attachment, .. } => {
+                    let reply = self.reply();
+                    if reply.attachment != Some(attachment) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "confirmation client detached",
+                        ));
+                    }
+                    let peer = &mut self.peers[index];
+                    peer.output.json(wire::REPLY, &reply)?;
+                    peer.role = Role::Confirming(attachment);
+                    return Ok(());
+                }
                 Request::Attach { .. } => unreachable!(),
             }
             let reply = self.reply();
@@ -209,6 +267,9 @@ impl Host {
             peer.role = Role::Closing;
             peer.since = Instant::now();
             return peer.output.json(wire::REPLY, &reply);
+        }
+        if self.peers[index].role != Role::Attached {
+            return Err(io::Error::other("unexpected confirmation control frame"));
         }
         match kind {
             wire::INPUT => {
@@ -224,7 +285,22 @@ impl Host {
     }
 
     fn reply(&self) -> Reply {
-        Reply { error: None, terminal: self.terminal.clone(), session: self.current.as_ref().map(|claim| claim.session.clone()) }
+        Reply {
+            error: None,
+            terminal: self.terminal.clone(),
+            session: self.current.as_ref().map(|claim| claim.session.clone()),
+            attachment: self
+                .peers
+                .iter()
+                .any(|peer| peer.alive && peer.role == Role::Attached)
+                .then_some(self.attachment),
+        }
+    }
+
+    fn worker_input_paused(&self) -> bool {
+        self.peers.iter().any(|peer| {
+            peer.alive && matches!(peer.role, Role::Confirming(id) if id != self.attachment)
+        })
     }
 
     fn claim(&mut self, session: String) -> io::Result<()> {
@@ -247,16 +323,42 @@ impl Host {
     }
 
     fn attach(&mut self, index: usize, terminal: String, window: Window) -> io::Result<()> {
-        if terminal.is_empty() || terminal.len() > 1024 { return Err(io::Error::other("invalid terminal identity")); }
-        if self.peers.iter().any(|peer| peer.alive && matches!(peer.role, Role::Attached | Role::Exit)) {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "session is already attached; detach it with /bg first"));
+        if terminal.is_empty() || terminal.len() > 1024 {
+            return Err(io::Error::other("invalid terminal identity"));
         }
-        if self.pending.is_some() || self.peers[index].alias.as_ref().is_some_and(|alias|
-            !self.current.as_ref().is_some_and(|claim| &claim.session == alias)) {
-            return Err(io::Error::other("session alias is changing; try attaching again"));
+        if self
+            .peers
+            .iter()
+            .any(|peer| peer.alive && matches!(peer.role, Role::Attached | Role::Exit))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "session is already attached; detach it with /bg first",
+            ));
         }
-        if let Some(worker) = &self.worker { set_window(worker.master.as_raw_fd(), window)?; }
-        registry::bind_terminal(&self.root, &terminal, &Binding { socket: self.name.clone(), session: self.reply().session })?;
+        if self.pending.is_some()
+            || self.peers[index].alias.as_ref().is_some_and(|alias| {
+                !self
+                    .current
+                    .as_ref()
+                    .is_some_and(|claim| &claim.session == alias)
+            })
+        {
+            return Err(io::Error::other(
+                "session alias is changing; try attaching again",
+            ));
+        }
+        if let Some(worker) = &self.worker {
+            set_window(worker.master.as_raw_fd(), window)?;
+        }
+        registry::bind_terminal(
+            &self.root,
+            &terminal,
+            &Binding {
+                socket: self.name.clone(),
+                session: self.reply().session,
+            },
+        )?;
         if let Some(previous) = &self.terminal {
             if previous != &terminal { let _ = registry::clear_terminal(&self.root, previous, &self.name); }
         }
@@ -277,6 +379,7 @@ impl Host {
             for chunk in replay.chunks(wire::MAX_FRAME) { peer.output.framed(wire::OUTPUT, chunk)?; }
         }
         peer.role = Role::Attached;
+        self.attachment += 1;
         if let Some((code, _)) = self.completed {
             peer.output.framed(wire::EXIT, &code.to_be_bytes())?;
             peer.role = Role::Exit;
@@ -302,10 +405,13 @@ impl Host {
     }
 
     fn read_worker(&mut self) {
+        let input_paused = self.worker_input_paused();
         let Some(worker) = &mut self.worker else { return; };
         // Discard failed worker input while continuing to drain output; an input
         // transport error does not stop or restart the worker.
-        if worker.input.flush(&mut worker.master).is_err() { worker.input = Queue::default(); }
+        if !input_paused && worker.input.flush(&mut worker.master).is_err() {
+            worker.input = Queue::default();
+        }
         let mut chunks = Vec::new();
         let mut eof = false;
         let mut bytes = [0; 8192];

@@ -296,10 +296,33 @@ pub(crate) fn is_key_line(body: &str) -> bool {
 /// Diff lines keep explicit addition, removal, or context tags. Bodies are
 /// shortened when needed while labels and tags stay intact; at most `max`
 /// lines are kept.
+/// Byte budget for preview/key-line scans over potentially huge tool output.
+/// Keeping the scan bounded avoids full-content diff tags and per-line tables
+/// for very large outputs.
+pub(super) const PREVIEW_SCAN_MAX_BYTES: usize = 64_000;
+
+/// Longest prefix of `content` within `max_bytes` that ends on a line boundary
+/// when one exists in the budget; an oversized single first line is cut at a
+/// char boundary instead of scanning the whole output.
+pub(super) fn bounded_line_prefix(content: &str, max_bytes: usize) -> &str {
+    if content.len() <= max_bytes {
+        return content;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    match content[..end].rfind('\n') {
+        Some(pos) => &content[..=pos],
+        None => &content[..end],
+    }
+}
+
 pub(super) fn extract_key_lines(content: &str, max: usize) -> Vec<String> {
-    let tags = diff_line_tags(content);
+    let scan = bounded_line_prefix(content, PREVIEW_SCAN_MAX_BYTES);
+    let tags = diff_line_tags(scan);
     let mut result = Vec::with_capacity(max);
-    for (idx, line) in content.lines().enumerate() {
+    for (idx, line) in scan.lines().enumerate() {
         if result.len() >= max {
             break;
         }

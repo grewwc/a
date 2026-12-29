@@ -490,20 +490,22 @@ pub(crate) fn execute_task_wait(args: &Value) -> Result<String, String> {
     // `write_terminal_subagent_result` only terminates the kernel process; it does not stop the
     // hosting Tokio Future. So first abort every worker that exceeded its total lifetime, then
     // enter the kernel critical section to publish the terminal state.
+    let timed_out = |entry: &AsyncTaskEntry| {
+        wait_started_at.saturating_duration_since(entry.started_at) > SUBAGENT_WALL_CLOCK_TIMEOUT
+    };
     for tid in &task_ids {
         let entry = entries.get(tid).expect("validated");
-        if entry.started_at.elapsed() > SUBAGENT_WALL_CLOCK_TIMEOUT {
+        if timed_out(entry) {
             entry.cancel_stream.store(true, Ordering::Release);
             if let Some(handle) = &entry.abort_handle {
                 handle.abort();
             }
         }
     }
-    // Do not snapshot a blocking backend's evidence until its queued output has been drained.
-    // Waiting here is outside the kernel critical section below.
+    // Wait outside the kernel lock for the same runners just signalled to drain their output.
     for tid in &task_ids {
         let entry = entries.get(tid).expect("validated");
-        if entry.started_at.elapsed() > SUBAGENT_WALL_CLOCK_TIMEOUT {
+        if timed_out(entry) {
             backend_session::wait_for_backend_run(entry.backend.unwrap_or_default(), tid);
         }
     }
@@ -513,7 +515,7 @@ pub(crate) fn execute_task_wait(args: &Value) -> Result<String, String> {
             // TASK_WAIT_STATES controls the wait budget, not the task lifetime. Enforce
             // SUBAGENT_WALL_CLOCK_TIMEOUT separately and publish a terminal result before
             // collection; wait-budget exhaustion leaves result resources alive.
-            if entry.started_at.elapsed() > SUBAGENT_WALL_CLOCK_TIMEOUT {
+            if timed_out(entry) && task_state_snapshot(os, entry.result_channel_id, entry.pid)?.1 {
                 write_terminal_subagent_result(
                     os,
                     tid,

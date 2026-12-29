@@ -67,36 +67,51 @@ pub fn acquire_foreground_stdin() -> StdinOwnerGuard {
 /// production timeout.
 #[doc(hidden)]
 pub fn acquire_foreground_stdin_with_timeout(timeout: Duration) -> StdinOwnerGuard {
+    acquire_foreground_stdin_inner(timeout, None).expect("a non-cancellable stdin lease")
+}
+
+/// Preempt the background listener for a redraw, yielding to other foreground requests.
+#[doc(hidden)]
+pub fn acquire_foreground_stdin_without_queueing() -> Option<StdinOwnerGuard> {
+    acquire_foreground_stdin_inner(
+        FOREGROUND_ACQUIRE_TIMEOUT,
+        Some(&|| FOREGROUND_STDIN_REQUESTS.load(Ordering::SeqCst) > 1),
+    )
+}
+
+fn acquire_foreground_stdin_inner(
+    timeout: Duration,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Option<StdinOwnerGuard> {
     FOREGROUND_STDIN_REQUESTS.fetch_add(1, Ordering::SeqCst);
+    let mut guard = StdinOwnerGuard {
+        owner: None,
+        foreground: true,
+    };
     let deadline = Instant::now() + timeout;
     loop {
-        match STDIN_OWNER.try_lock() {
-            Ok(owner) => {
-                return StdinOwnerGuard {
-                    owner: Some(owner),
-                    foreground: true,
-                };
-            }
-            Err(TryLockError::Poisoned(poisoned)) => {
-                return StdinOwnerGuard {
-                    owner: Some(poisoned.into_inner()),
-                    foreground: true,
-                };
-            }
+        if cancelled.is_some_and(|cancelled| cancelled()) {
+            return None;
+        }
+        guard.owner = Some(match STDIN_OWNER.try_lock() {
+            Ok(owner) => owner,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
+                    if cancelled.is_some() {
+                        return None;
+                    }
                     eprintln!(
                         "[Warning] stdin lease still held by the background listener after {:?}; proceeding without exclusive stdin. Input may interleave until the listener yields; press Enter if keys seem eaten.",
                         timeout
                     );
-                    return StdinOwnerGuard {
-                        owner: None,
-                        foreground: true,
-                    };
+                    return Some(guard);
                 }
                 thread::sleep(FOREGROUND_ACQUIRE_POLL);
+                continue;
             }
-        }
+        });
+        return Some(guard);
     }
 }
 
@@ -144,26 +159,98 @@ pub fn prompt_yes_or_no_danger(prompt: &str) -> Option<bool> {
 }
 
 pub fn prompt_yes_or_no_interruptible(prompt: &str) -> Option<bool> {
+    prompt_confirmation(prompt, None)
+}
+
+/// Ask on the terminal until the user answers or the caller cancels the prompt.
+pub fn prompt_yes_or_no_with_cancellation(
+    prompt: &str,
+    cancelled: impl Fn() -> bool,
+) -> Option<bool> {
+    prompt_confirmation(prompt, Some(&cancelled))
+}
+
+/// Read a confirmation while another thread continues writing terminal output.
+#[cfg(unix)]
+pub fn prompt_yes_or_no_while_streaming(
+    prompt: &str,
+    cancelled: impl Fn() -> bool,
+) -> Option<bool> {
+    let _stdin_owner =
+        acquire_foreground_stdin_inner(FOREGROUND_ACQUIRE_TIMEOUT, Some(&cancelled))?;
+    let _mode = ConfirmationInputMode::enter()?;
+    if cancelled() {
+        return None;
+    }
+    {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{prompt}").ok()?;
+        out.flush().ok()?;
+    }
+    read_cancellable_key(libc::STDIN_FILENO, &cancelled)
+}
+
+#[cfg(not(unix))]
+pub fn prompt_yes_or_no_while_streaming(
+    prompt: &str,
+    cancelled: impl Fn() -> bool,
+) -> Option<bool> {
+    prompt_yes_or_no_with_cancellation(&format!("{prompt}\r\n"), cancelled)
+}
+
+#[cfg(unix)]
+struct ConfirmationInputMode(libc::termios);
+
+#[cfg(unix)]
+impl ConfirmationInputMode {
+    fn enter() -> Option<Self> {
+        // SAFETY: the caller holds the stdin lease and owns all termios changes.
+        unsafe {
+            let mut original = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
+                return None;
+            }
+            let mut input = original;
+            libc::cfmakeraw(&mut input);
+            input.c_oflag = original.c_oflag;
+            input.c_cc[libc::VMIN] = 1;
+            input.c_cc[libc::VTIME] = 0;
+            (libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &input) == 0)
+                .then_some(Self(original))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ConfirmationInputMode {
+    fn drop(&mut self) {
+        // SAFETY: the stdin lease remains held until this guard drops.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0) };
+    }
+}
+
+fn prompt_confirmation(prompt: &str, cancelled: Option<&dyn Fn() -> bool>) -> Option<bool> {
     if !std::io::stdin().is_terminal() {
-        return Some(prompt_yes_or_no(prompt));
+        return cancelled.is_none().then(|| prompt_yes_or_no(prompt));
     }
 
-    // SideNoteInputGuard and tool confirmation may coexist in one turn. stdin must be preempted first, waiting for
-    // side-note to restore termios, before printing the prompt, enabling raw mode, or reading the confirmation key.
-    let _stdin_owner = acquire_foreground_stdin();
+    // Wait for the side-note listener to restore termios and release stdin.
+    let _stdin_owner = acquire_foreground_stdin_inner(FOREGROUND_ACQUIRE_TIMEOUT, cancelled)?;
+    if cancelled.is_some_and(|cancelled| cancelled()) {
+        return None;
+    }
 
     use crossterm::{
         event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
         terminal::{disable_raw_mode, enable_raw_mode},
     };
 
-    if !prompt.is_empty() {
+    if cancelled.is_none() && !prompt.is_empty() {
         print!("{prompt}");
         let _ = std::io::stdout().flush();
     }
-
     if enable_raw_mode().is_err() {
-        return Some(prompt_yes_or_no(prompt));
+        return cancelled.is_none().then(|| prompt_yes_or_no(prompt));
     }
 
     struct RawModeGuard;
@@ -174,18 +261,32 @@ pub fn prompt_yes_or_no_interruptible(prompt: &str) -> Option<bool> {
     }
     let _guard = RawModeGuard;
 
-    loop {
-        let evt = match event::read() {
-            Ok(e) => e,
-            Err(_) => {
-                // In raw mode \n does not return the carriage, so \r\n is required for a proper newline
-                let _ = write!(std::io::stdout(), "\r\n");
-                let _ = std::io::stdout().flush();
+    #[cfg(unix)]
+    if cancelled.is_some() {
+        // SAFETY: The lease owns stdin and the file descriptor is a terminal.
+        if unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) } != 0 {
+            return None;
+        }
+    }
+    if cancelled.is_some() && !prompt.is_empty() {
+        let mut out = std::io::stdout().lock();
+        out.write_all(prompt.replace('\n', "\r\n").as_bytes())
+            .ok()?;
+        out.flush().ok()?;
+    }
+
+    let read_event = || loop {
+        if let Some(cancelled) = cancelled {
+            if cancelled() {
                 return None;
             }
-        };
-
-        let Event::Key(key) = evt else {
+            match event::poll(Duration::from_millis(50)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => return None,
+            }
+        }
+        let Event::Key(key) = event::read().ok()? else {
             continue;
         };
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
@@ -193,32 +294,99 @@ pub fn prompt_yes_or_no_interruptible(prompt: &str) -> Option<bool> {
         }
 
         match (key.code, key.modifiers) {
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                let _ = write!(std::io::stdout(), "\r\n");
-                let _ = std::io::stdout().flush();
-                return None;
-            }
-            (KeyCode::Esc, _) => {
-                let _ = write!(std::io::stdout(), "\r\n");
-                let _ = std::io::stdout().flush();
-                return None;
-            }
+            (KeyCode::Char('c' | 'd'), KeyModifiers::CONTROL) | (KeyCode::Esc, _) => return None,
             (KeyCode::Char(ch), _) => match ch.to_ascii_lowercase() {
-                'y' => {
-                    let _ = write!(std::io::stdout(), "y\r\n");
-                    let _ = std::io::stdout().flush();
-                    return Some(true);
-                }
-                'n' => {
-                    let _ = write!(std::io::stdout(), "n\r\n");
-                    let _ = std::io::stdout().flush();
-                    return Some(false);
-                }
+                'y' => return Some(true),
+                'n' => return Some(false),
                 _ => {}
             },
             _ => {}
         }
+    };
+    #[cfg(unix)]
+    let answer = match cancelled {
+        Some(cancelled) => read_cancellable_key(libc::STDIN_FILENO, cancelled),
+        None => read_event(),
+    };
+    #[cfg(not(unix))]
+    let answer = read_event();
+    let echo = match answer {
+        Some(true) => "y",
+        Some(false) => "n",
+        None => "",
+    };
+    let _ = write!(std::io::stdout(), "{echo}\r\n");
+    let _ = std::io::stdout().flush();
+    answer
+}
+
+#[cfg(unix)]
+fn read_cancellable_key(fd: std::os::fd::RawFd, cancelled: &dyn Fn() -> bool) -> Option<bool> {
+    enum Escape {
+        Plain,
+        Pending,
+        Sequence,
+        Osc,
+        OscEscape,
     }
+
+    // Read one key at a time so EOF and hangup can cancel even in raw mode.
+    // The poll interval also gives a bare Escape time to receive a key prefix.
+    let mut input = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut escape = Escape::Plain;
+    while !cancelled() {
+        // SAFETY: poll receives one initialized descriptor and cannot outlive it.
+        let ready = unsafe { libc::poll(&mut input, 1, 50) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if input.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return None;
+        }
+        if ready == 0 && matches!(escape, Escape::Pending) {
+            return None;
+        }
+        if input.revents & libc::POLLIN == 0 {
+            continue;
+        }
+        let mut key = 0_u8;
+        // SAFETY: stdin remains leased and read may write one byte to key.
+        let count = unsafe { libc::read(input.fd, (&mut key as *mut u8).cast(), 1) };
+        match count {
+            0 => return None,
+            1 => {
+                escape = match (escape, key) {
+                    (_, 3 | 4) => return None,
+                    (Escape::Osc | Escape::OscEscape, b'\x07') | (Escape::OscEscape, b'\\') => {
+                        Escape::Plain
+                    }
+                    (Escape::Osc | Escape::OscEscape, b'\x1b') => Escape::OscEscape,
+                    (Escape::Osc | Escape::OscEscape, _) => Escape::Osc,
+                    (_, b'\x1b') => Escape::Pending,
+                    (Escape::Pending, b']') => Escape::Osc,
+                    // CSI and SS3 can span multiple reads. Consume through their final byte.
+                    (Escape::Pending, b'[' | b'O' | 0x20..=0x2f) => Escape::Sequence,
+                    (Escape::Sequence, 0x40..=0x7e) => Escape::Plain,
+                    (Escape::Sequence, _) => Escape::Sequence,
+                    (Escape::Plain, b'y' | b'Y') => return Some(true),
+                    (Escape::Plain, b'n' | b'N') => return Some(false),
+                    _ => Escape::Plain,
+                };
+            }
+            _ => match std::io::Error::last_os_error().kind() {
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => {}
+                _ => return None,
+            },
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -233,6 +401,38 @@ mod tests {
     /// Serializes the lease tests: they share the process-global stdin lease
     /// and request counter, so parallel execution would flake on interleavings.
     static TEST_LEASE_SERIAL: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    fn confirmation_input(bytes: &[u8]) -> Option<bool> {
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+
+        let (input, mut terminal) = UnixStream::pair().unwrap();
+        terminal.write_all(bytes).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        read_cancellable_key(input.as_raw_fd(), &|| Instant::now() > deadline)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_confirmation_ignores_osc_payload_until_bel_or_st() {
+        assert_eq!(confirmation_input(b"\x1b]0;yes or no\x07n"), Some(false));
+        assert_eq!(
+            confirmation_input(b"\x1b]8;;no then yes\x1b\\Y"),
+            Some(true)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_confirmation_preserves_escape_interrupts_and_editing_keys() {
+        assert_eq!(
+            confirmation_input("\x1b[A\x1bOB\x1b[?1$y猫\x7fn".as_bytes()),
+            Some(false)
+        );
+        for key in [b'\x1b', b'\x03', b'\x04'] {
+            assert_eq!(confirmation_input(&[key]), None, "key {key}");
+        }
+    }
 
     #[test]
     fn foreground_request_preempts_background_stdin_owner() {

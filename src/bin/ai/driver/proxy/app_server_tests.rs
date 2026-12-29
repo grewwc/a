@@ -6,7 +6,7 @@ use std::{
 };
 
 use aios_kernel::primitives::LlmUsageReceipt;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::ai::{
     background::{
@@ -18,6 +18,7 @@ use crate::ai::{
         read_proxy_delivery_reply, save_proxy_delivery_reply, truncate_history_messages,
     },
     provider::ReasoningEffort,
+    serve_confirm::{TestConfirmationChannel, with_test_confirmation_channel},
     tools::storage::token_usage_store,
     tools::task_tools::flush_pending_usage_settlements,
 };
@@ -78,17 +79,7 @@ impl Fixture {
     }
 
     fn app(&self) -> App {
-        let mut app = super::super::tests::test_app("build");
-        app.config.history_file = self.root.join("history.sqlite");
-        app.session_id = "serve-proxy-app-server".to_owned();
-        app.session_history_file =
-            SessionStore::new(&app.config.history_file).session_history_file(&app.session_id);
-        app.cli.reasoning_effort_override = Some(Some(ReasoningEffort::High));
-        restore_serve_mode(&mut app).unwrap();
-        if app.proxy_mode.is_none() {
-            enter_mode(&mut app, Some(self.backend), Some("fixture-model"), true).unwrap();
-        }
-        app
+        fixture_app(&self.root, self.backend, true)
     }
 
     async fn wait_for(&self, marker: &str) {
@@ -103,14 +94,42 @@ impl Fixture {
             .unwrap()
     }
 
-    fn wire(&self, method: &str) -> Vec<Value> {
+    fn wire_messages(&self) -> impl Iterator<Item = Value> {
         fs::read_to_string(self.root.join("wire.jsonl"))
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    fn wire(&self, method: &str) -> Vec<Value> {
+        self.wire_messages()
             .filter(|message| message["method"] == method)
             .collect()
     }
+
+    fn approval_responses(&self) -> Vec<Value> {
+        self.wire_messages()
+            .filter(|message| message.get("method").is_none())
+            .collect()
+    }
+}
+
+fn fixture_app(root: &Path, backend: BackendId, serve_child: bool) -> App {
+    let mut app = super::super::tests::test_app("build");
+    app.config.history_file = root.join("history.sqlite");
+    app.session_id = "serve-proxy-app-server".to_owned();
+    app.session_history_file =
+        SessionStore::new(&app.config.history_file).session_history_file(&app.session_id);
+    app.cli.reasoning_effort_override = Some(Some(ReasoningEffort::High));
+    if serve_child {
+        restore_serve_mode(&mut app).unwrap();
+    }
+    if app.proxy_mode.is_none() {
+        enter_mode(&mut app, Some(backend), Some("fixture-model"), serve_child).unwrap();
+    }
+    app
 }
 
 impl Drop for Fixture {
@@ -169,6 +188,419 @@ fn submit_with_note_after_preview(app: &mut App) -> (String, Vec<(ServeLiveKind,
         result.unwrap();
         delivery
     })
+}
+
+async fn approval_frame(channel: &mut TestConfirmationChannel, expected: ServeLiveKind) -> Value {
+    let (kind, payload) = channel.frames.recv().await.unwrap();
+    assert_eq!(kind, expected, "{payload}");
+    serde_json::from_str(&payload).unwrap()
+}
+
+#[test]
+fn proxy_approval_serve_forwards_before_turn_start_ack() {
+    for backend in BACKENDS {
+        let fixture = Fixture::new(backend, "serve-confirm");
+        let mut app = fixture.app();
+        let (result, frames) = with_test_confirmation_channel(|mut channel| {
+            run(async {
+                let answer = async {
+                    let mut previous = None;
+                    for (details, answer) in [
+                        (
+                            &[
+                                "printf fixture",
+                                "Working directory",
+                                "exercise CLI approval",
+                            ][..],
+                            Some("yes"),
+                        ),
+                        (&["file changes", "fixture.txt", "Grant root"], Some("no")),
+                        (&["printf denied"], Some("no")),
+                        (&["command execution", r#"["printf","legacy"]"#], None),
+                        (&["file changes", "old.txt", "delete"], Some("yes")),
+                        (
+                            &["additional permissions", r#""network":{"enabled":true}"#],
+                            Some("yes"),
+                        ),
+                    ] {
+                        let request =
+                            approval_frame(&mut channel, ServeLiveKind::ConfirmRequest).await;
+                        let id = request["id"].as_u64().unwrap();
+                        let prompt = request["prompt"].as_str().unwrap();
+                        assert!(prompt.contains(backend.resolve().descriptor().text.display_name));
+                        assert!(
+                            details.iter().all(|detail| prompt.contains(detail)),
+                            "{prompt}"
+                        );
+                        if let Some(old) = previous {
+                            channel.reply(old, Some("yes"));
+                        } else {
+                            // The backend is blocked before acknowledging turn/start.
+                            wait_for_preview_activity().await;
+                        }
+                        channel.reply(id, answer);
+                        let done = approval_frame(&mut channel, ServeLiveKind::ConfirmDone).await;
+                        assert_eq!(done["id"], id);
+                        previous = Some(id);
+                    }
+                };
+                tokio::join!(submit_in_mode(&mut app, INITIAL, true, &[]), answer).0
+            })
+        });
+        result.unwrap();
+        assert!(
+            !frames
+                .iter()
+                .any(|(kind, _)| *kind == ServeLiveKind::RequestError),
+            "{frames:?}"
+        );
+        let start_id = fixture.wire("turn/start")[0]["id"].as_u64().unwrap();
+        let responses = fixture.approval_responses();
+        assert_eq!(
+            &responses[..9],
+            &[
+                json!({"id": start_id, "result": {"decision": "accept"}}),
+                json!({"id": start_id.to_string(), "result": {"decision": "decline"}}),
+                json!({"id": "command-denied", "result": {"decision": "decline"}}),
+                json!({"id": "legacy-command", "result": {"decision": "abort"}}),
+                json!({"id": "legacy-patch", "result": {"decision": "approved"}}),
+                json!({"id": "permissions", "result": {"permissions": {"network": {"enabled": true}}, "scope": "turn"}}),
+                json!({"id": "wrong-turn", "result": {"decision": "decline"}}),
+                json!({"id": "input", "result": {"answers": {}}}),
+                json!({"id": "elicitation", "result": {"action": "decline"}}),
+            ]
+        );
+        assert_eq!(responses.len(), 10);
+        assert_eq!(responses[9]["id"], "unknown");
+        assert_eq!(responses[9]["error"]["code"], -32601);
+        assert_eq!(fixture.rows(&app)[1].message.content, "Approval reply");
+    }
+}
+
+#[test]
+fn proxy_approval_fails_closed_without_an_answer_channel() {
+    let fixture = Fixture::new(BackendId::CODEX, "serve-confirm-unavailable");
+    let mut app = fixture.app();
+    let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+    result.unwrap();
+    let responses = fixture.approval_responses();
+    assert_eq!(responses.len(), 10);
+    for response in &responses[..3] {
+        assert_eq!(response["result"], json!({"decision": "decline"}));
+    }
+    for response in &responses[3..5] {
+        assert_eq!(
+            response["result"]["decision"]["denied"]["rejection"],
+            "No approval was granted"
+        );
+    }
+    assert_eq!(
+        responses[5]["result"],
+        json!({"permissions": {}, "scope": "turn"})
+    );
+    assert!(
+        !frames.iter().any(|(kind, _)| matches!(
+            kind,
+            ServeLiveKind::ConfirmRequest | ServeLiveKind::RequestError
+        )),
+        "{frames:?}"
+    );
+    assert_eq!(fixture.rows(&app)[1].message.content, "Approval reply");
+}
+
+#[test]
+fn proxy_local_app_server_requires_reply_or_tool_activity() {
+    for (scenario, succeeds) in [
+        ("serve-local-compaction-only", false),
+        ("serve-local-command-only", true),
+    ] {
+        let fixture = Fixture::new(BackendId::TRAECLI, scenario);
+        let mut app = fixture_app(&fixture.root, fixture.backend, false);
+        let (result, frames) = run(submit_in_mode(&mut app, INITIAL, false, &[]));
+        result.unwrap();
+        let error = frames.iter().find_map(|(kind, text)| {
+            (*kind == ServeLiveKind::RequestError).then_some(text.as_str())
+        });
+        assert_eq!(
+            error,
+            (!succeeds)
+                .then_some("[proxy] traecli: The backend turn ended without an assistant reply."),
+        );
+    }
+}
+
+#[test]
+fn proxy_approval_stop_shutdown_and_eof_cancel_before_start_ack() {
+    for scenario in [
+        "serve-confirm-stop",
+        "serve-confirm-shutdown",
+        "serve-confirm-eof",
+    ] {
+        let fixture = Fixture::new(BackendId::CODEX, scenario);
+        let mut app = fixture.app();
+        let cancel = app.cancel_stream.clone();
+        let shutdown = app.shutdown.clone();
+        with_test_confirmation_channel(|mut channel| {
+            run(async {
+                let stop = async {
+                    let request = approval_frame(&mut channel, ServeLiveKind::ConfirmRequest).await;
+                    match scenario {
+                        "serve-confirm-stop" => cancel.store(true, Ordering::Release),
+                        "serve-confirm-shutdown" => shutdown.store(true, Ordering::Release),
+                        _ => channel.close(),
+                    }
+                    let done = approval_frame(&mut channel, ServeLiveKind::ConfirmDone).await;
+                    assert_eq!(done["id"], request["id"]);
+                    channel.reply(request["id"].as_u64().unwrap(), Some("yes"));
+                };
+                tokio::join!(submit_in_mode(&mut app, INITIAL, true, &[]), stop)
+                    .0
+                    .unwrap();
+            });
+        });
+        let id = &fixture.wire("turn/start")[0]["id"];
+        assert_eq!(
+            fixture.approval_responses(),
+            [json!({"id": id, "result": {"decision": "cancel"}})]
+        );
+        assert_eq!(
+            fixture.wire("turn/interrupt").len(),
+            usize::from(scenario != "serve-confirm-eof")
+        );
+    }
+}
+
+#[test]
+fn proxy_approval_disconnect_and_turn_end_close_pending_questions() {
+    for scenario in ["serve-confirm-disconnect", "serve-confirm-completed"] {
+        let fixture = Fixture::new(BackendId::CODEX, scenario);
+        let mut app = fixture.app();
+        let (result, frames) = with_test_confirmation_channel(|mut channel| {
+            run(async {
+                let release = async {
+                    let request = approval_frame(&mut channel, ServeLiveKind::ConfirmRequest).await;
+                    fs::write(fixture.root.join("release-approval"), b"").unwrap();
+                    let done = approval_frame(&mut channel, ServeLiveKind::ConfirmDone).await;
+                    assert_eq!(done["id"], request["id"]);
+                    channel.reply(request["id"].as_u64().unwrap(), Some("yes"));
+                };
+                tokio::join!(submit_in_mode(&mut app, INITIAL, true, &[]), release).0
+            })
+        });
+        result.unwrap();
+        assert!(fixture.approval_responses().is_empty());
+        assert_eq!(
+            frames
+                .iter()
+                .any(|(kind, payload)| *kind == ServeLiveKind::RequestError
+                    && payload.contains("stdout closed")),
+            scenario == "serve-confirm-disconnect",
+            "{scenario}: {frames:?}"
+        );
+    }
+}
+
+#[test]
+fn proxy_approval_backend_resolution_ignores_late_answer() {
+    let fixture = Fixture::new(BackendId::CODEX, "serve-confirm-resolved");
+    let mut app = fixture.app();
+    with_test_confirmation_channel(|mut channel| {
+        run(async {
+            let answer = async {
+                let request = approval_frame(&mut channel, ServeLiveKind::ConfirmRequest).await;
+                let expired = request["id"].as_u64().unwrap();
+                fs::write(fixture.root.join("release-approval"), b"").unwrap();
+                let done = approval_frame(&mut channel, ServeLiveKind::ConfirmDone).await;
+                assert_eq!(done["id"], expired);
+                let next = approval_frame(&mut channel, ServeLiveKind::ConfirmRequest).await;
+                let next_id = next["id"].as_u64().unwrap();
+                assert_ne!(expired, next_id);
+                channel.reply(expired, Some("yes"));
+                channel.reply(next_id, Some("no"));
+                let done = approval_frame(&mut channel, ServeLiveKind::ConfirmDone).await;
+                assert_eq!(done["id"], next_id);
+            };
+            tokio::join!(submit_in_mode(&mut app, INITIAL, true, &[]), answer)
+                .0
+                .unwrap();
+        });
+    });
+    let id = fixture.wire("turn/start")[0]["id"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        fixture.approval_responses(),
+        [json!({"id": id, "result": {"decision": "decline"}})]
+    );
+    assert_eq!(fixture.rows(&app)[1].message.content, "Approval reply");
+}
+
+#[test]
+fn proxy_approval_requires_app_server_in_interactive_modes() {
+    for serve_child in [false, true] {
+        let fixture = Fixture::new(BackendId::TRAECLI, "serve-legacy");
+        let mut app = fixture_app(&fixture.root, fixture.backend, serve_child);
+        let (result, frames) = with_test_confirmation_channel(|_| {
+            run(submit_in_mode(&mut app, INITIAL, serve_child, &[]))
+        });
+        result.unwrap();
+        assert_app_server_compatibility_error(&frames);
+        assert!(!fixture.root.join("wire.jsonl").exists());
+    }
+}
+
+fn assert_app_server_compatibility_error(frames: &[(ServeLiveKind, String)]) {
+    assert!(
+        frames.iter().any(|(kind, payload)| {
+            *kind == ServeLiveKind::RequestError
+                && payload.contains("require a CLI version with app-server support")
+        }),
+        "{frames:?}"
+    );
+}
+
+#[test]
+fn proxy_approval_local_terminal_forwards_and_resumes() {
+    const FIXTURE_ENV: &str = "RUST_TOOLS_TEST_PROXY_APPROVAL_PTY";
+    if let Some(root) = std::env::var_os(FIXTURE_ENV).map(PathBuf::from) {
+        assert!(has_local_terminal());
+        let mut app = fixture_app(&root, BackendId::CODEX, false);
+        let assets =
+            SessionStore::new(&app.config.history_file).session_assets_dir(&app.session_id);
+        fs::create_dir_all(&assets).unwrap();
+        for path in [
+            root.join("relative.png"),
+            root.join("absolute.png"),
+            assets.join("paste.png"),
+        ] {
+            fs::write(path, b"fixture image").unwrap();
+        }
+        let raw = format!(
+            "Look [[image:./relative.png]]at [[image:{}]]these[[image:paste.png]]",
+            root.join("absolute.png").display(),
+        );
+        let input::Submission::Proxy(prompt) =
+            input::prepare_submission(&mut app, raw.clone(), true).unwrap()
+        else {
+            panic!("expected a terminal proxy submission");
+        };
+        assert_eq!(prompt, raw);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(runtime_ctx::SUBAGENT_CWD.scope(root.clone(), async {
+            submit_in_mode(&mut app, &prompt, false, &[]).await.unwrap();
+            assert!(app.proxy_mode.as_ref().unwrap().thread.is_some());
+            submit_in_mode(&mut app, "Continue locally", false, &[])
+                .await
+                .unwrap();
+        }));
+        let stored = SessionStore::new(&app.config.history_file)
+            .read_stored_messages(&app.session_id, 0)
+            .unwrap();
+        assert!(
+            stored.is_empty(),
+            "local proxy leaves its transcript with the CLI"
+        );
+        return;
+    }
+
+    let fixture = Fixture::new(BackendId::CODEX, "serve-confirm-local");
+    let output = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            r#"
+import errno
+import os
+import pty
+import select
+import subprocess
+import sys
+import time
+
+master, slave = pty.openpty()
+child = subprocess.Popen(
+    [sys.argv[1], "--exact", sys.argv[2], "--nocapture"],
+    stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+)
+os.close(slave)
+output = bytearray()
+answered = 0
+try:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([master], [], [], 0.1)
+        if ready:
+            try:
+                output.extend(os.read(master, 4096))
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+        prompts = output.count(b"Allow? (y/n, Esc to cancel)")
+        if answered == 0 and prompts == 1:
+            os.write(master, b"\x1b[")
+            time.sleep(0.075)
+            os.write(master, b"A\x1bOB\x1b[5n" + "猫".encode() + b"\x7fyy")
+            answered = 1
+        elif answered == 1 and prompts == 2:
+            os.write(master, b"\x04")
+            answered = 2
+    assert child.wait(timeout=1) == 0
+    assert answered == 2
+    for text in (b"printf fixture", b"fixture.txt", b"Approval reply", b"Resumed reply"):
+        assert text in output, text
+except BaseException:
+    sys.stderr.buffer.write(output)
+    raise
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    os.close(master)
+"#,
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .arg(format!(
+            "{}::proxy_approval_local_terminal_forwards_and_resumes",
+            module_path!().split_once("::").unwrap().1,
+        ))
+        .env(FIXTURE_ENV, &fixture.root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let starts = fixture.wire("turn/start");
+    let first = starts[0]["params"]["input"].as_array().unwrap();
+    assert_eq!(first[0]["text"], "Look at these");
+    assert_eq!(first.len(), 4);
+    for (image, name) in first[1..]
+        .iter()
+        .zip(["relative.png", "absolute.png", "paste.png"])
+    {
+        assert_eq!(image["type"], "localImage");
+        assert!(Path::new(image["path"].as_str().unwrap()).ends_with(name));
+    }
+    let thread = fs::read_to_string(fixture.root.join("thread-id")).unwrap();
+    assert_eq!(
+        fixture.wire("thread/resume")[0]["params"]["threadId"],
+        thread
+    );
+    assert_eq!(starts[1]["params"]["input"][0]["text"], "Continue locally");
+    assert_eq!(
+        fixture.approval_responses(),
+        [
+            json!({"id": starts[0]["id"], "result": {"decision": "accept"}}),
+            json!({"id": starts[0]["id"].as_u64().unwrap().to_string(), "result": {"decision": "cancel"}}),
+        ]
+    );
 }
 
 #[test]
@@ -711,7 +1143,7 @@ fn proxy_codex_missing_thread_releases_pending_delivery_and_retries_on_next_subm
 }
 
 #[test]
-fn proxy_legacy_startup_relays_explicit_input_and_retains_pending_note() {
+fn proxy_unsupported_startup_fails_closed_and_retains_reserved_note() {
     for backend in BACKENDS {
         let fixture = Fixture::new(backend, "serve-legacy");
         let mut app = fixture.app();
@@ -725,18 +1157,18 @@ fn proxy_legacy_startup_relays_explicit_input_and_retains_pending_note() {
             thread_id: saved_thread,
             turn_id: Some("previous-turn".to_owned()),
             delivery_id: delivery_id.clone(),
-            submission_id: (backend == BackendId::TRAECLI).then(|| uuid::Uuid::new_v4().to_string()),
+            submission_id: (backend == BackendId::TRAECLI)
+                .then(|| uuid::Uuid::new_v4().to_string()),
         };
         begin_proxy_delivery_attempt(&app.session_history_file, &attempt).unwrap();
 
-        run(submit_in_mode(&mut app, INITIAL, true, &[])).0.unwrap();
+        let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+        result.unwrap();
+        assert_app_server_compatibility_error(&frames);
+        assert!(!fixture.root.join("wire.jsonl").exists());
         let rows = fixture.rows(&app);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].message.content, INITIAL);
-        assert_eq!(rows[1].message.content, "Legacy reply");
-        let calls = fixture.wire("exec");
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["prompt"], INITIAL);
         assert_eq!(
             read_proxy_delivery_attempt(&app.session_history_file).unwrap(),
             Some(attempt)
@@ -748,7 +1180,7 @@ fn proxy_legacy_startup_relays_explicit_input_and_retains_pending_note() {
 }
 
 #[test]
-fn proxy_traecli_exec_fallback_keeps_admission_after_a_missing_thread() {
+fn proxy_traecli_unsupported_startup_preserves_admission_after_a_missing_thread() {
     for resolution in [
         ProxySideNoteResolution::Delivered,
         ProxySideNoteResolution::Discarded,
@@ -772,38 +1204,34 @@ fn proxy_traecli_exec_fallback_keeps_admission_after_a_missing_thread() {
         fs::write(fixture.root.join("exec-fallback"), b"").unwrap();
         fs::write(fixture.root.join("exec-thread-missing"), b"").unwrap();
         let mut reopened = fixture.app();
-        run(submit_in_mode(&mut reopened, "Via exec", true, &[]))
-            .0
-            .unwrap();
-        let exec = fixture.wire("exec");
-        assert_eq!(exec.len(), 2);
-        assert_eq!(exec[0]["argv"][1], "resume");
-        assert!(
-            exec[0]["argv"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|arg| arg.as_str() == Some(attempt.thread_id.as_str()))
-        );
-        assert_ne!(exec[1]["argv"][1], "resume");
-        assert!(exec.iter().all(|call| call["prompt"] == "Via exec"));
-        let after_exec = fixture.rows(&reopened);
-        assert_eq!(after_exec[2].message_id, original[1].message_id + 2);
-        assert_eq!(after_exec[2].message.content, "Via exec");
-        assert_eq!(after_exec[3].message.content, "Legacy reply");
+        let (result, frames) = run(submit_in_mode(
+            &mut reopened,
+            "Via unsupported CLI",
+            true,
+            &[],
+        ));
+        result.unwrap();
+        assert_app_server_compatibility_error(&frames);
+        assert!(fixture.wire("exec").is_empty());
+        let after_unsupported = fixture.rows(&reopened);
+        assert_eq!(after_unsupported.len(), 3);
+        assert_eq!(after_unsupported[2].message_id, original[1].message_id + 2);
+        assert_eq!(after_unsupported[2].message.content, "Via unsupported CLI");
         assert_eq!(
             read_proxy_delivery_attempt(&history).unwrap().as_ref(),
             Some(&attempt)
         );
 
         fs::remove_file(fixture.root.join("exec-fallback")).unwrap();
+        fs::write(fixture.root.join("missing-thread"), b"").unwrap();
         let mut reopened = fixture.app();
         let (result, frames) = run(submit_in_mode(&mut reopened, "Via app-server", true, &[]));
         result.unwrap();
         assert_eq!(
             fixture.wire("thread/resume")[0]["params"]["threadId"],
-            replacement
+            attempt.thread_id
         );
+        assert_eq!(fixture.wire("thread/start").len(), 2);
         assert_eq!(
             fixture.wire("turn/start")[1]["params"]["input"][0]["text"],
             "Via app-server"
@@ -812,8 +1240,11 @@ fn proxy_traecli_exec_fallback_keeps_admission_after_a_missing_thread() {
         assert!(frames.iter().any(|(kind, text)| {
             *kind == ServeLiveKind::RequestError && text.contains("awaiting delivery confirmation")
         }));
-        assert_eq!(fixture.rows(&reopened)[5].message.content, "Resumed reply");
-        assert_eq!(read_proxy_delivery_attempt(&history).unwrap(), Some(attempt));
+        assert_eq!(fixture.rows(&reopened)[4].message.content, "Resumed reply");
+        assert_eq!(
+            read_proxy_delivery_attempt(&history).unwrap(),
+            Some(attempt)
+        );
         let notes = list_pending_web_side_notes(&history).unwrap();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].delivery_id.as_deref(), Some(delivery.as_str()));
@@ -847,7 +1278,7 @@ fn proxy_traecli_exec_fallback_keeps_admission_after_a_missing_thread() {
 }
 
 #[test]
-fn proxy_startup_fallback_leaves_unreserved_notes_queued() {
+fn proxy_unsupported_startup_leaves_unreserved_notes_queued() {
     for backend in BACKENDS {
         let fixture = Fixture::new(backend, "serve-legacy");
         let mut app = fixture.app();
@@ -855,14 +1286,13 @@ fn proxy_startup_fallback_leaves_unreserved_notes_queued() {
         let history = app.session_history_file.clone();
         assert!(read_proxy_delivery_attempt(&history).unwrap().is_none());
 
-        run(submit_in_mode(&mut app, INITIAL, true, &[])).0.unwrap();
-        let calls = fixture.wire("exec");
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["prompt"], INITIAL);
+        let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+        result.unwrap();
+        assert_app_server_compatibility_error(&frames);
+        assert!(!fixture.root.join("wire.jsonl").exists());
         let rows = fixture.rows(&app);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].message.content, INITIAL);
-        assert_eq!(rows[1].message.content, "Legacy reply");
         assert!(read_proxy_delivery_attempt(&history).unwrap().is_none());
         let notes = list_pending_web_side_notes(&history).unwrap();
         assert_eq!(notes.len(), 1);
@@ -907,35 +1337,112 @@ fn proxy_unwritten_follow_up_is_released_after_complete_codex_history() {
 }
 
 #[test]
-fn proxy_explicit_upload_persists_its_capture_and_strips_backend_placeholder() {
-    let fixture = Fixture::new(BackendId::CODEX, "serve-upload");
-    let mut app = fixture.app();
-    let assets = assets_dir_for_history(&app.session_history_file);
-    let image = assets.join("attachments/capture/0.png");
-    fs::create_dir_all(image.parent().unwrap()).unwrap();
-    fs::write(&image, "fixture image").unwrap();
-    fs::write(assets.join("shot.png"), "shadow image").unwrap();
-    let uploads = [("shot.png".to_owned(), image.clone())];
-    let prompt = "Review [[image:shot.png]]";
+fn proxy_inline_images_reach_both_app_servers_in_canonical_order() {
+    for backend in BACKENDS {
+        for serve_child in [false, true] {
+            let fixture = Fixture::new(backend, "serve-inline-images");
+            let mut app = fixture_app(&fixture.root, backend, serve_child);
+            let cwd = fixture.root.join("workspace");
+            fs::create_dir(&cwd).unwrap();
+            let assets = assets_dir_for_history(&app.session_history_file);
+            fs::create_dir_all(&assets).unwrap();
+            let paths = [
+                cwd.join("relative.png"),
+                cwd.join("absolute image.png"),
+                assets.join("paste.png"),
+            ];
+            for (index, path) in paths.iter().enumerate() {
+                fs::write(path, format!("image {index}")).unwrap();
+            }
+            let alias = cwd.join("absolute alias.png");
+            std::os::unix::fs::symlink(&paths[1], &alias).unwrap();
+            let raw = format!(
+                "Look [[image:./relative.png]]at [[image:{}]]these[[image:paste.png]]",
+                alias.display(),
+            );
+            let prompt = if serve_child {
+                raw.clone()
+            } else {
+                let input::Submission::Proxy(prompt) =
+                    input::prepare_submission(&mut app, raw.clone(), true).unwrap()
+                else {
+                    panic!("expected a terminal proxy submission");
+                };
+                prompt
+            };
+            assert_eq!(prompt, raw);
+            let (result, frames) = run(runtime_ctx::SUBAGENT_CWD
+                .scope(cwd, submit_in_mode(&mut app, &prompt, serve_child, &[])));
+            result.unwrap();
+            assert!(
+                !frames
+                    .iter()
+                    .any(|(kind, _)| *kind == ServeLiveKind::RequestError),
+                "{backend:?}, serve_child={serve_child}: {frames:?}"
+            );
 
-    run(submit_in_mode(&mut app, prompt, true, &uploads))
-        .0
-        .unwrap();
-    let starts = fixture.wire("turn/start");
-    assert_eq!(starts[0]["params"]["input"][0]["text"], "Review ");
-    assert_eq!(
-        starts[0]["params"]["input"][1]["path"],
-        image.to_str().unwrap()
-    );
-    let rows = fixture.rows(&app);
-    assert_eq!(rows[0].message.content, prompt);
-    assert_eq!(
-        proxy_input_images(&rows[0].message).unwrap(),
-        [ProxyInputImage {
-            name: "shot.png".to_owned(),
-            asset: "attachments/capture/0.png".to_owned()
-        },]
-    );
+            let starts = fixture.wire("turn/start");
+            assert_eq!(starts.len(), 1);
+            let inputs = starts[0]["params"]["input"].as_array().unwrap();
+            assert_eq!(
+                inputs[0],
+                json!({"type": "text", "text": "Look at these", "text_elements": []})
+            );
+            assert_eq!(inputs.len(), 1 + paths.len());
+            for (index, (image, expected)) in inputs[1..].iter().zip(paths).enumerate() {
+                assert_eq!(image["type"], "localImage");
+                assert_eq!(
+                    Path::new(image["path"].as_str().unwrap()),
+                    expected.canonicalize().unwrap()
+                );
+                assert_eq!(
+                    fs::read(fixture.root.join(format!("image-{index}"))).unwrap(),
+                    format!("image {index}").as_bytes()
+                );
+            }
+            if serve_child {
+                assert_eq!(fixture.rows(&app)[0].message.content, raw);
+            }
+        }
+    }
+}
+
+#[test]
+fn proxy_explicit_upload_persists_its_capture_and_strips_backend_placeholder() {
+    for backend in BACKENDS {
+        let fixture = Fixture::new(backend, "serve-upload");
+        let mut app = fixture.app();
+        let assets = assets_dir_for_history(&app.session_history_file);
+        let image = assets.join("attachments/capture/0.png");
+        fs::create_dir_all(image.parent().unwrap()).unwrap();
+        fs::write(&image, "fixture image").unwrap();
+        fs::write(assets.join("shot.png"), "shadow image").unwrap();
+        let uploads = [("shot.png".to_owned(), image.clone())];
+        let prompt = "Review [[image:shot.png]]";
+
+        run(submit_in_mode(&mut app, prompt, true, &uploads))
+            .0
+            .unwrap();
+        let starts = fixture.wire("turn/start");
+        assert_eq!(starts.len(), 1);
+        let inputs = starts[0]["params"]["input"].as_array().unwrap();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0]["text"], "Review ");
+        assert_eq!(inputs[1]["type"], "localImage");
+        assert_eq!(
+            Path::new(inputs[1]["path"].as_str().unwrap()),
+            image.canonicalize().unwrap()
+        );
+        let rows = fixture.rows(&app);
+        assert_eq!(rows[0].message.content, prompt);
+        assert_eq!(
+            proxy_input_images(&rows[0].message).unwrap(),
+            [ProxyInputImage {
+                name: "shot.png".to_owned(),
+                asset: "attachments/capture/0.png".to_owned()
+            },]
+        );
+    }
 }
 
 const ADJACENT_IMAGE_PROMPT: &str = "Review [[[image:a.png]][image:b.png]] **bold**";
@@ -969,7 +1476,7 @@ fn proxy_inline_image_adjacent_brackets_use_original_marker_boundaries() {
 }
 
 #[test]
-fn proxy_inline_image_adjacent_brackets_reach_app_server_and_exec_with_original_history() {
+fn proxy_inline_image_adjacent_brackets_use_app_server_and_keep_original_history() {
     for (scenario, b_exists) in [("serve-upload", true), ("serve-legacy", false)] {
         let fixture = Fixture::new(BackendId::CODEX, scenario);
         let mut app = fixture.app();
@@ -984,15 +1491,16 @@ fn proxy_inline_image_adjacent_brackets_reach_app_server_and_exec_with_original_
             submit_in_mode(&mut app, ADJACENT_IMAGE_PROMPT, true, &[]),
         ));
         result.unwrap();
-        assert!(
-            frames
-                .iter()
-                .all(|(kind, _)| *kind != ServeLiveKind::RequestError),
-            "{scenario}: {frames:?}"
-        );
-        assert_eq!(fixture.rows(&app)[0].message.content, ADJACENT_IMAGE_PROMPT);
+        let rows = fixture.rows(&app);
+        assert_eq!(rows[0].message.content, ADJACENT_IMAGE_PROMPT);
 
         if scenario == "serve-upload" {
+            assert!(
+                frames
+                    .iter()
+                    .all(|(kind, _)| *kind != ServeLiveKind::RequestError),
+                "{scenario}: {frames:?}"
+            );
             let starts = fixture.wire("turn/start");
             assert_eq!(starts.len(), 1);
             let input = starts[0]["params"]["input"].as_array().unwrap();
@@ -1001,16 +1509,9 @@ fn proxy_inline_image_adjacent_brackets_reach_app_server_and_exec_with_original_
             assert_eq!(input[1]["type"], "localImage");
             assert_eq!(input[1]["path"], image.to_str().unwrap());
         } else {
-            let calls = fixture.wire("exec");
-            assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0]["prompt"], ADJACENT_IMAGE_TEXT);
-            let args = calls[0]["argv"].as_array().unwrap();
-            let images: Vec<_> = args
-                .windows(2)
-                .filter(|pair| pair[0] == "--image")
-                .map(|pair| pair[1].as_str().unwrap())
-                .collect();
-            assert_eq!(images, [image.to_str().unwrap()]);
+            assert_app_server_compatibility_error(&frames);
+            assert!(!fixture.root.join("wire.jsonl").exists());
+            assert_eq!(rows.len(), 1);
         }
     }
 }
@@ -1036,10 +1537,8 @@ fn proxy_inline_images_resolve_from_effective_cwd_and_assets_in_first_reference_
         ("Read [[image:nested/missing.png]]", "nested/missing.png"),
         ("Read [[image: ]] [[image:old.png]]", "empty path"),
     ] {
-        let (result, frames) = run(runtime_ctx::SUBAGENT_CWD.scope(
-            cwd.clone(),
-            submit_in_mode(&mut app, invalid, true, &[]),
-        ));
+        let (result, frames) = run(runtime_ctx::SUBAGENT_CWD
+            .scope(cwd.clone(), submit_in_mode(&mut app, invalid, true, &[])));
         result.unwrap();
         assert!(frames.iter().any(|(kind, detail)| {
             *kind == ServeLiveKind::RequestError && detail.contains(expected_error)

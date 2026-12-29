@@ -16955,6 +16955,30 @@ let promptRailSqueezeFrame = 0;
 let promptRailSqueezeGateAt = -1e9;
 const PROMPT_RAIL_HIT = 10;
 const PROMPT_RAIL_GAP = 2;
+const PROMPT_RAIL_MIN_PITCH = 3;
+const PROMPT_RAIL_DEFAULT_HEIGHT = 320;
+const PROMPT_RAIL_PADDING_Y = 8;
+let promptRailHit = PROMPT_RAIL_HIT;
+let promptRailPitch = PROMPT_RAIL_HIT + PROMPT_RAIL_GAP;
+
+// Long sessions compress the tick rhythm so the fixed-height rail shows more
+// mounted prompts without scrolling. Ticks never collapse below a 2px bar and
+// a 1px separator; beyond that capacity the rail keeps scrolling as before.
+function promptRailDensity(count) {
+  const rail = $("promptrail");
+  const measured = rail ? Number(rail.clientHeight) : 0;
+  const height = Number.isFinite(measured) && measured > 0 ? measured : PROMPT_RAIL_DEFAULT_HEIGHT;
+  const available = Math.max(1, height - PROMPT_RAIL_PADDING_Y);
+  const defaultPitch = PROMPT_RAIL_HIT + PROMPT_RAIL_GAP;
+  const total = Math.max(1, Number(count) || 0);
+  if (total * defaultPitch <= available) {
+    return { hit: PROMPT_RAIL_HIT, gap: PROMPT_RAIL_GAP, pitch: defaultPitch };
+  }
+  const pitch = Math.max(PROMPT_RAIL_MIN_PITCH, Math.min(defaultPitch, Math.floor(available / total)));
+  const gap = Math.max(1, Math.min(PROMPT_RAIL_GAP, Math.round(pitch / 6)));
+  const hit = Math.max(1, pitch - gap);
+  return { hit, gap, pitch: hit + gap };
+}
 
 function promptRailText(node) {
   if (!node) return "";
@@ -17028,7 +17052,7 @@ function promptRailRevealIndex(index) {
   const button = promptRailButtons[index];
   if (!rail || !button || typeof rail.scrollTop !== "number") return;
   const top = Number(button.offsetTop);
-  const height = Number(button.offsetHeight) || PROMPT_RAIL_HIT;
+  const height = Number(button.offsetHeight) || promptRailHit;
   const view = Number(rail.clientHeight);
   if (!Number.isFinite(top) || !Number.isFinite(view) || view <= 0) return;
   const scrollTop = Number(rail.scrollTop) || 0;
@@ -17038,9 +17062,10 @@ function promptRailRevealIndex(index) {
 function promptRailPaintWave(clientY) {
   const buttons = promptRailButtons || [];
   if (!buttons.length) return;
-  const pitch = PROMPT_RAIL_HIT + PROMPT_RAIL_GAP;
+  const pitch = promptRailPitch || (PROMPT_RAIL_HIT + PROMPT_RAIL_GAP);
   const sigma = pitch * 2.2;
   const sigma2 = 2 * sigma * sigma;
+  const maxH = Math.max(2, Math.min(4, promptRailHit || PROMPT_RAIL_HIT));
   const y = typeof clientY === "number" ? clientY : null;
   for (const button of buttons) {
     if (!button || !button.style || typeof button.style.setProperty !== "function") continue;
@@ -17053,7 +17078,7 @@ function promptRailPaintWave(clientY) {
       if (wave < 0.02) wave = 0;
     }
     button.style.setProperty("--rail-w", (8 + wave * 12).toFixed(1) + "px");
-    button.style.setProperty("--rail-h", (2 + wave * 2).toFixed(1) + "px");
+    button.style.setProperty("--rail-h", (2 + wave * (maxH - 2)).toFixed(1) + "px");
     button.style.setProperty("--rail-alpha", (0.8 + wave * 0.2).toFixed(2));
     button.style.setProperty("--rail-mix", Math.round(25 + wave * 70) + "%");
   }
@@ -17139,13 +17164,16 @@ function promptRailSyncPointer(clientY) {
   promptRailMarkPick(best);
   if (button) showPromptRailCard(button, best);
 }
-function renderPromptRailWindow() {
+function renderPromptRailWindow(metrics) {
   const rail = $("promptrail");
   if (!rail) return;
   const entries = promptRailEntries;
+  const density = metrics || promptRailDensity(entries.length);
+  promptRailHit = density.hit;
+  promptRailPitch = density.pitch;
   rail.textContent = "";
-  rail.style.gap = PROMPT_RAIL_GAP + "px";
-  if (rail.style.setProperty) rail.style.setProperty("--rail-hit", PROMPT_RAIL_HIT + "px");
+  rail.style.gap = density.gap + "px";
+  if (rail.style.setProperty) rail.style.setProperty("--rail-hit", density.hit + "px");
   const buttons = [];
   entries.forEach((entry, index) => {
     const button = document.createElement("button");
@@ -17281,6 +17309,8 @@ function syncPromptRail(force = false) {
     promptRailActiveIndex = -1;
     promptRailCursor = -1;
     promptRailHovering = false;
+    promptRailHit = PROMPT_RAIL_HIT;
+    promptRailPitch = PROMPT_RAIL_HIT + PROMPT_RAIL_GAP;
     return;
   }
   placePromptRail();
@@ -17307,6 +17337,8 @@ function syncPromptRail(force = false) {
     promptRailActiveIndex = -1;
     promptRailCursor = -1;
     promptRailHovering = false;
+    promptRailHit = PROMPT_RAIL_HIT;
+    promptRailPitch = PROMPT_RAIL_HIT + PROMPT_RAIL_GAP;
     return;
   }
   rail.hidden = false;
@@ -17316,8 +17348,8 @@ function syncPromptRail(force = false) {
   const prevEntries = promptRailEntries;
   const prevCursorEntry = promptRailCursor >= 0 ? prevEntries[promptRailCursor] : null;
   const prevScrollTop = Number(rail.scrollTop) || 0;
-  const railStep = PROMPT_RAIL_HIT + PROMPT_RAIL_GAP;
-  const prevFirstIndex = Math.max(0, Math.floor(prevScrollTop / railStep));
+  const prevPitch = promptRailPitch || (PROMPT_RAIL_HIT + PROMPT_RAIL_GAP);
+  const prevFirstIndex = Math.max(0, Math.floor(prevScrollTop / prevPitch));
   const prevAnchorEntry = prevEntries[prevFirstIndex] || prevEntries[0] || null;
   const sameRows = prevEntries.length === entries.length
     && prevEntries.every((entry, index) => entry.row === entries[index].row);
@@ -17344,11 +17376,12 @@ function syncPromptRail(force = false) {
   promptRailEntries = entries;
   const cursorIndex = promptRailAnchor(entries, prevCursorEntry);
   promptRailCursor = cursorIndex >= 0 ? cursorIndex : -1;
-  renderPromptRailWindow();
+  const density = promptRailDensity(entries.length);
+  renderPromptRailWindow(density);
   const anchorIndex = promptRailAnchor(entries, prevAnchorEntry);
   if (anchorIndex >= 0 && prevEntries.length) {
-    const offset = prevScrollTop - prevFirstIndex * railStep;
-    rail.scrollTop = Math.max(0, anchorIndex * railStep + offset);
+    const offset = prevScrollTop - prevFirstIndex * prevPitch;
+    rail.scrollTop = Math.max(0, anchorIndex * density.pitch + offset);
   } else {
     rail.scrollTop = prevScrollTop;
   }
@@ -17370,7 +17403,7 @@ if ($("promptrail") && typeof $("promptrail").addEventListener === "function") {
     if (event.preventDefault) event.preventDefault();
     promptRailHovering = true;
     let delta = Number(event.deltaY) || 0;
-    if (event.deltaMode === 1) delta *= (PROMPT_RAIL_HIT + PROMPT_RAIL_GAP);
+    if (event.deltaMode === 1) delta *= (promptRailPitch || (PROMPT_RAIL_HIT + PROMPT_RAIL_GAP));
     else if (event.deltaMode === 2) delta *= Math.max(1, Number(rail.clientHeight) || 200);
     if (!delta) return;
     const maxScroll = Math.max(0, (Number(rail.scrollHeight) || 0) - (Number(rail.clientHeight) || 0));

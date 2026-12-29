@@ -1,8 +1,10 @@
-//! App-server protocol shared by the two external proxy backends.
+//! App-server protocol for external proxy turns and agent-team workers.
 
+mod confirmation;
 pub(crate) mod events;
 mod profile;
 mod rpc;
+mod usage;
 
 use std::{
     path::{Path, PathBuf},
@@ -14,22 +16,33 @@ use rust_tools::commonw::FastSet;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::backend::{BackendId, HOST_SANDBOX, ProxyLaunch};
+use super::backend::{BackendId, BackendSandbox, HOST_SANDBOX, ProxyLaunch};
 use profile::{
-    AppServerProtocol, decline_server_request, is_auth_failure, resume_missing, startup_failure,
-    steer_rejection, validate_start_submission,
+    AppServerProtocol, is_auth_failure, resume_missing, startup_failure, steer_rejection,
+    validate_start_submission,
 };
 use rpc::RpcClient;
 
+pub(in crate::ai) use crate::ai::confirmation::ConfirmationChannel;
 use events::{AppServerEvents, AppServerSteerResponse};
 pub(crate) use profile::AppServerProfile;
 pub(crate) use rpc::{AppServerError, RpcFailure};
+pub(crate) use usage::AppServerTurnUsage;
 
 pub(crate) struct AppServer {
     rpc: RpcClient,
     backend: BackendId,
     profile: AppServerProfile,
     cwd: PathBuf,
+}
+
+struct ThreadOptions<'a> {
+    session_id: Option<&'a str>,
+    model: Option<&'a str>,
+    sandbox: &'a str,
+    writable_roots: &'a [PathBuf],
+    approval_policy: Option<&'a Value>,
+    worker: bool,
 }
 
 #[derive(Debug)]
@@ -51,6 +64,19 @@ pub(crate) enum AppServerThreadOpen {
 pub(crate) struct AppServerTurnId {
     pub(crate) thread_id: String,
     pub(crate) turn_id: String,
+}
+
+impl AppServerTurnId {
+    pub(crate) fn usage_receipt(
+        self,
+        backend: BackendId,
+    ) -> aios_kernel::primitives::LlmUsageReceipt {
+        aios_kernel::primitives::LlmUsageReceipt {
+            backend: backend.as_str(),
+            thread_id: self.thread_id,
+            turn_id: self.turn_id,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,16 +165,40 @@ impl AppServerError {
     }
 }
 
+fn same_absolute_path(path: &Path, expected: &Path) -> bool {
+    path == expected
+        || (path.is_absolute()
+            && expected.is_absolute()
+            && path.canonicalize().is_ok_and(|path| {
+                path == expected
+                    || expected
+                        .canonicalize()
+                        .is_ok_and(|expected| path == expected)
+            }))
+}
+
 impl AppServer {
     pub(crate) async fn connect(
         backend: BackendId,
         cwd: &Path,
     ) -> Result<(Self, AppServerEvents), AppServerError> {
+        Self::connect_configured(backend, cwd, None, None).await
+    }
+
+    pub(super) async fn connect_configured(
+        backend: BackendId,
+        cwd: &Path,
+        binary: Option<&str>,
+        config_override: Option<&str>,
+    ) -> Result<(Self, AppServerEvents), AppServerError> {
         let profile = backend.resolve().app_server_profile().ok_or_else(|| {
             AppServerError::InvalidInput(format!("{} has no app-server profile", backend.as_str()))
         })?;
         let cwd = cwd.canonicalize()?;
-        let command = profile.command(&cwd);
+        let mut command = profile.command(&cwd, binary);
+        if let Some(config) = config_override {
+            command.args(["-c", config]);
+        }
         Self::initialize(backend, profile, cwd, command).await
     }
 
@@ -158,16 +208,8 @@ impl AppServer {
         cwd: PathBuf,
         command: Command,
     ) -> Result<(Self, AppServerEvents), AppServerError> {
-        let (mut rpc, notifications) = RpcClient::spawn(command, decline_server_request)?;
-        let response = match rpc
-            .request(
-                "initialize",
-                json!({
-                    "clientInfo": {"name": "a", "version": env!("CARGO_PKG_VERSION")},
-                }),
-            )
-            .await
-        {
+        let (mut rpc, notifications) = RpcClient::spawn(command)?;
+        let response = match rpc.request("initialize", profile.initialize_params()).await {
             Ok(response) => response,
             Err(error) => {
                 let stderr = rpc.startup_stderr().await;
@@ -191,7 +233,6 @@ impl AppServer {
         self.rpc.stderr_tail()
     }
 
-    /// Only a classified lookup failure returns Missing. The caller chooses whether to start anew.
     pub(crate) async fn open_thread(
         &self,
         launch: &ProxyLaunch<'_>,
@@ -202,8 +243,42 @@ impl AppServer {
                 "launch does not match the app-server backend and cwd".into(),
             ));
         }
+        self.open_thread_with_options(ThreadOptions {
+            session_id: launch.session_id,
+            model: launch.identity.worker_model_override.as_deref(),
+            sandbox: HOST_SANDBOX,
+            writable_roots: launch.writable_roots,
+            approval_policy,
+            worker: false,
+        })
+        .await
+    }
+
+    pub(super) async fn open_worker_thread(
+        &self,
+        session_id: Option<&str>,
+        model: Option<&str>,
+        sandbox: &str,
+        writable_roots: &[PathBuf],
+    ) -> Result<AppServerThreadOpen, AppServerError> {
+        self.open_thread_with_options(ThreadOptions {
+            session_id,
+            model,
+            sandbox,
+            writable_roots,
+            approval_policy: None,
+            worker: true,
+        })
+        .await
+    }
+
+    /// Only a classified lookup failure returns Missing. The caller chooses whether to start anew.
+    async fn open_thread_with_options(
+        &self,
+        options: ThreadOptions<'_>,
+    ) -> Result<AppServerThreadOpen, AppServerError> {
         let backend = self.backend.resolve();
-        let resume_id = launch
+        let resume_id = options
             .session_id
             .map(|id| {
                 backend.normalize_proxy_thread_id(id).ok_or_else(|| {
@@ -211,14 +286,26 @@ impl AppServer {
                 })
             })
             .transpose()?;
-        let mut params = json!({"cwd": path_text(&self.cwd)?, "sandbox": HOST_SANDBOX});
-        if let Some(model) = &launch.identity.worker_model_override {
+        let saved_cwd = options.worker
+            && resume_id.is_some()
+            && self.profile.protocol == AppServerProtocol::TraeCli;
+        let mut params = json!({"sandbox": options.sandbox});
+        // TraeCLI task records contain the sandbox. The backend owns the
+        // working directory on continuation, including for older exec threads.
+        if !saved_cwd {
+            params["cwd"] = json!(path_text(&self.cwd)?);
+        }
+        if let Some(model) = options.model {
             params["model"] = json!(model);
         }
-        if let Some(policy) = approval_policy {
+        if let Some(policy) = options.approval_policy {
             params["approvalPolicy"] = policy.clone();
         }
-        let writable_roots = launch
+        if options.worker {
+            // Keep the CLI's approval policy and route requested approvals to the user.
+            params["approvalsReviewer"] = json!("user");
+        }
+        let writable_roots = options
             .writable_roots
             .iter()
             .filter(|root| root.is_absolute() && !root.starts_with(&self.cwd))
@@ -242,6 +329,10 @@ impl AppServer {
             }
         } else {
             params["ephemeral"] = json!(false);
+            if self.profile.protocol == AppServerProtocol::Codex {
+                // Match the fresh-thread preference set by exec --no-subagents.
+                params["config"]["agents.enabled"] = json!(false);
+            }
             self.rpc.request("thread/start", params).await?
         };
         let thread = &result["thread"];
@@ -255,20 +346,62 @@ impl AppServer {
                 "thread/resume returned a different thread".into(),
             ));
         }
+        let expected_cwd = if saved_cwd {
+            let cwd = Path::new(required_string(thread, "cwd")?);
+            if !cwd.is_absolute() || !cwd.is_dir() {
+                return Err(AppServerError::Protocol(
+                    "the resumed thread's original working directory is unavailable".into(),
+                ));
+            }
+            cwd.canonicalize()?
+        } else {
+            self.cwd.clone()
+        };
         for value in [&result, thread] {
             let cwd = Path::new(required_string(value, "cwd")?);
-            if cwd != self.cwd
-                && !(cwd.is_absolute() && cwd.canonicalize().is_ok_and(|path| path == self.cwd))
-            {
+            if !same_absolute_path(cwd, &expected_cwd) {
                 return Err(AppServerError::Protocol(
                     "server returned a different thread cwd".into(),
                 ));
             }
         }
-        if result["sandbox"]["type"] != "dangerFullAccess" || thread["ephemeral"] != false {
+        let sandbox_type = match BackendSandbox::parse(options.sandbox) {
+            Some(BackendSandbox::ReadOnly) => "readOnly",
+            Some(BackendSandbox::WorkspaceWrite) => "workspaceWrite",
+            None => "dangerFullAccess",
+        };
+        if result["sandbox"]["type"] != sandbox_type || thread["ephemeral"] != false {
+            let sandbox = if options.worker {
+                options.sandbox
+            } else {
+                "host-access"
+            };
+            return Err(AppServerError::Protocol(format!(
+                "server did not confirm a durable {sandbox} thread",
+            )));
+        }
+        if options.worker
+            && result
+                .get("approvalsReviewer")
+                .is_some_and(|reviewer| reviewer != "user")
+        {
             return Err(AppServerError::Protocol(
-                "server did not confirm a durable host-access thread".into(),
+                "server did not route worker approvals to the user".into(),
             ));
+        }
+        if sandbox_type == "workspaceWrite" && !writable_roots.is_empty() {
+            let applied = required_array(&result["sandbox"], "writableRoots")?;
+            for root in writable_roots {
+                if !applied
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|path| same_absolute_path(Path::new(path), Path::new(root)))
+                {
+                    return Err(AppServerError::Protocol(format!(
+                        "server did not grant the requested writable root {root}"
+                    )));
+                }
+            }
         }
         let usage_baseline = if resume_id.is_none() {
             Some(events::zero_usage())

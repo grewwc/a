@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{broadcast, watch};
 
 pub(crate) const DEFAULT_BIND: &str = "127.0.0.1:8080";
+pub(super) const TURN_STREAM_ID_HEADER: &str = "x-serve-turn-stream-id";
 
 #[derive(Debug, Clone)]
 #[cfg(feature = "serve")]
@@ -201,6 +202,8 @@ impl std::fmt::Debug for SessionEventBus {
 
 #[cfg(feature = "serve")]
 pub(crate) struct SessionEventLog {
+    /// The submitting stream and all attachments to this log share this ID.
+    pub(super) stream_id: HeaderValue,
     next_seq: AtomicU64,
     events: std::sync::Mutex<VecDeque<EventRecord>>,
     /// The original prompt stays bound to this turn when its event is evicted.
@@ -211,9 +214,9 @@ pub(crate) struct SessionEventLog {
     task_reports: std::sync::Mutex<VecDeque<EventRecord>>,
     bytes: AtomicUsize,
     running: AtomicBool,
-    /// Change version, bumped by every `publish` and `finish`. A follower
-    /// subscribes before taking its snapshot, so a change landing between
-    /// the snapshot and the wait is still reported.
+    pub(super) confirmation: Arc<std::sync::Mutex<ConfirmSlot>>,
+    /// Change version for events, completion and connection state. A follower
+    /// subscribes before its snapshot so changes before its first wait are reported.
     changes: watch::Sender<u64>,
 }
 
@@ -221,6 +224,8 @@ pub(crate) struct SessionEventLog {
 impl Default for SessionEventLog {
     fn default() -> Self {
         Self {
+            stream_id: HeaderValue::from_str(&uuid::Uuid::new_v4().to_string())
+                .expect("UUID is a valid header value"),
             next_seq: AtomicU64::new(0),
             events: std::sync::Mutex::new(VecDeque::new()),
             user_message_id: std::sync::OnceLock::new(),
@@ -228,7 +233,22 @@ impl Default for SessionEventLog {
             task_reports: std::sync::Mutex::new(VecDeque::new()),
             bytes: AtomicUsize::new(0),
             running: AtomicBool::new(true),
+            confirmation: Arc::default(),
             changes: watch::channel(0).0,
+        }
+    }
+}
+
+/// Holds one attachment for the lifetime of its SSE response body.
+#[cfg(feature = "serve")]
+pub(super) struct StreamAttachment(Arc<SessionEventLog>);
+
+#[cfg(feature = "serve")]
+impl Drop for StreamAttachment {
+    fn drop(&mut self) {
+        let mut slot = self.0.confirmation.lock().unwrap();
+        if slot.detach_client() {
+            self.0.changes.send_modify(|version| *version += 1);
         }
     }
 }
@@ -328,15 +348,20 @@ impl SessionEventBus {
         self.metadata.subscribe()
     }
 
-    /// Start a fresh log for a turn, replacing any previous finished log.
+    #[cfg(test)]
     pub(crate) fn begin(&self, session: &str) -> Arc<SessionEventLog> {
         let log = Arc::new(SessionEventLog::default());
+        self.install(session, &log);
+        log
+    }
+
+    /// Start a turn's log, replacing any previous log for that session.
+    pub(super) fn install(&self, session: &str, log: &Arc<SessionEventLog>) {
         if let Ok(mut logs) = self.logs.lock() {
-            if let Some(previous) = logs.insert(session.to_string(), Arc::clone(&log)) {
+            if let Some(previous) = logs.insert(session.to_string(), Arc::clone(log)) {
                 previous.finish();
             }
         }
-        log
     }
 
     /// Test-only convenience: production forwarders hold their turn's log.
@@ -393,6 +418,30 @@ fn records_after(
 
 #[cfg(feature = "serve")]
 impl SessionEventLog {
+    pub(super) fn attach_client(self: &Arc<Self>) -> StreamAttachment {
+        let mut slot = self.confirmation.lock().unwrap();
+        if slot.attach_client() {
+            self.changes.send_modify(|version| *version += 1);
+        }
+        StreamAttachment(Arc::clone(self))
+    }
+
+    pub(super) fn can_replay(&self, record: &EventRecord) -> bool {
+        if record.event != "confirm_request" {
+            return true;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&record.data) else {
+            return false;
+        };
+        self.running.load(Ordering::Relaxed)
+            && self.confirmation.lock().is_ok_and(|slot| {
+                slot.pending.as_ref().is_some_and(|pending| {
+                    pending.kind == ConfirmKind::Confirm
+                        && value["token"].as_u64() == Some(pending.token)
+                })
+            })
+    }
+
     pub(super) fn record_user_message_id(&self, id: i64) {
         let _ = self.user_message_id.set(id);
     }
@@ -409,20 +458,23 @@ impl SessionEventLog {
         self.proxy_backend.get().copied()
     }
 
-    /// Append one event to this log. A turn's forwarder holds the log returned
-    /// by [`SessionEventBus::begin`], so a later turn replacing the session
-    /// entry cannot redirect or finish this turn's records.
-    pub(crate) fn publish(&self, event: &str, data: &str) {
+    /// Append an event and return the sequence shared by live delivery and replay.
+    pub(crate) fn publish(&self, event: &str, data: &str) -> Option<u64> {
         let event = event.to_string();
         let data = data.to_string();
         let size = data.len();
         let preview = task_report_replay_preview(&event, &data);
         let created_at = std::time::Instant::now();
-        if let Ok(mut events) = self.events.lock() {
+        let seq = if let Ok(mut events) = self.events.lock() {
             // Assign the sequence under the lock: the deque is then ordered by
             // sequence, which is what `since` relies on to find a cursor.
             let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let record = EventRecord { seq, event, data, created_at };
+            let record = EventRecord {
+                seq,
+                event,
+                data,
+                created_at,
+            };
             if let Some(data) = preview {
                 if let Ok(mut reports) = self.task_reports.lock() {
                     reports.push_back(EventRecord {
@@ -444,8 +496,12 @@ impl SessionEventLog {
                 let Some(old) = events.pop_front() else { break };
                 self.bytes.fetch_sub(old.data.len(), Ordering::Relaxed);
             }
-        }
+            Some(seq)
+        } else {
+            None
+        };
         self.changes.send_modify(|version| *version += 1);
+        seq
     }
 
     pub(crate) fn finish(&self) {
@@ -549,7 +605,9 @@ fn age_replayed_task_report(data: &mut String, age: std::time::Duration) {
             task["elapsed_ms"] = elapsed.saturating_add(age_ms).into();
             changed = true;
         }
-        if let Some(progress) = task.get_mut("progress").and_then(serde_json::Value::as_object_mut)
+        if let Some(progress) = task
+            .get_mut("progress")
+            .and_then(serde_json::Value::as_object_mut)
             && let Some(stale) = progress
                 .get("stale_for_ms")
                 .and_then(serde_json::Value::as_u64)

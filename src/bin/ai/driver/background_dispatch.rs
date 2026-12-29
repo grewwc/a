@@ -260,7 +260,11 @@ impl SubagentStatusLine {
         }
         // The raw side-note listener must yield before a CPR query. Acquire
         // input before stdout so its shutdown cannot wait on our output lock.
-        let _stdin_owner = crate::commonw::prompt::acquire_foreground_stdin();
+        let Some(_stdin_owner) =
+            crate::commonw::prompt::acquire_foreground_stdin_without_queueing()
+        else {
+            return;
+        };
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
         if crate::ai::stream::side_note_input::side_note_composer_active() {
@@ -319,7 +323,12 @@ impl SubagentStatusLine {
             return;
         };
         if self.is_tty {
-            let _stdin_owner = crate::commonw::prompt::acquire_foreground_stdin();
+            let Some(_stdin_owner) =
+                crate::commonw::prompt::acquire_foreground_stdin_without_queueing()
+            else {
+                self.last_line = Some(line);
+                return;
+            };
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
             if crate::ai::stream::side_note_input::side_note_composer_active() {
@@ -3441,10 +3450,15 @@ fn start_background_task(
     // Set the subagent nesting depth, used by `task_spawn` to
     // detect recursive fan-out inside subagents.
     wrapped = Box::pin(runtime_ctx::SUBAGENT_DEPTH.scope(spawn_depth, wrapped));
-    // Background tasks only hand final results to task_wait/task_status
-    // aggregation; subagents are forbidden from contending for the foreground
-    // terminal directly, avoiding concurrent streaming output and ANSI cursor
-    // control corrupting each other.
+    if task_id_for_dispatch.is_some()
+        && (execution_mode == task_tools::ExecutionMode::KernelDriver || parent_agent_team_mode)
+    {
+        wrapped = Box::pin(crate::ai::confirmation::inherit_worker_confirmation(
+            wrapped,
+        ));
+    }
+    // Workers publish through task IPC. Interactive confirmations use the
+    // parent channel scoped above, independently of normal terminal output.
     wrapped = Box::pin(runtime_ctx::SUPPRESS_TERMINAL_OUTPUT.scope(true, wrapped));
 
     // Count the in-flight background subagent: the guard is moved into the

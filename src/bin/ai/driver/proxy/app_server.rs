@@ -3,11 +3,13 @@ use std::{
     io,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
-use aios_kernel::primitives::{LlmReportedTokens, LlmUsageReceipt};
 use rust_tools::commonw::FastSet;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
@@ -18,17 +20,13 @@ use crate::ai::{
         read_proxy_delivery_attempt, read_proxy_delivery_reply, save_proxy_delivery_reply,
         settle_proxy_delivery_reply,
     },
-    tools::storage::token_usage_store,
     tools::task_tools::{
         UsageSettlement,
         app_server::{
             AppServer, AppServerError, AppServerThread, AppServerThreadOpen, AppServerTurn,
-            AppServerTurnId, AppServerTurnStatus, SteerHistory, SteerId, SteerOutcome,
-            SteerRequest,
-            events::{
-                AppServerCompaction, AppServerEventKind, AppServerEvents, AppServerMessage,
-                AppServerUsage,
-            },
+            AppServerTurnId, AppServerTurnStatus, AppServerTurnUsage, ConfirmationChannel,
+            SteerHistory, SteerId, SteerOutcome, SteerRequest,
+            events::{AppServerCompaction, AppServerEventKind, AppServerEvents, AppServerMessage},
         },
     },
 };
@@ -66,7 +64,6 @@ impl Connection {
     }
 }
 
-/// `None` selects exec only when app-server is explicitly unavailable before a turn.
 pub(super) async fn relay(
     app: &mut App,
     prompt: &str,
@@ -74,7 +71,8 @@ pub(super) async fn relay(
     cwd: &Path,
     identity: &ExecutionIdentity,
     account: &LlmUsageAccount,
-) -> io::Result<Option<bool>> {
+    serve_child: bool,
+) -> io::Result<bool> {
     let saved_thread = app
         .proxy_mode
         .as_ref()
@@ -88,19 +86,29 @@ pub(super) async fn relay(
         session_id: saved_thread.as_deref(),
         identity,
     };
-    let mut unresolved = read_proxy_delivery_attempt(&app.session_history_file)?;
+    let mut unresolved = if serve_child {
+        read_proxy_delivery_attempt(&app.session_history_file)?
+    } else {
+        None
+    };
     let (mut connection, replaced_missing_thread) = match open_for_submission(app, &launch).await {
         Ok(Some(opened)) => opened,
-        Ok(None) => return Ok(Some(false)),
-        Err(AppServerError::Unsupported(_)) => return Ok(None),
+        Ok(None) => return Ok(false),
         Err(error) => {
-            append_serve_input(app, prompt, identity.backend, &input.captured)?;
+            if serve_child {
+                append_serve_input(app, prompt, identity.backend, &input.captured)?;
+            }
+            let compatibility = if matches!(error, AppServerError::Unsupported(_)) {
+                " Proxy confirmations require a CLI version with app-server support."
+            } else {
+                ""
+            };
             report_error(format!(
-                "[proxy] {}: {}",
+                "[proxy] {}: {}{compatibility}",
                 identity.backend.as_str(),
                 sanitize_for_terminal(&error.to_string())
             ))?;
-            return Ok(Some(false));
+            return Ok(false);
         }
     };
     if saved_thread.as_deref() != Some(connection.thread.id.as_str()) {
@@ -115,7 +123,7 @@ pub(super) async fn relay(
             clear_proxy_delivery_attempt(&app.session_history_file, attempt)?;
             unresolved = None;
         }
-        save_proxy_thread(app, cwd, identity, Some(&connection.thread.id), true)?;
+        save_proxy_thread(app, cwd, identity, Some(&connection.thread.id), serve_child)?;
     }
 
     let assets = SessionStore::new(&app.config.history_file).session_assets_dir(&app.session_id);
@@ -133,7 +141,33 @@ pub(super) async fn relay(
         usage: &usage,
         cancel: &app.cancel_stream,
         shutdown: &app.shutdown,
+        serve_child,
     };
+    if !serve_child {
+        let mut reply = Reply::terminal();
+        let mut result = context
+            .run_turn(
+                &mut connection,
+                &input.text,
+                &input.paths,
+                &mut reply,
+                false,
+                None,
+            )
+            .await?;
+        if result.completed
+            && reply.output.answer.trim().is_empty()
+            && reply.output.activity.is_empty()
+        {
+            result.completed = false;
+            result.error = Some("The backend turn ended without an assistant reply.".to_owned());
+        }
+        return if result.completed && !context.stopping() {
+            Ok(true)
+        } else {
+            context.finish_failed(result)
+        };
+    }
     let queue_ready = match unresolved {
         Some(attempt) => context.recover(&connection, &attempt, None).await?,
         None => true,
@@ -146,7 +180,9 @@ pub(super) async fn relay(
     while !context.stopping() {
         let note = pending.as_ref();
         let note_input = note
-            .map(|batch| prepare_proxy_input(&batch.notes()[0].content, &[], context.cwd, context.assets))
+            .map(|batch| {
+                prepare_proxy_input(&batch.notes()[0].content, &[], context.cwd, context.assets)
+            })
             .transpose()?;
         let current_input = note_input.as_ref().unwrap_or(input);
         let reservation = note
@@ -193,7 +229,7 @@ pub(super) async fn relay(
                 if reply.input_id.is_some() {
                     context.commit_reply(&mut reply, &result, (!recovered).then_some(attempt))?;
                 }
-                return context.finish_failed(result).map(Some);
+                return context.finish_failed(result);
             }
             ready = context
                 .recover(&connection, attempt, Some(&mut reply))
@@ -207,7 +243,7 @@ pub(super) async fn relay(
             context.commit_reply(&mut reply, &result, attempt.as_ref().filter(|_| !ready))?;
         }
         if !admitted || !result.completed || context.stopping() {
-            return context.finish_failed(result).map(Some);
+            return context.finish_failed(result);
         }
         if !ready || result.defer_queue {
             break;
@@ -217,7 +253,7 @@ pub(super) async fn relay(
             break;
         }
     }
-    Ok(Some(!context.stopping()))
+    Ok(!context.stopping())
 }
 
 async fn open_for_submission(
@@ -272,8 +308,9 @@ struct Context<'a> {
     cwd: &'a Path,
     identity: &'a ExecutionIdentity,
     usage: &'a UsageSettlement,
-    cancel: &'a AtomicBool,
-    shutdown: &'a AtomicBool,
+    cancel: &'a Arc<AtomicBool>,
+    shutdown: &'a Arc<AtomicBool>,
+    serve_child: bool,
 }
 
 #[derive(Default)]
@@ -608,6 +645,45 @@ impl Context<'_> {
         text: &str,
         images: &[PathBuf],
         reply: &mut Reply,
+        steer_enabled: bool,
+        deferred: Option<DeferredDelivery<'_>>,
+    ) -> io::Result<TurnResult> {
+        let confirmations = ConfirmationChannel::current(!self.serve_child, false)
+            .map(|channel| {
+                connection.server.forward_confirmations(
+                    &connection.thread.id,
+                    "proxy",
+                    channel,
+                    Arc::clone(self.cancel),
+                    Arc::clone(self.shutdown),
+                )
+            })
+            .transpose();
+        let confirmations = match confirmations {
+            Ok(confirmations) => confirmations,
+            Err(error) => {
+                return Ok(TurnResult {
+                    lost_connection: true,
+                    error: Some(error.to_string()),
+                    ..Default::default()
+                });
+            }
+        };
+        let result = self
+            .run_turn_io(connection, text, images, reply, steer_enabled, deferred)
+            .await;
+        if let Some(confirmations) = confirmations {
+            confirmations.finish().await;
+        }
+        result
+    }
+
+    async fn run_turn_io(
+        &self,
+        connection: &mut Connection,
+        text: &str,
+        images: &[PathBuf],
+        reply: &mut Reply,
         mut steer_enabled: bool,
         deferred: Option<DeferredDelivery<'_>>,
     ) -> io::Result<TurnResult> {
@@ -639,8 +715,8 @@ impl Context<'_> {
         let mut finished_items = FastSet::default();
         let mut previews = FastSet::default();
         let mut compacting = false;
-        let mut usage = TurnUsage::new(
-            self.usage,
+        let mut usage = AppServerTurnUsage::new(
+            Some(self.usage),
             &connection.thread.model,
             connection.thread.usage_baseline,
         );
@@ -743,7 +819,7 @@ impl Context<'_> {
                                 result.error = Some(error);
                             }
                         }
-                        MessageDelta { item_id, delta } if !finished_items.contains(&item_id) => {
+                        MessageDelta { item_id, delta } if self.serve_child && !finished_items.contains(&item_id) => {
                             reply.delta(item_id, &delta);
                         }
                         MessageStarted { item_id, phase } if !finished_items.contains(&item_id) => {
@@ -772,7 +848,7 @@ impl Context<'_> {
                             server.forget_steer(&pending.request);
                             self.commit_steer(&pending.batch, &pending.record, Some(reply), false)?;
                         }
-                        Activity { item_id, text, failed } if previews.insert((item_id.clone(), failed)) => {
+                        Activity { item_id, text, failed, .. } if previews.insert((item_id.clone(), failed)) => {
                             let status = if failed { "Failed — " } else { "" };
                             let backend = self.backend().as_str();
                             reply.activity(backend, Some(item_id), format!("[{backend}] {status}{}", sanitize_for_terminal(&text)), failed);
@@ -780,12 +856,17 @@ impl Context<'_> {
                         Compaction(state) => {
                             if !compacting && state == AppServerCompaction::Waiting {
                                 let backend = self.backend().as_str();
-                                reply.activity(backend, None, format!("[{backend}] Waiting to compact context."), false);
+                                let status = format!("[{backend}] Waiting to compact context.");
+                                if self.serve_child {
+                                    reply.activity(backend, None, status, false);
+                                } else {
+                                    notice(&status);
+                                }
                             }
                             compacting = matches!(state, AppServerCompaction::Waiting | AppServerCompaction::Started);
                         }
                         Usage(update) => {
-                            usage.observe(update, || self.usage_receipt(event.turn));
+                            usage.observe(update, || event.turn.usage_receipt(self.backend()));
                         }
                         Error { message, will_retry: false } => result.error = Some(message),
                         _ => {}
@@ -845,7 +926,7 @@ impl Context<'_> {
         if terminal.is_some()
             && let Some(id) = active
         {
-            usage.receipt.get_or_insert_with(|| self.usage_receipt(id));
+            usage.finish_turn(|| id.usage_receipt(self.backend()));
         }
         connection.thread.usage_baseline = usage.previous;
         result.completed = terminal
@@ -857,84 +938,5 @@ impl Context<'_> {
             result.error = Some("The backend turn failed.".to_owned());
         }
         Ok(result)
-    }
-
-    fn usage_receipt(&self, turn: AppServerTurnId) -> LlmUsageReceipt {
-        LlmUsageReceipt {
-            backend: self.backend().as_str(),
-            thread_id: turn.thread_id,
-            turn_id: turn.turn_id,
-        }
-    }
-}
-
-struct TurnUsage<'a> {
-    settlement: &'a UsageSettlement,
-    default_model: &'a str,
-    previous: Option<LlmReportedTokens>,
-    reported: LlmReportedTokens,
-    model: Option<String>,
-    receipt: Option<LlmUsageReceipt>,
-}
-
-impl<'a> TurnUsage<'a> {
-    fn new(
-        settlement: &'a UsageSettlement,
-        default_model: &'a str,
-        previous: Option<LlmReportedTokens>,
-    ) -> Self {
-        Self {
-            settlement,
-            default_model,
-            previous,
-            reported: LlmReportedTokens::default(),
-            model: None,
-            receipt: None,
-        }
-    }
-
-    fn observe(&mut self, usage: AppServerUsage, receipt: impl FnOnce() -> LlmUsageReceipt) {
-        let delta = self
-            .previous
-            .map_or(usage.last, |previous| usage.delta_since(previous));
-        self.previous = Some(usage.total);
-        if let Some(model) = usage.model {
-            self.model = Some(model);
-        }
-        if self.receipt.is_none() {
-            self.reported = delta;
-        } else {
-            fn add(total: Option<u64>, delta: Option<u64>) -> Option<u64> {
-                total?.checked_add(delta?)
-            }
-            self.reported = LlmReportedTokens {
-                prompt_tokens: add(self.reported.prompt_tokens, delta.prompt_tokens),
-                completion_tokens: add(self.reported.completion_tokens, delta.completion_tokens),
-                cached_prompt_tokens: add(
-                    self.reported.cached_prompt_tokens,
-                    delta.cached_prompt_tokens,
-                ),
-                reasoning_tokens: add(self.reported.reasoning_tokens, delta.reasoning_tokens),
-            };
-        }
-        token_usage_store::record_inflight(
-            self.receipt.get_or_insert_with(receipt),
-            self.model.as_deref().unwrap_or(self.default_model),
-            self.reported,
-        );
-    }
-}
-
-impl Drop for TurnUsage<'_> {
-    fn drop(&mut self) {
-        if let Some(receipt) = self.receipt.take() {
-            // Settle observed usage even if a history commit ends the turn early.
-            // The receipt transaction replaces the mirror once it succeeds.
-            self.settlement.report(
-                Some(self.model.as_deref().unwrap_or(self.default_model)),
-                self.reported,
-                Some(receipt),
-            );
-        }
     }
 }

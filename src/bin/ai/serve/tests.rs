@@ -357,6 +357,7 @@ async fn session_groups_activity_samples_all_hidden_assignments_without_paging()
                     token: 1,
                 }),
                 answers: None,
+                ..ConfirmSlot::default()
             })),
         );
     }
@@ -1609,6 +1610,7 @@ async fn session_events_stream_allows_a_read_only_follower() {
         StatusCode::OK,
         "a follower must be able to tail the log"
     );
+    assert_eq!(response.headers()[TURN_STREAM_ID_HEADER], log.stream_id);
     let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(text.contains("event: thinking"), "{text}");
@@ -2148,7 +2150,10 @@ async fn adopted_turn_rejects_new_sse_and_preserves_stop_target() {
         Json(req),
     )
     .await;
-    assert_eq!(change_backend.into_response().status(), StatusCode::CONFLICT);
+    assert_eq!(
+        change_backend.into_response().status(),
+        StatusCode::CONFLICT
+    );
 
     let reply = super::post_interrupt(State(state), HeaderMap::new(), Path(id.into()))
         .await
@@ -2417,6 +2422,7 @@ fn session_waiting_publishes_only_an_unanswered_question() {
             token: 21,
         }),
         answers: None,
+        ..ConfirmSlot::default()
     }));
     state
         .confirms
@@ -2794,6 +2800,7 @@ async fn confirm_answer_reaches_the_child_stdin_once() {
                 token: 11,
             }),
             answers: child.stdin.take(),
+            ..ConfirmSlot::default()
         })),
     );
 
@@ -2817,6 +2824,7 @@ async fn confirm_answer_reaches_the_child_stdin_once() {
         id: 7,
         token: 11,
         allow,
+        cancel: false,
         text: None,
     };
     let ok = super::post_confirm(
@@ -2856,6 +2864,7 @@ async fn confirm_answer_reaches_the_child_stdin_once() {
                 token: 12,
             }),
             answers: None,
+            ..ConfirmSlot::default()
         })),
     );
     let stale = super::post_confirm(
@@ -2873,6 +2882,431 @@ async fn confirm_answer_reaches_the_child_stdin_once() {
     let view: serde_json::Value = serde_json::from_slice(&body).expect("json");
     assert_eq!(view["error"], "no such confirmation is pending");
     let _ = child.wait();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confirm_escape_and_no_relay_distinct_answers_to_the_child() {
+    use axum::{
+        extract::{Path, State},
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+    };
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+    };
+
+    let mut child = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let state = lifecycle_test_state();
+    let slot = Arc::new(std::sync::Mutex::new(super::ConfirmSlot {
+        answers: child.stdin.take(),
+        ..ConfirmSlot::default()
+    }));
+    state
+        .confirms
+        .lock()
+        .unwrap()
+        .insert("sid".into(), slot.clone());
+    for (request, expected) in [
+        (
+            serde_json::json!({"id": 7, "token": 11, "allow": false}),
+            Some("no"),
+        ),
+        (
+            serde_json::json!({"id": 8, "token": 12, "allow": false, "cancel": true}),
+            None,
+        ),
+    ] {
+        let id = request["id"].as_u64().unwrap();
+        slot.lock().unwrap().pending = Some(super::PendingConfirm {
+            id,
+            token: request["token"].as_u64().unwrap(),
+            kind: super::ConfirmKind::Confirm,
+            prompt: "proceed?".into(),
+        });
+        let response = super::post_confirm(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("sid".into()),
+            axum::Json(serde_json::from_value(request).unwrap()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(slot.lock().unwrap().pending.is_none());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: crate::ai::serve_confirm::ServeAnswer = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply.id, id);
+        assert_eq!(reply.answer.as_deref(), expected);
+    }
+    slot.lock().unwrap().answers.take();
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
+}
+
+#[cfg(unix)]
+fn forward_confirmation_event(
+    tx: &TurnEventSink,
+    slot: &std::sync::Mutex<ConfirmSlot>,
+    event: ServeLiveEvent,
+) {
+    forward_live_event(
+        event,
+        &AtomicBool::new(false),
+        tx,
+        &TurnSendTiming::default(),
+        std::time::Instant::now(),
+        Some(slot),
+        None,
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sse_proxy_confirmation_expires_after_disconnect_without_reattach() {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::timeout;
+
+    let grace = Duration::from_millis(100);
+    for reconnect in [false, true] {
+        let id = "proxy-disconnect";
+        let state = lifecycle_test_state();
+        let log = state.events.begin(id);
+        let (client, rx) = mpsc::channel(8);
+        let original = turn_event_response(&log, rx);
+        let tx = TurnEventSink::new(Arc::clone(&log), client);
+        let mut child = std::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut active = Some(ActiveTurnGuard::register(
+            &state.active_turns,
+            id,
+            child.id(),
+            None,
+        ));
+        let confirm = ConfirmGuard::register(
+            &state.confirms,
+            id,
+            child.stdin.take().unwrap(),
+            &log,
+            grace,
+        );
+        let slot = confirm.slot();
+        let mut stdout =
+            tokio::process::ChildStdout::from_std(child.stdout.take().unwrap()).unwrap();
+        for event in [
+            ServeLiveEvent::ProxyBackend(BackendId::CODEX),
+            ServeLiveEvent::ConfirmRequest(r#"{"id":7,"prompt":"Proceed?"}"#.into()),
+        ] {
+            forward_confirmation_event(&tx, slot, event);
+        }
+        let token = slot.lock().unwrap().pending.as_ref().unwrap().token;
+        let mut body = original.into_body().into_data_stream();
+        body.next().await.unwrap().unwrap(); // proxy_backend
+        let request = body.next().await.unwrap().unwrap();
+        let request = String::from_utf8_lossy(&request);
+        assert!(request.contains("event: confirm_request"));
+        let request_data = request
+            .lines()
+            .find(|line| line.starts_with("data: "))
+            .unwrap();
+        drop(body);
+
+        if reconnect {
+            let response = stream_session_events(
+                State(state.clone()),
+                HeaderMap::new(),
+                Path(id.into()),
+                Query(EventsQuery {
+                    after: 1,
+                    tail: None,
+                    client: String::new(),
+                }),
+            )
+            .await;
+            assert_eq!(response.headers()[TURN_STREAM_ID_HEADER], log.stream_id);
+            let mut replay = response.into_body().into_data_stream();
+            let event = replay.next().await.unwrap().unwrap();
+            let event = String::from_utf8_lossy(&event);
+            assert!(event.contains("event: confirm_request"));
+            assert!(event.lines().any(|line| line == request_data));
+            assert!(timeout(grace * 2, stdout.read_u8()).await.is_err());
+            assert_eq!(slot.lock().unwrap().pending.as_ref().unwrap().token, token);
+            drop(replay);
+        }
+
+        let eof = timeout(Duration::from_secs(2), stdout.read_u8())
+            .await
+            .expect("the disconnected child must stop waiting for an answer")
+            .unwrap_err();
+        assert_eq!(eof.kind(), std::io::ErrorKind::UnexpectedEof);
+        {
+            let slot = slot.lock().unwrap();
+            assert!(slot.pending.is_none());
+            assert!(slot.answers.is_none());
+        }
+        let late = post_confirm(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.into()),
+            Json(ConfirmAnswerReq {
+                id: 7,
+                token,
+                allow: true,
+                cancel: false,
+                text: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(late.status(), StatusCode::CONFLICT);
+        assert!(
+            reap_and_drain_turn_child(&mut child, &mut active, || ())
+                .0
+                .unwrap()
+                .success()
+        );
+        drop(confirm);
+        assert!(confirm_slot(&state, id).is_none());
+        assert!(!state.active_turns.lock().unwrap().contains_key(id));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn sse_proxy_confirmation_enforces_deadline_before_watcher_runs() {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tokio::{io::AsyncReadExt, time::timeout};
+
+    let grace = Duration::from_millis(1);
+    for first in ["reattach", "answer", "poll"] {
+        let id = "proxy-expired";
+        let mut state = lifecycle_test_state();
+        state.token = "test-token".into();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer test-token"),
+        );
+        let log = state.events.begin(id);
+        let (client, rx) = mpsc::channel(8);
+        let original = turn_event_response(&log, rx);
+        let tx = TurnEventSink::new(Arc::clone(&log), client);
+        let mut child = std::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let confirm = ConfirmGuard::register(
+            &state.confirms,
+            id,
+            child.stdin.take().unwrap(),
+            &log,
+            grace,
+        );
+        let slot = confirm.slot();
+        forward_confirmation_event(&tx, slot, ServeLiveEvent::ProxyBackend(BackendId::CODEX));
+        forward_confirmation_event(
+            &tx,
+            slot,
+            ServeLiveEvent::ConfirmRequest(r#"{"id":7,"prompt":"Proceed?"}"#.into()),
+        );
+        let token = slot.lock().unwrap().pending.as_ref().unwrap().token;
+        drop(original);
+        // Let the deadline pass without yielding to the watcher on this runtime.
+        std::thread::sleep(grace);
+        assert!(slot.lock().unwrap().pending.is_some());
+
+        let attach = || {
+            stream_session_events(
+                State(state.clone()),
+                headers.clone(),
+                Path(id.into()),
+                Query(EventsQuery {
+                    after: 1,
+                    tail: Some(200),
+                    client: String::new(),
+                }),
+            )
+        };
+        let answer = || {
+            post_confirm(
+                State(state.clone()),
+                headers.clone(),
+                Path(id.into()),
+                Json(ConfirmAnswerReq {
+                    id: 7,
+                    token,
+                    allow: true,
+                    cancel: false,
+                    text: None,
+                }),
+            )
+        };
+
+        let mut replay = None;
+        let mut poll = None;
+        match first {
+            "reattach" => replay = Some(attach().await),
+            "answer" => {
+                assert_eq!(
+                    answer().await.into_response().status(),
+                    StatusCode::CONFLICT
+                );
+            }
+            "poll" => {
+                poll = Some(
+                    get_confirm(State(state.clone()), headers.clone(), Path(id.into()))
+                        .await
+                        .into_response(),
+                );
+            }
+            _ => unreachable!(),
+        }
+        {
+            let slot = slot.lock().unwrap();
+            assert!(slot.pending.is_none(), "{first} must expire the prompt");
+            assert!(slot.answers.is_none(), "{first} must close the answer pipe");
+        }
+        if let Some(response) = poll {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(result["pending"].is_null());
+        }
+
+        let replay = match replay {
+            Some(response) => response,
+            None => attach().await,
+        };
+        assert_eq!(replay.status(), StatusCode::OK);
+        assert_eq!(
+            answer().await.into_response().status(),
+            StatusCode::CONFLICT
+        );
+        let mut body = replay.into_body().into_data_stream();
+        let frame = timeout(Duration::from_secs(2), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame = String::from_utf8_lossy(&frame);
+        assert!(frame.contains("event: confirm_done\n"), "{frame}");
+        assert!(frame.contains("data: {\"id\":7}\n"), "{frame}");
+
+        // The eventual child close must not append a second terminal event.
+        forward_confirmation_event(&tx, slot, ServeLiveEvent::ConfirmDone(r#"{"id":7}"#.into()));
+        let (records, _) = log.since(1);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.event == "confirm_done")
+                .count(),
+            1
+        );
+
+        let mut stdout =
+            tokio::process::ChildStdout::from_std(child.stdout.take().unwrap()).unwrap();
+        let eof = timeout(Duration::from_secs(2), stdout.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(eof.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sse_proxy_confirmation_replay_skips_a_withdrawn_request() {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let id = "proxy-withdrawn";
+    let state = lifecycle_test_state();
+    let log = state.events.begin(id);
+    let (client, rx) = mpsc::channel(8);
+    let _original = turn_event_response(&log, rx);
+    let tx = TurnEventSink::new(Arc::clone(&log), client);
+    let mut child = std::process::Command::new("cat")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let confirm = ConfirmGuard::register(
+        &state.confirms,
+        id,
+        child.stdin.take().unwrap(),
+        &log,
+        PROXY_CONFIRM_RECONNECT_GRACE,
+    );
+    let slot = confirm.slot();
+    forward_confirmation_event(&tx, slot, ServeLiveEvent::ProxyBackend(BackendId::CODEX));
+    forward_confirmation_event(
+        &tx,
+        slot,
+        ServeLiveEvent::ConfirmRequest(r#"{"id":7,"prompt":"First approval"}"#.into()),
+    );
+    let replay = stream_session_events(
+        State(state.clone()),
+        HeaderMap::new(),
+        Path(id.into()),
+        Query(EventsQuery {
+            after: 1,
+            tail: None,
+            client: String::new(),
+        }),
+    )
+    .await;
+    // The follower already has the first request in its snapshot. It must
+    // check that request's token again when it eventually sends the frame.
+    forward_confirmation_event(&tx, slot, ServeLiveEvent::ConfirmDone(r#"{"id":7}"#.into()));
+    forward_confirmation_event(
+        &tx,
+        slot,
+        ServeLiveEvent::ConfirmRequest(r#"{"id":8,"prompt":"Second approval"}"#.into()),
+    );
+    let token = slot.lock().unwrap().pending.as_ref().unwrap().token;
+    let mut body = replay.into_body().into_data_stream();
+    let (closed, pending) = timeout(Duration::from_secs(2), async {
+        (
+            body.next().await.unwrap().unwrap(),
+            body.next().await.unwrap().unwrap(),
+        )
+    })
+    .await
+    .unwrap();
+    let closed = String::from_utf8_lossy(&closed);
+    assert!(closed.contains("event: confirm_done\n"), "{closed}");
+    assert!(closed.contains("data: {\"id\":7}\n"), "{closed}");
+    let pending = String::from_utf8_lossy(&pending);
+    assert!(pending.contains("event: confirm_request\n"), "{pending}");
+    let payload: serde_json::Value = serde_json::from_str(
+        pending
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["id"], 8);
+    assert_eq!(payload["token"], token);
+    assert_eq!(payload["prompt"], "Second approval");
+    drop(confirm);
+    assert!(child.wait().unwrap().success());
 }
 
 /// The input-question path of `/confirm`: one non-empty line reaches the
@@ -2909,6 +3343,7 @@ async fn input_answer_reaches_the_child_stdin_once() {
                 token: 13,
             }),
             answers: child.stdin.take(),
+            ..ConfirmSlot::default()
         })),
     );
 
@@ -2936,6 +3371,7 @@ async fn input_answer_reaches_the_child_stdin_once() {
             id: 9,
             token: 13,
             allow: true,
+            cancel: false,
             text: Some("abc123".to_string()),
         }),
     )
@@ -2957,6 +3393,7 @@ async fn input_answer_reaches_the_child_stdin_once() {
                 token: 13,
             }),
             answers: None,
+            ..ConfirmSlot::default()
         })),
     );
     let empty = super::post_confirm(
@@ -2967,6 +3404,7 @@ async fn input_answer_reaches_the_child_stdin_once() {
             id: 9,
             token: 13,
             allow: true,
+            cancel: false,
             text: Some("   ".to_string()),
         }),
     )
@@ -2990,6 +3428,7 @@ async fn input_answer_reaches_the_child_stdin_once() {
                 token: 14,
             }),
             answers: None,
+            ..ConfirmSlot::default()
         })),
     );
     let multi = super::post_confirm(
@@ -3000,6 +3439,7 @@ async fn input_answer_reaches_the_child_stdin_once() {
             id: 9,
             token: 14,
             allow: true,
+            cancel: false,
             text: Some("line one\nline two".to_string()),
         }),
     )
@@ -3155,7 +3595,10 @@ async fn side_note_list_reports_pending_queue() {
         None,
     );
     assert_eq!(drained.len(), 2);
-    assert_eq!(drained[0].delivery_id.as_deref(), notes[0]["delivery_id"].as_str());
+    assert_eq!(
+        drained[0].delivery_id.as_deref(),
+        notes[0]["delivery_id"].as_str()
+    );
     let resp = super::get_side_notes(State(state), HeaderMap::new(), Path("fresh".to_string()))
         .await
         .into_response();
@@ -3208,7 +3651,9 @@ async fn side_note_resolution_conflicts_when_session_is_deleted_after_read_only_
         assert!(store.delete_session(id).unwrap());
     })));
     let response = reqwest::Client::new()
-        .post(format!("http://{addr}/sessions/{id}/side-notes/{delivery}/resolve"))
+        .post(format!(
+            "http://{addr}/sessions/{id}/side-notes/{delivery}/resolve"
+        ))
         .json(&serde_json::json!({"resolution": "delivered"}))
         .send()
         .await
@@ -3363,11 +3808,14 @@ async fn side_note_resolution_requires_the_idle_matching_attempt_and_refreshes_c
         Some(canonical_id)
     );
     assert!(replay.proxy_transcript_events(None).is_empty());
-    let history_ids = [first_input, first_reply, canonical_id, later_input, later_reply];
-    for (limit, expected) in [
-        (None, &history_ids[..]),
-        (Some(3), &history_ids[2..]),
-    ] {
+    let history_ids = [
+        first_input,
+        first_reply,
+        canonical_id,
+        later_input,
+        later_reply,
+    ];
+    for (limit, expected) in [(None, &history_ids[..]), (Some(3), &history_ids[2..])] {
         let response = read_history(
             State(state.clone()),
             HeaderMap::new(),
@@ -3743,16 +4191,22 @@ async fn serve_proxy_steer_status_and_replay_follow_the_canonical_commit() {
     let path = store.session_history_file(id);
     let mut replay = super::history::ServeTurnMetadata::new(store.clone(), id.into());
     let queue = || async {
-        let response = super::get_side_notes(State(state.clone()), HeaderMap::new(), Path(id.into()))
-            .await.into_response();
-        serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+        let response =
+            super::get_side_notes(State(state.clone()), HeaderMap::new(), Path(id.into()))
+                .await
+                .into_response();
+        serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 4096).await.unwrap())
+            .unwrap()
     };
     let input_id = append_proxy_input(&path, "Start".into(), &[]).unwrap();
     for text in ["Identical", "Identical"] {
         super::push_web_side_note(&path, text).unwrap();
     }
     let initial = queue().await;
-    let delivery_id = initial["notes"][0]["delivery_id"].as_str().unwrap().to_owned();
+    let delivery_id = initial["notes"][0]["delivery_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let attempt = ProxyDeliveryAttempt {
         backend: "codex".into(),
         thread_id: "fixture-thread".into(),
@@ -4019,7 +4473,9 @@ fn history_proxy_summary_recovery_replays_the_updated_prefix_and_note_before_the
 
 #[test]
 fn serve_proxy_replay_marks_notes_recovered_before_the_current_prompt() {
-    use crate::ai::history::{append_history_messages, append_proxy_input, proxy_side_note_message};
+    use crate::ai::history::{
+        append_history_messages, append_proxy_input, proxy_side_note_message,
+    };
 
     let state = lifecycle_test_state();
     let id = "proxy-recovered-note";
@@ -4027,7 +4483,11 @@ fn serve_proxy_replay_marks_notes_recovered_before_the_current_prompt() {
     let path = store.session_history_file(id);
     append_proxy_input(&path, "Earlier prompt".into(), &[]).unwrap();
     let mut replay = super::history::ServeTurnMetadata::new(store, id.into());
-    append_history_messages(&path, &[proxy_side_note_message("Recovered note".into(), "user")]).unwrap();
+    append_history_messages(
+        &path,
+        &[proxy_side_note_message("Recovered note".into(), "user")],
+    )
+    .unwrap();
     let recovered = replay.proxy_transcript_events(None);
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].kind, "proxy_side_note");
@@ -4036,7 +4496,11 @@ fn serve_proxy_replay_marks_notes_recovered_before_the_current_prompt() {
     assert!(payload["user_message"].is_null());
 
     let input_id = append_proxy_input(&path, "Current prompt".into(), &[]).unwrap();
-    append_history_messages(&path, &[proxy_side_note_message("Current note".into(), "user")]).unwrap();
+    append_history_messages(
+        &path,
+        &[proxy_side_note_message("Current note".into(), "user")],
+    )
+    .unwrap();
     let current = replay.proxy_transcript_events(None);
     assert_eq!(current.len(), 1);
     assert_eq!(current[0].kind, "proxy_side_note");
@@ -4234,7 +4698,10 @@ fn serve_proxy_side_note_started_is_forwarded_without_a_transcript_row() {
         background::ServeLiveKind::ProxySideNoteStarted,
         delivery_id.as_bytes(),
     ));
-    assert_eq!(frames, [ServeLiveEvent::ProxySideNoteStarted(delivery_id.clone())]);
+    assert_eq!(
+        frames,
+        [ServeLiveEvent::ProxySideNoteStarted(delivery_id.clone())]
+    );
     let (client, mut sse) = mpsc::channel(2);
     let sink = TurnEventSink::new(Arc::new(SessionEventLog::default()), client);
     for frame in frames {
@@ -6766,7 +7233,8 @@ async fn history_tail_transcript_includes_only_the_latest_off_window_prompt() {
         .unwrap();
     drop(conn);
 
-    let (_, _, body) = history_view_response(&state, id, history_view_query(None, None, None)).await;
+    let (_, _, body) =
+        history_view_response(&state, id, history_view_query(None, None, None)).await;
     let full: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
     assert_eq!(full.len(), 8);
     let mut prompt = full[3].clone();
@@ -7654,7 +8122,10 @@ async fn server_info_reports_runtime_labels() {
         .get("today_tokens")
         .and_then(|value| value.as_object())
         .expect("missing today_tokens");
-    let day = today.get("day").and_then(|value| value.as_str()).unwrap_or_default();
+    let day = today
+        .get("day")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
     assert_eq!(
         (day.len(), day.as_bytes().get(4), day.as_bytes().get(7)),
         (10, Some(&b'-'), Some(&b'-')),
@@ -7673,7 +8144,10 @@ async fn server_info_reports_runtime_labels() {
         );
     }
     assert!(
-        today.get("incomplete").and_then(|value| value.as_bool()).is_some(),
+        today
+            .get("incomplete")
+            .and_then(|value| value.as_bool())
+            .is_some(),
         "today_tokens.incomplete must be a bool"
     );
 }
@@ -8317,7 +8791,10 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
     );
     store.write_session_serve_config(id, &config).unwrap();
     store.write_session_serve_proxy(id, Some(&proxy)).unwrap();
-    assert_eq!(store.read_session_serve_proxy(id).unwrap().as_ref(), Some(&proxy));
+    assert_eq!(
+        store.read_session_serve_proxy(id).unwrap().as_ref(),
+        Some(&proxy)
+    );
     let path = store.session_history_file(id);
     let input = append_proxy_input(&path, "Existing proxy input".into(), &[]).unwrap();
     push_web_side_note(&path, "Still queued after mode changes").unwrap();
@@ -8363,7 +8840,8 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
         skills: vec!["code-review".to_owned()],
         ..Default::default()
     };
-    let context = super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
+    let context =
+        super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
     assert!(context.proxy_active);
     let prompt = "  unknown /path\n[[image:a.png]]  \n";
     let title = SessionTitleSeed::Explicit("fixture".to_owned());
@@ -8402,7 +8880,9 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
         );
     }
 
-    store.write_session_serve_config(id, &Default::default()).unwrap();
+    store
+        .write_session_serve_config(id, &Default::default())
+        .unwrap();
     assert!(store.read_session_serve_proxy(id).unwrap().is_none());
     assert_released();
 
@@ -8413,15 +8893,23 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
         },
         ..proxy
     };
-    store.write_session_serve_proxy(id, Some(&explicit)).unwrap();
+    store
+        .write_session_serve_proxy(id, Some(&explicit))
+        .unwrap();
     save_attempt();
-    let context = super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
+    let context =
+        super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
     assert!(context.proxy_active);
-    store.write_session_serve_config(id, &super::SessionServeConfig {
-        subagent_backend: Some("kernel".to_owned()),
-        default_skills: vec!["agent-team".to_owned()],
-        ..Default::default()
-    }).unwrap();
+    store
+        .write_session_serve_config(
+            id,
+            &super::SessionServeConfig {
+                subagent_backend: Some("kernel".to_owned()),
+                default_skills: vec!["agent-team".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
     assert_eq!(
         store.read_session_serve_proxy(id).unwrap().as_ref(),
         Some(&explicit)
@@ -8551,13 +9039,20 @@ async fn proxy_upload_history_reloads_the_capture_even_with_workspace_shadows() 
     let uploads = super::capture_uploaded_images(
         &assets,
         decode_turn_images(&[upload("shot.png", b"captured pixels")]).unwrap(),
-    ).unwrap();
+    )
+    .unwrap();
     let (name, captured) = &uploads[0];
     let asset = captured.strip_prefix(&assets).unwrap().to_str().unwrap();
     let prompt = "Review [[image:shot.png]]";
-    append_proxy_input(&store.session_history_file(id), prompt.to_owned(), &[
-        ProxyInputImage { name: name.clone(), asset: asset.to_owned() },
-    ]).unwrap();
+    append_proxy_input(
+        &store.session_history_file(id),
+        prompt.to_owned(),
+        &[ProxyInputImage {
+            name: name.clone(),
+            asset: asset.to_owned(),
+        }],
+    )
+    .unwrap();
 
     let root = state.history_file.parent().unwrap();
     let workspace = root.join("workspace");
@@ -8584,9 +9079,12 @@ async fn proxy_upload_history_reloads_the_capture_even_with_workspace_shadows() 
             path: image["asset"].as_str().unwrap().to_owned(),
             asset: true,
         }),
-    ).await;
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
     assert_eq!(&bytes[..], b"captured pixels");
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -9250,6 +9748,7 @@ async fn interrupt_dismisses_the_pending_question_and_unblocks_the_child() {
                 token: 5,
             }),
             answers: child.stdin.take(),
+            ..ConfirmSlot::default()
         })),
     );
     // A registered turn child is what `running` reports. The entry is
@@ -9319,6 +9818,7 @@ async fn interrupt_dismisses_the_pending_question_and_unblocks_the_child() {
             id: 1,
             token: 5,
             allow: true,
+            cancel: false,
             text: None,
         }),
     )
@@ -9910,6 +10410,7 @@ fn turn_stream_live_and_replay_order_match() {
     for event in events {
         let live = rx.try_recv().unwrap().unwrap();
         assert_eq!(live.kind, event.event);
+        assert_eq!(live.seq, Some(event.seq));
         assert_eq!(
             live.data, event.data,
             "parallel publishers have identical live/replay order"
