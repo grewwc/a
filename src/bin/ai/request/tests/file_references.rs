@@ -1,5 +1,5 @@
-use super::common::{first_openai_vl_model_name, test_attachment_assets_dir, write_image_snapshot};
 use super::super::*;
+use super::common::{first_openai_vl_model_name, test_attachment_assets_dir, write_image_snapshot};
 use serde_json::Value;
 
 #[test]
@@ -232,6 +232,7 @@ fn materialize_references_restores_text_file_inline_content() {
     let mut content =
         build_reference_content("non-vl-model", "review this", &[], attachments, &assets_dir)
             .unwrap();
+    let snapshot_ptr = content[0]["text"].as_str().unwrap().as_ptr();
     assert!(materialize_references(&mut content, None));
 
     let parts = content.as_array().unwrap();
@@ -239,10 +240,77 @@ fn materialize_references_restores_text_file_inline_content() {
     assert_eq!(parts[0].get("type").and_then(Value::as_str), Some("text"));
     let text = parts[0].get("text").and_then(Value::as_str).unwrap();
     assert_eq!(text, attachments);
+    assert_eq!(text.as_ptr(), snapshot_ptr);
+    assert_eq!(parts[0].as_object().unwrap().len(), 2);
     assert_eq!(
         parts[1].get("text").and_then(Value::as_str),
         Some("review this")
     );
+}
+
+#[test]
+fn materialize_text_references_moves_file_snapshots_without_changing_other_parts() {
+    use super::super::builder::materialize_text_references;
+
+    for snapshot in [String::new(), "Snapshot 中文 🦀\n".repeat(2_048)] {
+        let image = serde_json::json!({
+            "type": "reference", "kind": "image", "asset": "attachments/image.png"
+        });
+        let tail = serde_json::json!({"type": "text", "text": "review"});
+        let mut content = serde_json::json!([
+            image,
+            {
+                "type": "reference", "kind": "file", "name": "source.txt",
+                "path": "/tmp/source.txt", "text": snapshot, "extra": {"source": "captured"}
+            },
+            tail
+        ]);
+        let snapshot_ptr = content[1]["text"].as_str().unwrap().as_ptr();
+
+        assert!(materialize_text_references(&mut content));
+        assert_eq!(
+            content,
+            serde_json::json!([image, {"type": "text", "text": snapshot}, tail])
+        );
+        assert_eq!(content[1]["text"].as_str().unwrap().as_ptr(), snapshot_ptr);
+        assert!(!materialize_text_references(&mut content));
+        assert_eq!(content[1]["text"].as_str().unwrap().as_ptr(), snapshot_ptr);
+    }
+}
+
+#[test]
+fn materialize_text_references_keeps_missing_and_non_string_snapshot_fallbacks() {
+    use super::super::builder::materialize_text_references;
+
+    for text in [
+        None,
+        Some(Value::Null),
+        Some(serde_json::json!(true)),
+        Some(serde_json::json!(42)),
+        Some(serde_json::json!(["not a text snapshot"])),
+        Some(serde_json::json!({"text": "nested, not a snapshot"})),
+    ] {
+        let mut reference = serde_json::json!({
+            "type": "reference", "kind": "file", "name": "malformed.txt",
+            "path": "/tmp/malformed.txt"
+        });
+        if let Some(text) = text {
+            reference
+                .as_object_mut()
+                .unwrap()
+                .insert("text".to_string(), text);
+        }
+        let mut content = Value::Array(vec![reference]);
+
+        assert!(materialize_text_references(&mut content));
+        assert_eq!(
+            content,
+            serde_json::json!([{
+                "type": "text", "text": "[引用文件快照不可用: attached files]"
+            }])
+        );
+        assert!(!materialize_text_references(&mut content));
+    }
 }
 
 #[test]

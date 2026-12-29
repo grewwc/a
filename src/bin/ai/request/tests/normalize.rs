@@ -1472,14 +1472,11 @@ fn normalize_messages_projects_only_recent_context_checkpoints_without_truncatin
         .collect::<Vec<_>>();
 
     assert_eq!(checkpoints.len(), 8);
-    // Fixture assets do not exist on disk, so every projected marker carries
-    // the fail-closed stale annotation; recency selection is unaffected.
+    // The cached prefix block carries only the markers; freshness annotations
+    // are request-only tail context.
     let expected = (2..10)
         .map(|index| {
-            format!(
-                "[context_checkpoint path=/tmp/checkpoint-{index}.md] checkpoint {index} \
-                 (stale: checkpoint asset missing or unreadable — content unverifiable)"
-            )
+            format!("[context_checkpoint path=/tmp/checkpoint-{index}.md] checkpoint {index}")
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -1491,12 +1488,78 @@ fn normalize_messages_projects_only_recent_context_checkpoints_without_truncatin
         "checkpoint projection must tell the model how to fetch the full body"
     );
     assert!(checkpoint_context.contains("not verified facts"));
+    // Fixture assets do not exist on disk, so every projected marker carries
+    // the fail-closed stale annotation at the request tail.
+    let freshness = normalized.last().expect("freshness tail note");
+    assert_eq!(freshness.role, "system");
+    let freshness = freshness
+        .content
+        .as_str()
+        .expect("freshness tail note text");
+    assert!(freshness.starts_with("## Context Checkpoint Freshness"));
+    let freshness_lines = freshness
+        .lines()
+        .filter(|line| line.starts_with("[context_checkpoint "))
+        .collect::<Vec<_>>();
+    let expected_freshness = (2..10)
+        .map(|index| {
+            format!(
+                "[context_checkpoint path=/tmp/checkpoint-{index}.md] \
+                 (stale: checkpoint asset missing or unreadable — content unverifiable)"
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        freshness_lines,
+        expected_freshness
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
     assert!(normalized.iter().any(|message| {
         message
             .content
             .as_str()
             .is_some_and(|content| content.contains("[truncated:"))
     }));
+}
+
+#[test]
+fn normalize_messages_keeps_checkpoint_prefix_stable_when_freshness_changes() {
+    let dir = std::env::temp_dir().join(format!("checkpoint-freshness-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let asset = dir.join("working-checkpoint.md");
+    let messages = vec![
+        normalization_text_message("system", "base system"),
+        normalization_text_message("user", "question"),
+        normalization_text_message(
+            crate::ai::history::ROLE_INTERNAL_NOTE,
+            format!("[context_checkpoint path={}] working plan", asset.display()),
+        ),
+    ];
+
+    let missing = normalize_messages_for_request(&messages);
+    let missing_prefix = missing[..missing.len() - 1].to_vec();
+    let missing_tail = missing.last().unwrap().content.as_str().unwrap();
+    assert!(
+        !missing_prefix[2]
+            .content
+            .as_str()
+            .unwrap()
+            .contains("stale")
+    );
+    assert!(missing_tail.starts_with("## Context Checkpoint Freshness"));
+    assert!(missing_tail.contains("checkpoint asset missing or unreadable"));
+
+    std::fs::write(&asset, "checkpoint body").unwrap();
+    let present = normalize_messages_for_request(&messages);
+    assert_eq!(
+        serde_json::to_vec(&missing_prefix).unwrap(),
+        serde_json::to_vec(&present).unwrap(),
+        "freshness state must not change the cached prefix"
+    );
+    assert_eq!(missing.len(), present.len() + 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1643,4 +1706,8 @@ fn normalize_messages_preserves_ambiguous_checkpoint_paths() {
 
     assert!(projected.contains("first memory"));
     assert!(projected.contains("second memory"));
+    assert!(
+        !projected.contains("Context Checkpoint Freshness"),
+        "ambiguous checkpoint paths must not render a truncated freshness identity"
+    );
 }

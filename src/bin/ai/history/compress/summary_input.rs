@@ -120,12 +120,47 @@ fn truncate_summary_fragment(fragment: &str, max_chars: usize) -> String {
     format!("{prefix}{marker}{suffix}")
 }
 
-fn push_summary_text(out: &mut String, text: &str, max_chars: usize) -> bool {
-    let used = out.chars().count();
-    let remaining = max_chars.saturating_sub(used);
-    let text_chars = text.chars().count();
-    out.extend(text.chars().take(remaining));
-    text_chars <= remaining
+/// Tracks a Unicode-scalar budget without recounting previously appended text.
+struct SummaryTextBuffer {
+    text: String,
+    remaining_chars: usize,
+}
+
+impl SummaryTextBuffer {
+    fn new(max_chars: usize, initial_capacity: usize) -> Self {
+        Self {
+            text: String::with_capacity(initial_capacity),
+            remaining_chars: max_chars,
+        }
+    }
+
+    /// Returns whether the entire fragment fit, including an empty fragment.
+    fn push_str(&mut self, text: &str) -> bool {
+        let mut remaining = self.remaining_chars;
+        for (end, _) in text.char_indices() {
+            if remaining == 0 {
+                self.text.push_str(&text[..end]);
+                self.remaining_chars = 0;
+                return false;
+            }
+            remaining -= 1;
+        }
+        self.text.push_str(text);
+        self.remaining_chars = remaining;
+        true
+    }
+
+    fn remaining_chars(&self) -> usize {
+        self.remaining_chars
+    }
+
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    fn into_string(self) -> String {
+        self.text
+    }
 }
 
 fn is_reply_reference(part: &Value) -> bool {
@@ -236,26 +271,18 @@ pub(in crate::ai) fn render_summary_message(message: &Message, max_chars: usize)
     {
         return render_reply_summary(message, parts, max_chars);
     }
-    let mut out = String::with_capacity(max_chars.min(6_000));
-    push_summary_text(
-        &mut out,
-        &format!("### {}\n\n", summary_role_label(message)),
-        max_chars,
-    );
+    let mut out = SummaryTextBuffer::new(max_chars, max_chars.min(6_000));
+    out.push_str(&format!("### {}\n\n", summary_role_label(message)));
     let content_budget = max_chars.saturating_mul(2) / 5;
-    let mut content = String::with_capacity(content_budget);
+    let mut content = SummaryTextBuffer::new(content_budget, content_budget);
     match &message.content {
         Value::String(text) => {
-            push_summary_text(
-                &mut content,
-                &truncate_summary_fragment(text, content_budget),
-                content_budget,
-            );
+            content.push_str(&truncate_summary_fragment(text, content_budget));
         }
         Value::Array(parts) => {
             for part in parts {
                 if super::tool_overflow::is_preserved_image_payload_pointer_part(part) {
-                    if !push_summary_text(&mut content, ARCHIVED_IMAGE_OMISSION, content_budget) {
+                    if !content.push_str(ARCHIVED_IMAGE_OMISSION) {
                         break;
                     }
                     continue;
@@ -265,29 +292,22 @@ pub(in crate::ai) fn render_summary_message(message: &Message, max_chars: usize)
                     .and_then(Value::as_str)
                     .or_else(|| part.get("content").and_then(Value::as_str));
                 if let Some(text) = text {
-                    if !push_summary_text(&mut content, text, content_budget)
-                        || !push_summary_text(&mut content, "\n", content_budget)
-                    {
+                    if !content.push_str(text) || !content.push_str("\n") {
                         break;
                     }
-                } else if !push_summary_text(
-                    &mut content,
-                    "[non-text content omitted from summary input]\n",
-                    content_budget,
-                ) {
+                } else if !content.push_str("[non-text content omitted from summary input]\n") {
                     break;
                 }
             }
         }
         other => {
-            push_summary_text(
-                &mut content,
-                &truncate_summary_fragment(&other.to_string(), content_budget),
+            content.push_str(&truncate_summary_fragment(
+                &other.to_string(),
                 content_budget,
-            );
+            ));
         }
     }
-    push_summary_text(&mut out, &content, max_chars);
+    out.push_str(content.as_str());
 
     if let Some(tool_calls) = &message.tool_calls {
         // Render every call identity before allocating argument budget, so huge
@@ -299,8 +319,8 @@ pub(in crate::ai) fn render_summary_message(message: &Message, max_chars: usize)
                 truncate_summary_fragment(&call.tool_type, 128),
                 truncate_summary_fragment(&call.function.name, 256),
             );
-            if !push_summary_text(&mut out, &metadata, max_chars) {
-                return out;
+            if !out.push_str(&metadata) {
+                return out.into_string();
             }
         }
         let argument_budget = (max_chars / 5).max(128) / tool_calls.len().max(1);
@@ -310,36 +330,28 @@ pub(in crate::ai) fn render_summary_message(message: &Message, max_chars: usize)
                 truncate_summary_fragment(&call.id, 128),
                 truncate_summary_fragment(&call.function.arguments, argument_budget),
             );
-            if !push_summary_text(&mut out, &arguments, max_chars) {
-                return out;
+            if !out.push_str(&arguments) {
+                return out.into_string();
             }
         }
     }
     if let Some(tool_call_id) = &message.tool_call_id {
-        push_summary_text(
-            &mut out,
-            &format!(
-                "\nTool result for call id: {}\n",
-                truncate_summary_fragment(tool_call_id, 256)
-            ),
-            max_chars,
-        );
+        out.push_str(&format!(
+            "\nTool result for call id: {}\n",
+            truncate_summary_fragment(tool_call_id, 256)
+        ));
     }
     if let Some(reasoning) = &message.reasoning_content
         && !crate::ai::history::has_runtime_message_metadata(message)
         && !super::is_persisted_reasoning_replay(reasoning)
     {
-        let remaining = max_chars.saturating_sub(out.chars().count());
-        push_summary_text(
-            &mut out,
-            &format!(
-                "\nReasoning: {}",
-                truncate_summary_fragment(reasoning, remaining.saturating_sub(12))
-            ),
-            max_chars,
-        );
+        let remaining = out.remaining_chars();
+        out.push_str(&format!(
+            "\nReasoning: {}",
+            truncate_summary_fragment(reasoning, remaining.saturating_sub(12))
+        ));
     }
-    out
+    out.into_string()
 }
 
 /// Sample ordinary dialogue within the budget after reserving complete live
@@ -468,6 +480,101 @@ pub(in crate::ai) fn build_summary_history_input(messages: &[Message], max_chars
         previous_index = Some(index);
     }
     out
+}
+
+#[cfg(test)]
+mod text_budget_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn summary_buffer_preserves_scalar_budget_and_fragment_fit_flags() {
+        let mut exact = SummaryTextBuffer::new(5, 0);
+        assert!(exact.push_str("é🙂"));
+        assert_eq!(exact.remaining_chars(), 3);
+        assert!(exact.push_str("中\nx"));
+        assert_eq!(exact.remaining_chars(), 0);
+        assert!(exact.push_str(""));
+        assert!(!exact.push_str("tail"));
+        assert_eq!(exact.into_string(), "é🙂中\nx");
+
+        let mut partial = SummaryTextBuffer::new(3, 0);
+        assert!(partial.push_str("é"));
+        assert!(!partial.push_str("🙂中x"));
+        assert_eq!(partial.remaining_chars(), 0);
+        assert!(partial.push_str(""));
+        assert_eq!(partial.into_string(), "é🙂中");
+
+        let mut empty = SummaryTextBuffer::new(0, 0);
+        assert!(empty.push_str(""));
+        assert!(!empty.push_str("🙂"));
+        assert_eq!(empty.into_string(), "");
+    }
+
+    #[test]
+    fn summary_render_keeps_all_fields_in_their_existing_order() {
+        let message: Message = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "é🙂"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
+                {"content": "tail中"}
+            ],
+            "tool_calls": [
+                {"id": "call_b", "type": "function", "function": {
+                    "name": "read_file", "arguments": "{\"path\":\"a\"}"
+                }},
+                {"id": "call_a", "type": "function", "function": {
+                    "name": "execute_command", "arguments": "{\"command\":\"pwd\"}"
+                }}
+            ],
+            "tool_call_id": "result_é",
+            "reasoning_content": "why中🙂"
+        }))
+        .unwrap();
+        assert_eq!(
+            render_summary_message(&message, 1_500),
+            concat!(
+                "### ASSISTANT\n\né🙂\n",
+                "[non-text content omitted from summary input]\ntail中\n",
+                "\nTool call: id=call_b type=function name=read_file\n",
+                "\nTool call: id=call_a type=function name=execute_command\n",
+                "Tool arguments for call_b: {\"path\":\"a\"}\n",
+                "Tool arguments for call_a: {\"command\":\"pwd\"}\n",
+                "\nTool result for call id: result_é\n",
+                "\nReasoning: why中🙂"
+            )
+        );
+    }
+
+    #[test]
+    fn summary_array_budget_keeps_unicode_and_exact_newline_boundaries() {
+        let message = Message {
+            role: "assistant".into(),
+            content: Value::Array((0..64).map(|_| json!({"text": "🙂"})).collect()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        assert!(render_summary_message(&message, 0).is_empty());
+        for (budget, pairs, trailing) in [(100, 20, ""), (103, 20, "🙂"), (320, 64, "")] {
+            let expected = format!("### ASSISTANT\n\n{}{trailing}", "🙂\n".repeat(pairs));
+            assert_eq!(render_summary_message(&message, budget), expected);
+        }
+    }
+
+    #[test]
+    fn summary_string_and_json_bodies_keep_their_existing_format() {
+        for (body, expected) in [
+            (json!("é🙂"), "### ASSISTANT\n\né🙂"),
+            (Value::Null, "### ASSISTANT\n\nnull"),
+            (json!({"value": "é"}), "### ASSISTANT\n\n{\"value\":\"é\"}"),
+        ] {
+            let mut message = Message::text("assistant", "");
+            message.content = body;
+            assert_eq!(render_summary_message(&message, 100), expected);
+        }
+    }
 }
 
 #[cfg(test)]

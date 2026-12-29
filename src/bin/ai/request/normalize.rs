@@ -10,7 +10,7 @@
 use serde_json::Value;
 
 use crate::ai::history::compress::{
-    INCREMENTAL_SUMMARY_PREFIX, render_incremental_summary_sources,
+    INCREMENTAL_SUMMARY_PREFIX, context_checkpoint_marker_path, render_incremental_summary_sources,
 };
 use crate::ai::history::{
     Message, ROLE_SYSTEM, clear_runtime_message_metadata, is_code_inspection_memory_text,
@@ -253,32 +253,27 @@ const REQUEST_CONTEXT_CHECKPOINT_LIMIT: usize = 8;
 /// Markers without a path (`save_failed`, forged shapes) yield None and are
 /// left unannotated: the freshness signal fails closed to "no claim".
 fn checkpoint_asset_path(marker: &str) -> Option<&str> {
-    marker
-        .trim_start()
-        .strip_prefix("[context_checkpoint path=")
-        .and_then(|rest| rest.split(']').next())
-        .filter(|path| !path.is_empty())
+    context_checkpoint_marker_path(marker)
 }
 
-/// Freshness verdict from filesystem stats only: the asset's mtime stands in
-/// for the checkpoint save time, the mutation log's mtime for the latest
-/// tool-recorded project write. Pure so the branch table is unit-testable;
-/// the asset-missing branch resolves in the IO wrapper below. The verdict is
-/// monotonic per checkpoint (fresh flips to changed at most once, when the
-/// first post-save write lands), so the calibration prefix pays at most one
-/// break per checkpoint.
+/// Freshness verdict: the asset's mtime stands in for the checkpoint save
+/// time, and the latest recorded project mutation for the latest
+/// tool-recorded write. Pure so the branch table is unit-testable; the
+/// asset-missing branch resolves in the IO wrapper below. The note is projected
+/// at the request tail, so a verdict change never invalidates the cached
+/// conversation prefix.
 fn checkpoint_freshness_from_mtimes(
     asset_modified: Option<std::time::SystemTime>,
-    log_modified: Option<std::time::SystemTime>,
+    latest_mutation: Option<std::time::SystemTime>,
 ) -> Option<&'static str> {
     let asset_time = asset_modified?;
-    match log_modified {
-        // No log: no tool-recorded writes exist, or logging is inactive
+    match latest_mutation {
+        // No record: no tool-recorded writes exist, or logging is inactive
         // (tests, one-shot calls) — either way there is no positive evidence
         // either direction, so no claim. The header above still says
         // verify-before-rely.
         None => None,
-        Some(log_time) if log_time <= asset_time => {
+        Some(mutation_time) if mutation_time <= asset_time => {
             Some("(fresh: no tool-recorded project writes since this checkpoint was saved)")
         }
         Some(_) => Some(
@@ -287,25 +282,27 @@ fn checkpoint_freshness_from_mtimes(
     }
 }
 
-/// Projection-time freshness annotation for one checkpoint marker. Stat-only
-/// (no log reads: this runs on every preview); every failure mode degrades
-/// to either an explicit stale note or no claim at all, never a false fresh.
-fn checkpoint_freshness_note(marker: &str) -> Option<&'static str> {
+/// Projection-time freshness annotation for one checkpoint marker. The latest
+/// mutation time comes from the incremental log state and excludes command
+/// check observations; every failure mode degrades to either an explicit stale
+/// note or no claim at all, never a false fresh.
+fn checkpoint_freshness_note<'a>(
+    marker: &'a str,
+    latest_mutation: Option<std::time::SystemTime>,
+) -> Option<(&'a str, &'static str)> {
     let asset = checkpoint_asset_path(marker)?;
     let asset_time = match std::fs::metadata(asset).and_then(|meta| meta.modified()) {
         Ok(time) => time,
         // The body cannot even be read back: say so loudly rather than
         // letting the model plan around an unreadable checkpoint.
         Err(_) => {
-            return Some("(stale: checkpoint asset missing or unreadable — content unverifiable)");
+            return Some((
+                asset,
+                "(stale: checkpoint asset missing or unreadable — content unverifiable)",
+            ));
         }
     };
-    let log_time = mutation_log::log_path().and_then(|path| {
-        std::fs::metadata(path)
-            .and_then(|meta| meta.modified())
-            .ok()
-    });
-    checkpoint_freshness_from_mtimes(Some(asset_time), log_time)
+    checkpoint_freshness_from_mtimes(Some(asset_time), latest_mutation).map(|note| (asset, note))
 }
 
 pub(super) fn normalize_messages_for_request(messages: &[Message]) -> Vec<Message> {
@@ -1684,6 +1681,28 @@ fn normalize_with_decision_receipts(
         .rev()
         .take(REQUEST_CONTEXT_CHECKPOINT_LIMIT)
         .collect::<Vec<_>>();
+    let checkpoint_freshness = if checkpoint_markers.is_empty() {
+        None
+    } else {
+        let latest_mutation = mutation_log::latest_mutation_time();
+        let lines = checkpoint_markers
+            .iter()
+            .rev()
+            .filter_map(|marker| {
+                checkpoint_freshness_note(marker, latest_mutation)
+                    .map(|(path, note)| format!("[context_checkpoint path={path}] {note}"))
+            })
+            .collect::<Vec<_>>();
+        (!lines.is_empty()).then(|| {
+            format!(
+                "## Context Checkpoint Freshness\n\
+                 These annotations compare each projected checkpoint with tool-recorded project writes \
+                 since it was saved; a fresh annotation does not verify its claims. Verify against \
+                 source/tool evidence before relying on them.\n{}",
+                lines.join("\n")
+            )
+        })
+    };
 
     let mut out = Vec::with_capacity(request_messages.len() + 1);
     out.push(merged_first);
@@ -1714,10 +1733,6 @@ evidence before relying on them.\n",
         );
         for marker in checkpoint_markers.iter().rev() {
             checkpoint_context.push_str(marker);
-            if let Some(note) = checkpoint_freshness_note(marker) {
-                checkpoint_context.push(' ');
-                checkpoint_context.push_str(note);
-            }
             checkpoint_context.push('\n');
         }
         derived_sections.push(checkpoint_context);
@@ -1827,10 +1842,21 @@ evidence before relying on them.\n",
         }
         out.push(message);
     }
-    (
-        sanitize_tool_message_sequence(out),
-        includes_receipt_locators,
-    )
+    // Freshness is recomputed from checkpoint metadata and the latest recorded
+    // mutation, and can change between two requests without any history change.
+    // Keep it after the conversation so a flip cannot invalidate the cached
+    // prefix before every message.
+    let mut projected = sanitize_tool_message_sequence(out);
+    if let Some(freshness) = checkpoint_freshness {
+        projected.push(Message {
+            role: ROLE_SYSTEM.to_string(),
+            content: Value::String(freshness),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+    }
+    (projected, includes_receipt_locators)
 }
 
 pub(super) fn normalize_message_content_for_text_only_model(content: &Value) -> Value {
@@ -2900,6 +2926,120 @@ mod checkpoint_freshness_tests {
             checkpoint_asset_path("[context_checkpoint path=/tmp/a.md] summary"),
             Some("/tmp/a.md")
         );
+        // A `]` in the path is preserved when only one delimiter-like sequence exists.
+        assert_eq!(
+            checkpoint_asset_path("[context_checkpoint path=/tmp/root]shared/working.md] summary"),
+            Some("/tmp/root]shared/working.md")
+        );
+        // Multiple delimiter-like sequences are ambiguous: never display a truncated path.
+        assert_eq!(
+            checkpoint_asset_path("[context_checkpoint path=/tmp/root] shared/first.md] summary"),
+            None
+        );
+    }
+
+    #[test]
+    fn fresh_to_changed_keeps_the_cached_prefix_stable() {
+        use crate::ai::driver::runtime_ctx::{DRIVER_CTX, DriverContext};
+        use crate::ai::history::ROLE_INTERNAL_NOTE;
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        fn mutation_line(seq: u64, ts: &str) -> Vec<u8> {
+            let mut line = serde_json::to_vec(&serde_json::json!({
+                "seq": seq,
+                "ts": ts,
+                "path": "/tmp/mutation.rs",
+                "op": "write",
+                "before": null,
+                "after": "new",
+                "diff": null,
+            }))
+            .unwrap();
+            line.push(b'\n');
+            line
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("checkpoint-freshness-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let history_file = root.join("history.sqlite");
+        let session_id = "checkpoint-freshness-test";
+        let mut app = crate::ai::middleware::test_util::test_app();
+        app.session_id = session_id.to_string();
+        app.config.history_file = history_file.clone();
+        let context = DriverContext::new(
+            app,
+            Arc::new(Mutex::new(crate::ai::mcp::McpClient::new())),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+        );
+        let assets =
+            crate::ai::history::SessionStore::new(&history_file).session_assets_dir(session_id);
+        std::fs::create_dir_all(&assets).unwrap();
+        let asset = assets.join("working-checkpoint.md");
+        std::fs::write(&asset, "checkpoint body").unwrap();
+        let log = assets.join("mutation_log.jsonl");
+        std::fs::write(&log, mutation_line(1, "2000-01-01T00:00:00Z")).unwrap();
+        let messages = vec![
+            Message {
+                role: "system".to_string(),
+                content: Value::String("base system".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            Message {
+                role: "user".to_string(),
+                content: Value::String("question".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            Message {
+                role: ROLE_INTERNAL_NOTE.to_string(),
+                content: Value::String(format!(
+                    "[context_checkpoint path={}] working plan",
+                    asset.display()
+                )),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+        ];
+
+        DRIVER_CTX.sync_scope(context, || {
+            let fresh = normalize_messages_for_request(&messages);
+            let fresh_prefix = fresh[..fresh.len() - 1].to_vec();
+            let fresh_tail = fresh.last().unwrap().content.as_str().unwrap();
+            assert!(fresh_tail.contains(&format!(
+                "[context_checkpoint path={}] \
+                 (fresh: no tool-recorded project writes since this checkpoint was saved)",
+                asset.display()
+            )));
+
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .unwrap();
+            file.write_all(&mutation_line(2, "2999-01-01T00:00:00Z"))
+                .unwrap();
+
+            let changed = normalize_messages_for_request(&messages);
+            let changed_prefix = changed[..changed.len() - 1].to_vec();
+            let changed_tail = changed.last().unwrap().content.as_str().unwrap();
+            assert!(changed_tail.contains(&format!(
+                "[context_checkpoint path={}] \
+                 (changed: project files were written after this checkpoint — re-verify before relying)",
+                asset.display()
+            )));
+            assert_eq!(
+                serde_json::to_vec(&fresh_prefix).unwrap(),
+                serde_json::to_vec(&changed_prefix).unwrap(),
+                "fresh -> changed must not change any message before the tail note"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

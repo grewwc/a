@@ -1,19 +1,21 @@
 //! Plain-text truncation and summarization helper functions.
 
+/// Keeps a Unicode-scalar prefix, adding an ellipsis outside a nonzero budget.
+/// A zero budget returns an empty string.
 pub(super) fn truncate_to_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    if s.chars().count() <= max_chars {
+    if s.len() <= max_chars {
         return s.to_string();
     }
-    let end = s
-        .char_indices()
-        .nth(max_chars)
-        .map(|(idx, _)| idx)
-        .unwrap_or_else(|| s.len());
-    let mut out = s[..end].to_string();
-    out.push('\u{2026}');
+    let Some((end, _)) = s.char_indices().nth(max_chars) else {
+        return s.to_string();
+    };
+    let ellipsis = '\u{2026}';
+    let mut out = String::with_capacity(end.saturating_add(ellipsis.len_utf8()));
+    out.push_str(&s[..end]);
+    out.push(ellipsis);
     out
 }
 
@@ -88,7 +90,10 @@ pub(super) fn truncate_head_tail_marked(text: &str, max_chars: usize) -> String 
     if char_count <= max_chars {
         return text.to_string();
     }
-    let marker = format!("\u{2026}[truncated {} chars]\u{2026}", char_count - max_chars);
+    let marker = format!(
+        "\u{2026}[truncated {} chars]\u{2026}",
+        char_count - max_chars
+    );
     let marker_chars = marker.chars().count();
     if marker_chars >= max_chars {
         // No room for head and tail around the marker: fall back to a plain
@@ -139,6 +144,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn truncate_to_chars_preserves_scalar_prefix_and_extra_ellipsis() {
+        for (text, budget, expected) in [
+            ("", 0, ""),
+            ("", 2, ""),
+            ("abc", 0, ""),
+            ("abc", 1, "a\u{2026}"),
+            ("abc", 2, "ab\u{2026}"),
+            ("abc", 3, "abc"),
+            ("abc", 4, "abc"),
+            ("中é🙂", 0, ""),
+            ("中é🙂", 1, "中\u{2026}"),
+            ("中é🙂", 2, "中é\u{2026}"),
+            ("中é🙂", 3, "中é🙂"),
+            ("中é🙂", 4, "中é🙂"),
+            ("中é🙂", usize::MAX, "中é🙂"),
+            ("e\u{301}x", 1, "e\u{2026}"),
+            ("e\u{301}x", 2, "e\u{301}\u{2026}"),
+            ("👩\u{200d}💻!", 2, "👩\u{200d}\u{2026}"),
+            ("a\n🙂", 2, "a\n\u{2026}"),
+        ] {
+            assert_eq!(truncate_to_chars(text, budget), expected, "budget={budget}");
+        }
+    }
+
+    #[test]
     fn keep_ends_by_chars_zero_budget_returns_empty_without_overflow() {
         // Regression: when the prefix blows past the target the budget computes to 0, and the
         // old implementation underflowed at `target - head - 1` (crash in debug / wrap to
@@ -179,7 +209,10 @@ mod tests {
         // never exceeds the budget.
         for target in 1..=12 {
             let out = truncate_head_tail_marked("abcdefghijklmnopqrstuvwxyz", target);
-            assert!(out.chars().count() <= target, "target={target} produced {out:?}");
+            assert!(
+                out.chars().count() <= target,
+                "target={target} produced {out:?}"
+            );
         }
     }
 }

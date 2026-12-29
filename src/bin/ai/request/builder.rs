@@ -242,7 +242,7 @@ fn materialize_selected_references(
     };
     let mut changed = false;
     let mut out: Vec<Value> = Vec::with_capacity(parts.len());
-    for part in parts.drain(..) {
+    for mut part in parts.drain(..) {
         let is_ref = part.get("type").and_then(Value::as_str) == Some("reference");
         let kind = part.get("kind").and_then(Value::as_str).unwrap_or("");
         let is_skill_ref = is_ref && kind == "skill";
@@ -257,18 +257,17 @@ fn materialize_selected_references(
             out.push(json!({ "type": "text", "text": text }));
             continue;
         }
-        let name = part
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("attachment")
-            .to_string();
         match kind {
             "skill" => {}
             "image" => {
+                let name = part
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("attachment");
                 let asset = part.get("asset").and_then(Value::as_str);
                 match resolve_attachment_asset(attachment_assets_dir, asset).and_then(fs::read) {
                     Ok(bytes) => {
-                        let mime = files::image_mime_type(&name);
+                        let mime = files::image_mime_type(name);
                         let image = base64::engine::general_purpose::STANDARD.encode(bytes);
                         out.push(json!({
                             "type": "image_url",
@@ -286,11 +285,22 @@ fn materialize_selected_references(
                 }
             }
             "file" => {
+                // Only the wrapper changes; keep the owned snapshot's text allocation.
                 let text = part
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("[引用文件快照不可用: attached files]");
-                out.push(json!({ "type": "text", "text": text }));
+                    .get_mut("text")
+                    .filter(|text| text.is_string())
+                    .map(Value::take)
+                    .unwrap_or_else(|| {
+                        Value::String("[引用文件快照不可用: attached files]".to_string())
+                    });
+                out.push(Value::Object(
+                    [
+                        ("type".to_string(), Value::String("text".to_string())),
+                        ("text".to_string(), text),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ));
             }
             "message" => out.push(json!({
                 "type": "text",
@@ -299,10 +309,16 @@ fn materialize_selected_references(
             // Forward-compat guard: a reference of any future kind must
             // never be forwarded verbatim — OpenAI-style content parts reject an
             // unknown `type`, which would fail the whole request.
-            _ => out.push(json!({
-                "type": "text",
-                "text": format!("[引用内容类型未知: {kind} ({name})]"),
-            })),
+            _ => {
+                let name = part
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("attachment");
+                out.push(json!({
+                    "type": "text",
+                    "text": format!("[引用内容类型未知: {kind} ({name})]"),
+                }));
+            }
         }
     }
     *content = Value::Array(out);

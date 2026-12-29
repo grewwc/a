@@ -53,6 +53,13 @@ struct LogState {
     prefix: Vec<u8>,
     boundary: Vec<u8>,
     mutations: u64,
+    /// Latest timestamp among committed project mutations; command check
+    /// observations share the file but are not project writes.
+    latest_mutation_time: Option<SystemTime>,
+    /// A mutation record could not be parsed or its timestamp was invalid.
+    /// The latest mutation time is then unknown rather than an older value,
+    /// so consumers never treat a checkpoint as fresh from partial evidence.
+    latest_mutation_time_unknown: bool,
     origins: FastMap<String, CheckObservation>,
     sessions: FastMap<String, CheckObservation>,
     origin_order: FastMap<String, usize>,
@@ -172,7 +179,13 @@ impl LogState {
     }
 
     fn observe_record(&mut self, line: &[u8]) {
+        // Blank lines are tolerated by JSONL consumers and are not evidence that
+        // a mutation record was corrupted.
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
         let Ok(kind) = serde_json::from_slice::<RecordKind>(line) else {
+            self.latest_mutation_time_unknown = true;
             return;
         };
         if kind.is_check() {
@@ -205,8 +218,23 @@ impl LogState {
                 self.origins
                     .insert(check.originating_command_call_id.clone(), check);
             }
-        } else if let Ok(entry) = serde_json::from_slice::<MutationEntry>(line) {
+        } else {
+            let Ok(entry) = serde_json::from_slice::<MutationEntry>(line) else {
+                self.latest_mutation_time_unknown = true;
+                return;
+            };
             self.mutations += 1;
+            match chrono::DateTime::parse_from_rfc3339(&entry.ts) {
+                Ok(time) if !self.latest_mutation_time_unknown => {
+                    let time: SystemTime = time.with_timezone(&chrono::Utc).into();
+                    self.latest_mutation_time = Some(
+                        self.latest_mutation_time
+                            .map_or(time, |latest| latest.max(time)),
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => self.latest_mutation_time_unknown = true,
+            }
             self.observe_turn(entry.turn_id);
             *self.mutations_by_turn.entry(entry.turn_id).or_default() += 1;
         }
@@ -505,6 +533,28 @@ impl MutationEntry {
 /// Mutation-log path of the active session.
 pub(crate) fn log_path() -> Option<PathBuf> {
     current_session_assets_dir().map(|d| d.join("mutation_log.jsonl"))
+}
+
+/// Timestamp of the latest committed project mutation in the active session.
+///
+/// Command check observations share the append-only log but do not modify
+/// project files, so consumers must not use the log's mtime as a write clock.
+pub(crate) fn latest_mutation_time() -> Option<SystemTime> {
+    let path = log_path()?;
+    latest_mutation_time_at(&path)
+}
+
+/// `None` also covers a log with an untrusted mutation record: a malformed
+/// line or invalid timestamp suppresses the freshness claim instead of
+/// falling back to an older valid timestamp.
+fn latest_mutation_time_at(path: &Path) -> Option<SystemTime> {
+    with_log_reader(path, |state| {
+        (!state.latest_mutation_time_unknown)
+            .then_some(state.latest_mutation_time)
+            .flatten()
+    })
+    .ok()
+    .flatten()
 }
 
 /// Legacy entry point for callers whose None preimage means known absence.
@@ -1327,6 +1377,98 @@ mod tests {
         for check in checks {
             assert_eq!(check.command, "  cargo check --bin a  ");
         }
+    }
+
+    #[test]
+    fn latest_mutation_time_ignores_check_observations() {
+        let fixture = ObservationFixture::new();
+        fixture.observe(
+            "check-before-write",
+            "execute_command",
+            json!({"command": "git status --short"}),
+            "clean",
+        );
+        assert_eq!(latest_mutation_time_at(&fixture.path()), None);
+
+        fixture.mutate("write-1", "/tmp/first.rs");
+        let after_write = latest_mutation_time_at(&fixture.path()).expect("write timestamp");
+
+        fixture.observe(
+            "check-after-write",
+            "execute_command",
+            json!({"command": "cargo test"}),
+            "ok",
+        );
+        assert_eq!(
+            latest_mutation_time_at(&fixture.path()),
+            Some(after_write),
+            "command check observations must not advance the project write clock"
+        );
+
+        fixture.mutate("write-2", "/tmp/second.rs");
+        let after_second_write = latest_mutation_time_at(&fixture.path()).expect("write timestamp");
+        assert!(after_second_write >= after_write);
+    }
+
+    #[test]
+    fn latest_mutation_time_suppresses_claim_after_corrupt_record() {
+        let fixture = ObservationFixture::new();
+        fixture.mutate("write-1", "/tmp/first.rs");
+        assert!(latest_mutation_time_at(&fixture.path()).is_some());
+
+        let mut invalid_ts = make_entry(
+            Path::new("/tmp/second.rs"),
+            "write",
+            None,
+            Some("new"),
+            BeforeState::Absent,
+        );
+        invalid_ts.seq = 99;
+        invalid_ts.ts = "not-a-timestamp".to_string();
+        let mut line = serde_json::to_vec(&invalid_ts).unwrap();
+        line.push(b'\n');
+        external_append(&fixture.path(), &line);
+        assert_eq!(
+            latest_mutation_time_at(&fixture.path()),
+            None,
+            "an invalid mutation timestamp must not fall back to an older valid one"
+        );
+
+        let mut missing_ts = make_entry(
+            Path::new("/tmp/third.rs"),
+            "write",
+            None,
+            Some("new"),
+            BeforeState::Absent,
+        );
+        missing_ts.seq = 100;
+        let mut value = serde_json::to_value(&missing_ts).unwrap();
+        value.as_object_mut().unwrap().remove("ts");
+        let mut line = serde_json::to_vec(&value).unwrap();
+        line.push(b'\n');
+        external_append(&fixture.path(), &line);
+        assert_eq!(
+            latest_mutation_time_at(&fixture.path()),
+            None,
+            "a malformed mutation record must not restore a stale claim"
+        );
+
+        fixture.mutate("write-3", "/tmp/fourth.rs");
+        assert_eq!(latest_mutation_time_at(&fixture.path()), None);
+    }
+
+    #[test]
+    fn latest_mutation_time_ignores_blank_lines() {
+        let fixture = ObservationFixture::new();
+        fixture.mutate("write-1", "/tmp/first.rs");
+        let first = latest_mutation_time_at(&fixture.path()).expect("write timestamp");
+
+        external_append(&fixture.path(), b"\n");
+        external_append(&fixture.path(), b"   \n");
+        assert_eq!(latest_mutation_time_at(&fixture.path()), Some(first));
+
+        fixture.mutate("write-2", "/tmp/second.rs");
+        assert!(latest_mutation_time_at(&fixture.path()).expect("write timestamp") >= first);
     }
 
     fn external_append(path: &Path, bytes: &[u8]) {

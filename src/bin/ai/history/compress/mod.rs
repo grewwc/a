@@ -141,16 +141,16 @@ pub(in crate::ai) fn is_context_checkpoint_marker(m: &Message) -> bool {
         || content.starts_with(QUERY_MEMORY_INDEX_PREFIX)
 }
 
-fn context_checkpoint_path(message: &Message) -> Option<&str> {
+/// Path portion of a `[context_checkpoint path=...] summary` marker.
+///
+/// The marker format does not escape paths. If the path or summary contains
+/// more than one delimiter-like sequence, return `None`: retaining both
+/// markers is safer than deduplicating distinct durable checkpoints under an
+/// ambiguous key, and callers must not display a truncated path as the
+/// checkpoint identity.
+pub(in crate::ai) fn context_checkpoint_marker_path(marker: &str) -> Option<&str> {
     const PREFIX: &str = "[context_checkpoint path=";
-    if message.role != ROLE_INTERNAL_NOTE {
-        return None;
-    }
-    let rest = message
-        .content
-        .as_str()?
-        .trim_start()
-        .strip_prefix(PREFIX)?;
+    let rest = marker.trim_start().strip_prefix(PREFIX)?;
     let mut possible_ends = rest.match_indices(']').filter_map(|(end, _)| {
         rest[end + 1..]
             .chars()
@@ -159,14 +159,18 @@ fn context_checkpoint_path(message: &Message) -> Option<&str> {
             .then_some(end)
     });
     let end = possible_ends.next()?;
-    // The marker format does not escape paths. If the path or summary contains
-    // another delimiter-like sequence, retaining both markers is safer than
-    // deduplicating distinct durable checkpoints under an ambiguous key.
     if possible_ends.next().is_some() {
         return None;
     }
     let path = rest[..end].trim();
     (!path.is_empty()).then_some(path)
+}
+
+fn context_checkpoint_path(message: &Message) -> Option<&str> {
+    if message.role != ROLE_INTERNAL_NOTE {
+        return None;
+    }
+    context_checkpoint_marker_path(message.content.as_str()?)
 }
 
 /// Keep only the newest marker for each mutable checkpoint path in a request projection.
