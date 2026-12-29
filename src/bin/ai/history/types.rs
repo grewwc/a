@@ -673,6 +673,23 @@ pub(in crate::ai) struct StoredMessage {
     /// The UTF-16 offsets of the previews in the exact stored reply text.
     pub(in crate::ai) proxy_activity_offsets: Option<Vec<usize>>,
     pub(in crate::ai) proxy_input_message_id: Option<i64>,
+    pub(in crate::ai) proxy_phases: Vec<ProxyPhaseSpan>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProxyMessagePhase {
+    Commentary,
+    PartialAnswer,
+    FinalAnswer,
+}
+
+/// A phase over a half-open UTF-16 range in the canonical reply text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(in crate::ai) struct ProxyPhaseSpan {
+    pub(in crate::ai) start: usize,
+    pub(in crate::ai) end: usize,
+    pub(in crate::ai) phase: ProxyMessagePhase,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -680,6 +697,7 @@ pub(in crate::ai) struct ProxyReplyMetadata<'a> {
     pub(in crate::ai) activity: &'a [String],
     pub(in crate::ai) activity_offsets: Option<&'a [usize]>,
     pub(in crate::ai) input_message_id: Option<i64>,
+    pub(in crate::ai) phases: &'a [ProxyPhaseSpan],
 }
 
 /// A queued delivery that might already have reached an external turn.
@@ -691,6 +709,14 @@ pub(in crate::ai) struct ProxyDeliveryAttempt {
     pub(in crate::ai) turn_id: Option<String>,
     pub(in crate::ai) delivery_id: String,
     pub(in crate::ai) submission_id: Option<String>,
+}
+
+#[cfg(any(feature = "serve", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::ai) enum ProxySideNoteResolution {
+    Delivered,
+    Discarded,
 }
 
 /// Replace the payload of inline `data:` image URLs inside a message content

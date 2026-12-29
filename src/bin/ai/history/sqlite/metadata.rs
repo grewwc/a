@@ -274,18 +274,35 @@ fn read_serve_proxy(conn: &Connection) -> io::Result<Option<SessionServeProxy>> 
         .transpose()
 }
 
-pub(super) fn invalidate_serve_proxy_thread(
-    tx: &Transaction<'_>,
-    keep_mode: bool,
-) -> io::Result<()> {
+fn clear_serve_proxy_binding(tx: &Transaction<'_>, keep_mode: bool) -> io::Result<()> {
     let sql = if keep_mode {
         "UPDATE meta SET value = json_remove(value, '$.thread_id', '$.thread_sandbox') WHERE key=?1"
     } else {
         "DELETE FROM meta WHERE key=?1"
     };
     tx.execute(sql, [SESSION_SERVE_PROXY_META_KEY])
-        .map_err(io::Error::other)?;
-    discard_proxy_delivery(tx)
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
+
+pub(super) fn invalidate_serve_proxy_thread(
+    tx: &Transaction<'_>,
+    keep_mode: bool,
+) -> io::Result<()> {
+    clear_serve_proxy_binding(tx, keep_mode)?;
+    discard_proxy_delivery(tx, false)
+}
+
+pub(in crate::ai) fn clear_missing_serve_proxy_thread(path: &Path) -> io::Result<()> {
+    with_session_state_lock(path, || {
+        let mut conn = open_history_db(path)?;
+        init_history_schema(&conn)?;
+        let tx = conn.transaction().map_err(io::Error::other)?;
+        clear_serve_proxy_binding(&tx, true)?;
+        // A missing thread leaves receipt-based admission unresolved.
+        discard_proxy_delivery(&tx, true)?;
+        tx.commit().map_err(io::Error::other)
+    })
 }
 
 pub(in crate::ai) fn write_session_serve_proxy_sqlite(
@@ -302,7 +319,7 @@ pub(in crate::ai) fn write_session_serve_proxy_sqlite(
         let tx = conn.transaction().map_err(io::Error::other)?;
         if let Some(value) = value {
             if proxy.is_some_and(|proxy| proxy.thread_id.is_none()) {
-                discard_proxy_delivery(&tx)?;
+                discard_proxy_delivery(&tx, false)?;
             }
             tx.execute(
                 "INSERT OR REPLACE INTO meta (key, value, created_at) VALUES (?1, ?2, unixepoch())",

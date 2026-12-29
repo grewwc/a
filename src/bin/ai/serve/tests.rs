@@ -176,7 +176,10 @@ async fn session_title_notification_requires_a_successful_write() {
     assert!(receiver.try_recv().is_err());
 
     super::turn::publish_session_title_result(&events, "written", true);
-    assert_eq!(receiver.recv().await.unwrap(), "written");
+    assert_eq!(
+        receiver.recv().await.unwrap(),
+        SessionMetadataEvent::Title("written".to_owned())
+    );
     assert!(receiver.try_recv().is_err());
 }
 
@@ -2575,7 +2578,7 @@ fn session_activity_daemon_and_driver_resolve_the_same_persona_lock_root() {
         history
     );
     let mut cmd = std::process::Command::new("a");
-    apply_session_history_env(&mut cmd, &state.history_file);
+    apply_turn_storage_env(&mut cmd, &state.history_file);
     let forwarded = cmd
         .get_envs()
         .find_map(|(key, value)| {
@@ -2619,8 +2622,17 @@ fn session_activity_relative_history_root_stays_fixed_across_child_cwds() {
         );
         let mut cmd = std::process::Command::new("a");
         cmd.current_dir(&child_cwd);
-        apply_session_history_env(&mut cmd, &resolved);
+        apply_turn_storage_env(&mut cmd, &resolved);
         assert_eq!(cmd.get_current_dir(), Some(child_cwd.as_path()));
+        let usage_db = cmd
+            .get_envs()
+            .find_map(|(key, value)| {
+                (key == crate::ai::tools::storage::token_usage_store::SERVE_DB_ENV)
+                    .then(|| value.map(PathBuf::from))
+                    .flatten()
+            })
+            .expect("forwarded usage database");
+        assert!(usage_db.is_absolute());
         let forwarded = cmd
             .get_envs()
             .find_map(|(key, value)| {
@@ -3154,6 +3166,244 @@ async fn side_note_list_reports_pending_queue() {
     assert_eq!(v["notes"].as_array().expect("notes array").len(), 0);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn side_note_resolution_conflicts_when_session_is_deleted_after_read_only_open() {
+    use crate::ai::history::{ProxyDeliveryAttempt, begin_proxy_delivery_attempt};
+    use crate::ai::test_support::PROXY_RESOLUTION_AFTER_DB_OPEN;
+
+    let state = lifecycle_test_state();
+    let store = SessionStore::new(&state.history_file);
+    let id = "proxy-resolution-deleted";
+    let history = store.session_history_file(id);
+    let assets = store.session_assets_dir(id);
+    let queue = push_web_side_note(&history, "Unconfirmed").unwrap();
+    let delivery = list_pending_web_side_notes(&history).unwrap()[0]
+        .delivery_id
+        .clone()
+        .unwrap();
+    begin_proxy_delivery_attempt(
+        &history,
+        &ProxyDeliveryAttempt {
+            backend: "traecli".to_owned(),
+            thread_id: "thread".to_owned(),
+            turn_id: Some("turn".to_owned()),
+            delivery_id: delivery.clone(),
+            submission_id: Some("admission".to_owned()),
+        },
+    )
+    .unwrap();
+
+    let root = state.history_file.parent().unwrap().to_path_buf();
+    let app = Router::new()
+        .route(
+            "/sessions/{id}/side-notes/{delivery_id}/resolve",
+            post(post_side_note_resolution),
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    PROXY_RESOLUTION_AFTER_DB_OPEN.set(Some(Box::new(move || {
+        assert!(store.delete_session(id).unwrap());
+    })));
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/sessions/{id}/side-notes/{delivery}/resolve"))
+        .json(&serde_json::json!({"resolution": "delivered"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(PROXY_RESOLUTION_AFTER_DB_OPEN.take().is_none());
+    server.abort();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(!history.exists());
+    assert!(!assets.exists());
+    assert!(!queue.exists());
+    for sidecar in ["wal", "shm", "journal"] {
+        assert!(!history.with_extension(format!("sqlite-{sidecar}")).exists());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn side_note_resolution_requires_the_idle_matching_attempt_and_refreshes_clients() {
+    use crate::ai::history::{
+        ProxyDeliveryAttempt, ProxyReplyMetadata, append_proxy_input, append_proxy_reply,
+        begin_proxy_delivery_attempt, proxy_side_note_message_id,
+    };
+    use aios_kernel::flock::SessionWorkLease;
+    use futures_util::StreamExt;
+
+    let state = lifecycle_test_state();
+    let store = SessionStore::new(&state.history_file);
+    let id = "proxy-resolution";
+    let history = store.session_history_file(id);
+    let first_input = append_proxy_input(&history, "Start".into(), &[]).unwrap();
+    for text in ["Unconfirmed", "Still queued"] {
+        push_web_side_note(&history, text).unwrap();
+    }
+    let notes = list_pending_web_side_notes(&history).unwrap();
+    let delivery = notes[0].delivery_id.as_deref().unwrap();
+    begin_proxy_delivery_attempt(
+        &history,
+        &ProxyDeliveryAttempt {
+            backend: "traecli".to_owned(),
+            thread_id: "thread".to_owned(),
+            turn_id: Some("turn".to_owned()),
+            delivery_id: delivery.to_owned(),
+            submission_id: Some("admission".to_owned()),
+        },
+    )
+    .unwrap();
+    let reply = |input_id, text: &str| {
+        append_proxy_reply(
+            &history,
+            None,
+            text.into(),
+            ProxyReplyMetadata {
+                input_message_id: Some(input_id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store.read_message_watermark(id).unwrap()
+    };
+    let first_reply = reply(first_input, "Original reply");
+    let mut replay = super::history::ServeTurnMetadata::new(store.clone(), id.to_owned());
+    let later_input = append_proxy_input(&history, "Continue".into(), &[]).unwrap();
+    let later_reply = reply(later_input, "Later reply");
+    let later_frames = replay.proxy_transcript_events(None);
+    assert_eq!(later_frames.len(), 1);
+    assert_eq!(later_frames[0].kind, "replace");
+    let queue_json = || async {
+        let response = get_side_notes(State(state.clone()), HeaderMap::new(), Path(id.to_owned()))
+            .await
+            .into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let resolve = |delivery: &str, resolution| {
+        post_side_note_resolution(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path((id.to_owned(), delivery.to_owned())),
+            Json(SideNoteResolutionReq { resolution }),
+        )
+    };
+    let mut events = state.events.subscribe_session_metadata();
+    let work = SessionWorkLease::acquire(&history, id).unwrap();
+    assert_eq!(queue_json().await["notes"][0]["delivery_unconfirmed"], true);
+    assert!(queue_json().await["notes"][0]["delivery_resolvable"].is_null());
+    assert_eq!(
+        resolve(delivery, ProxySideNoteResolution::Delivered)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    drop(work);
+    assert_eq!(queue_json().await["notes"][0]["delivery_resolvable"], true);
+    assert_eq!(
+        resolve(
+            notes[1].delivery_id.as_deref().unwrap(),
+            ProxySideNoteResolution::Discarded
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(events.try_recv().is_err());
+
+    let mut sse = stream_session_metadata(State(state.clone()), HeaderMap::new())
+        .await
+        .into_response()
+        .into_body()
+        .into_data_stream();
+    assert_eq!(
+        resolve(delivery, ProxySideNoteResolution::Delivered)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), sse.next())
+        .await
+        .expect("metadata event deadline")
+        .expect("metadata event")
+        .expect("metadata bytes");
+    let event = std::str::from_utf8(&event).unwrap();
+    assert!(event.contains("event: side_note_resolved"), "{event}");
+    let data = event
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(data).unwrap(),
+        serde_json::json!({"session_id": id, "history_changed": true}),
+    );
+    let canonical_id = proxy_side_note_message_id(&history, delivery, "user")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resolve(delivery, ProxySideNoteResolution::Delivered)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        resolve(delivery, ProxySideNoteResolution::Discarded)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        proxy_side_note_message_id(&history, delivery, "user").unwrap(),
+        Some(canonical_id)
+    );
+    assert!(replay.proxy_transcript_events(None).is_empty());
+    let history_ids = [first_input, first_reply, canonical_id, later_input, later_reply];
+    for (limit, expected) in [
+        (None, &history_ids[..]),
+        (Some(3), &history_ids[2..]),
+    ] {
+        let response = read_history(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.to_owned()),
+            Query(HistoryQuery {
+                limit,
+                meta: Some("transcript".into()),
+                role: None,
+                count: None,
+                conclusion: None,
+                user_conclusion: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-history-total"], "5");
+        assert_eq!(response.headers()["x-history-user-input-count"], "2");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["message_id"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(rows[rows.len() - 3]["content"], "Unconfirmed");
+        assert_eq!(rows.last().unwrap()["proxy_input_message_id"], later_input);
+    }
+    let queue = queue_json().await;
+    assert_eq!(queue["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(queue["notes"][0]["content"], "Still queued");
+}
+
 #[tokio::test]
 async fn side_note_rejects_empty_text_and_bad_id() {
     use axum::{
@@ -3475,10 +3725,16 @@ async fn serve_proxy_pwd_responds_while_the_session_lock_is_held() {
 #[tokio::test]
 async fn serve_proxy_steer_status_and_replay_follow_the_canonical_commit() {
     use crate::ai::history::{
-        ProxyDeliveryAttempt, ProxyReplyMetadata, append_proxy_input, append_proxy_reply,
-        begin_proxy_delivery_attempt, commit_proxy_steer, proxy_side_note_delivery_message,
+        ProxyDeliveryAttempt, ProxyMessagePhase, ProxyPhaseSpan, ProxyReplyMetadata,
+        append_proxy_input, append_proxy_reply, begin_proxy_delivery_attempt, commit_proxy_steer,
+        proxy_side_note_delivery_message,
     };
-    use axum::{body::to_bytes, extract::{Path, State}, http::HeaderMap, response::IntoResponse};
+    use axum::{
+        body::to_bytes,
+        extract::{Path, State},
+        http::HeaderMap,
+        response::IntoResponse,
+    };
     use serde_json::{Value, json};
 
     let state = lifecycle_test_state();
@@ -3510,32 +3766,76 @@ async fn serve_proxy_steer_status_and_replay_follow_the_canonical_commit() {
     assert!(pending["notes"][1]["delivery_unconfirmed"].is_null());
 
     let activity = ["[codex] command: fixture".to_owned()];
+    let phases = [ProxyPhaseSpan {
+        start: 0,
+        end: 2,
+        phase: ProxyMessagePhase::Commentary,
+    }];
     let note_id = commit_proxy_steer(
-        &path, &attempt, Some(("🧭".into(), ProxyReplyMetadata {
-            activity: &activity,
-            activity_offsets: Some(&[2]),
-            input_message_id: Some(input_id),
-        })),
+        &path,
+        &attempt,
+        Some((
+            "🧭".into(),
+            ProxyReplyMetadata {
+                activity: &activity,
+                activity_offsets: Some(&[2]),
+                input_message_id: Some(input_id),
+                phases: &phases,
+            },
+        )),
         &proxy_side_note_delivery_message("Identical".into(), "user", &attempt.delivery_id),
-    ).unwrap();
+    )
+    .unwrap();
     let pending = queue().await;
     assert_eq!(pending["notes"].as_array().unwrap().len(), 1);
-    assert_eq!(pending["notes"][0]["delivery_id"], initial["notes"][1]["delivery_id"]);
+    assert_eq!(
+        pending["notes"][0]["delivery_id"],
+        initial["notes"][1]["delivery_id"]
+    );
     let committed = replay.proxy_transcript_events(Some(note_id));
-    assert_eq!(committed.iter().map(|event| event.kind.as_str()).collect::<Vec<_>>(),
-        ["replace", "proxy_side_note"]);
+    assert_eq!(
+        committed
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["replace", "proxy_side_note"]
+    );
     let first = serde_json::from_str::<Value>(&committed[0].data).unwrap();
     assert_eq!(first["proxy_activity_offsets"], json!([2]));
     assert_eq!(first["proxy_input_message_id"], input_id);
+    assert_eq!(first["proxy_phases"], json!(phases));
 
-    append_proxy_reply(&path, None, "After steer".into(), ProxyReplyMetadata {
-        input_message_id: Some(note_id), ..Default::default()
-    }).unwrap();
+    let phases = [ProxyPhaseSpan {
+        start: 0,
+        end: 11,
+        phase: ProxyMessagePhase::FinalAnswer,
+    }];
+    append_proxy_reply(
+        &path,
+        None,
+        "After steer".into(),
+        ProxyReplyMetadata {
+            input_message_id: Some(note_id),
+            phases: &phases,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let tail = replay.proxy_transcript_events(None);
     assert_eq!(tail.len(), 1);
     let after = serde_json::from_str::<Value>(&tail[0].data).unwrap();
     assert_eq!(after["proxy_input_message_id"], note_id);
     assert_eq!(after["text"], "After steer");
+    assert_eq!(after["proxy_phases"], json!(phases));
+    let row = store
+        .read_stored_messages(id, note_id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        super::history::serve_stored_history_message(&row).unwrap()["proxy_phases"],
+        json!(phases)
+    );
     assert!(replay.proxy_transcript_events(None).is_empty());
 }
 
@@ -3584,6 +3884,7 @@ fn history_proxy_command_only_recovery_sends_the_empty_original_replace() {
             activity: &activity,
             activity_offsets: Some(&[0]),
             input_message_id: Some(note_id),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -3617,9 +3918,10 @@ fn history_proxy_command_only_recovery_sends_the_empty_original_replace() {
 #[test]
 fn history_proxy_summary_recovery_replays_the_updated_prefix_and_note_before_the_new_input() {
     use crate::ai::history::{
-        ProxyDeliveryAttempt, ProxyReplyMetadata, append_proxy_input, append_proxy_reply,
-        begin_proxy_delivery_attempt, proxy_side_note_delivery_message, read_proxy_delivery_reply,
-        save_proxy_delivery_reply, settle_proxy_delivery_reply,
+        ProxyDeliveryAttempt, ProxyMessagePhase, ProxyPhaseSpan, ProxyReplyMetadata,
+        append_proxy_input, append_proxy_reply, begin_proxy_delivery_attempt,
+        proxy_side_note_delivery_message, read_proxy_delivery_reply, save_proxy_delivery_reply,
+        settle_proxy_delivery_reply,
     };
     use serde_json::{Value, json};
 
@@ -3647,12 +3949,20 @@ fn history_proxy_summary_recovery_replays_the_updated_prefix_and_note_before_the
 
     let note = proxy_side_note_delivery_message("Note".into(), "user", &attempt.delivery_id);
     let activity = ["[codex] command: printf after".to_owned()];
+    let phases = [ProxyPhaseSpan {
+        start: 0,
+        end: 7,
+        phase: ProxyMessagePhase::Commentary,
+    }];
     let note_id = settle_proxy_delivery_reply(
         &path,
         &attempt,
         saved.prefix_message_id,
         "Preview\n\nBefore admission",
-        original,
+        ProxyReplyMetadata {
+            phases: &phases,
+            ..original
+        },
         Some(&note),
         Some((
             "After steer 🚀",
@@ -3660,6 +3970,7 @@ fn history_proxy_summary_recovery_replays_the_updated_prefix_and_note_before_the
                 activity: &activity,
                 activity_offsets: Some(&[14]),
                 input_message_id: None,
+                ..Default::default()
             },
         )),
     )
@@ -3690,6 +4001,7 @@ fn history_proxy_summary_recovery_replays_the_updated_prefix_and_note_before_the
     assert_eq!(first["message_id"], saved.prefix_message_id);
     assert_eq!(first["proxy_input_message_id"], input_id);
     assert_eq!(first["text"], "Preview\n\nBefore admission");
+    assert_eq!(first["proxy_phases"], json!(phases));
     assert_eq!(first["proxy_before_input"], true);
     assert_eq!(payload(&recovered[1])["message_id"], note_id);
     assert_eq!(payload(&recovered[1])["proxy_before_input"], true);
@@ -3775,6 +4087,7 @@ async fn serve_proxy_transcript_replays_with_and_without_fifo_and_stays_out_of_n
             activity: &activity,
             activity_offsets: Some(&offsets),
             input_message_id: Some(input_id),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -3786,6 +4099,7 @@ async fn serve_proxy_transcript_replays_with_and_without_fifo_and_stays_out_of_n
             activity: &note_activity,
             activity_offsets: Some(&note_offsets),
             input_message_id: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -4022,6 +4336,7 @@ fn serve_proxy_large_activity_keeps_the_commit_with_done_in_replay() {
                 activity: &activity,
                 activity_offsets: Some(&offsets),
                 input_message_id: Some(input_id),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4049,6 +4364,102 @@ fn serve_proxy_large_activity_keeps_the_commit_with_done_in_replay() {
         assert_eq!(rows[0].proxy_activity, activity);
         assert_eq!(rows[0].proxy_activity_offsets, Some(offsets));
     }
+    std::fs::remove_dir_all(state.history_file.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn serve_proxy_long_command_round_trips_live_frames_replay_and_history() {
+    use crate::ai::background::{ServeLiveKind, serve_json_frames};
+    use crate::ai::history::{ProxyReplyMetadata, append_proxy_input, append_proxy_reply};
+
+    let command = format!(
+        "/usr/bin/zsh -lc 'printf \"%s\\n\" \"quoted 'single' 中文 🧭\" && cargo test --bin a -- --nocapture'\n# trailing 🚀 {}",
+        "长参数🙂".repeat(12_000),
+    );
+    assert!(command.len() > 128 * 1024);
+    let activity = format!("[codex] command: {command}");
+    let payload = serde_json::json!({
+        "text": activity,
+        "proxy_input_message_id": 17,
+        "proxy_activity_index": 0,
+    })
+    .to_string();
+
+    let frames = serve_json_frames(ServeLiveKind::ProxyActivity, &payload);
+    assert!(frames.len() > 1);
+    assert!(
+        frames
+            .iter()
+            .all(|(_, text)| text.len() <= background::MAX_SERVE_FRAME_BYTES)
+    );
+    let wire = frames
+        .iter()
+        .flat_map(|(kind, payload)| test_frame(*kind, payload.as_bytes()))
+        .collect::<Vec<_>>();
+    let mut decoder = ServeFrameDecoder::default();
+    let events = wire
+        .chunks(83)
+        .flat_map(|chunk| decoder.push(chunk))
+        .collect::<Vec<_>>();
+    assert_eq!(events, vec![ServeLiveEvent::ProxyActivity(payload.clone())]);
+    assert!(decoder.finish().is_empty());
+
+    let sse = live_event(ServeLiveEvent::ProxyActivity(payload)).unwrap();
+    assert_eq!(sse.kind, "command_output");
+    let value: serde_json::Value = serde_json::from_str(&sse.data).unwrap();
+    assert_eq!(value["text"].as_str(), Some(activity.as_str()));
+    assert_eq!(value["proxy_input_message_id"], 17);
+    assert_eq!(value["proxy_activity_index"], 0);
+
+    let log = SessionEventLog::default();
+    log.publish(&sse.kind, &sse.data);
+    let (records, _) = log.since(0);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].data, sse.data);
+
+    let state = lifecycle_test_state();
+    let store = SessionStore::new(&state.history_file);
+    seed_rewind_session(&state, "long-command", &["user", "assistant"]);
+    let path = store.session_history_file("long-command");
+    let mut metadata = super::history::ServeTurnMetadata::new(store.clone(), "long-command".into());
+    let input_id = append_proxy_input(&path, "question".into(), &[]).unwrap();
+    let activity_list = vec![activity.clone()];
+    let offsets = vec![0usize];
+    append_proxy_reply(
+        &path,
+        None,
+        "Done".into(),
+        ProxyReplyMetadata {
+            activity: &activity_list,
+            activity_offsets: Some(&offsets),
+            input_message_id: Some(input_id),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let rows = store
+        .read_stored_messages("long-command", input_id)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].proxy_activity, activity_list);
+    assert_eq!(rows[0].proxy_activity_offsets, Some(offsets.clone()));
+    let history = super::history::serve_stored_history_message(&rows[0]).unwrap();
+    assert_eq!(history["proxy_activity"], serde_json::json!(activity_list));
+
+    let replay = metadata.proxy_transcript_events(None);
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].kind, "replace");
+    let replay_payload: serde_json::Value = serde_json::from_str(&replay[0].data).unwrap();
+    assert_eq!(
+        replay_payload["proxy_activity"],
+        serde_json::json!(activity_list)
+    );
+    assert_eq!(
+        replay_payload["proxy_activity_offsets"],
+        serde_json::json!(offsets)
+    );
+    assert!(replay_payload.get("proxy_activity_in_history").is_none());
     std::fs::remove_dir_all(state.history_file.parent().unwrap()).unwrap();
 }
 
@@ -6576,6 +6987,7 @@ fn live_done_timestamps_match_persisted_final_answer_and_replay() {
         created_at: None,
         proxy_activity: Vec::new(),
         proxy_activity_offsets: None,
+        proxy_phases: Vec::new(),
         proxy_input_message_id: None,
     };
     assert!(
@@ -7294,6 +7706,12 @@ async fn today_usage_reports_local_day_totals() {
         assert!(usage[key].as_u64().is_some(), "missing numeric {key}");
     }
     assert!(usage["incomplete"].as_bool().is_some());
+    if let Ok(expected) = std::env::var("A_TEST_EXPECTED_TODAY_USAGE") {
+        assert_eq!(
+            format!("{}:{}", usage["calls"], usage["total_tokens"]),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -9052,6 +9470,7 @@ fn reply_reference_serve_identity_survives_missing_timestamp_and_requires_commit
         created_at: None,
         proxy_activity: Vec::new(),
         proxy_activity_offsets: None,
+        proxy_phases: Vec::new(),
         proxy_input_message_id: None,
     };
     let messages = vec![
@@ -9091,6 +9510,7 @@ fn serve_history_strips_image_digest_blocks_from_assistant_content() {
         created_at: None,
         proxy_activity: Vec::new(),
         proxy_activity_offsets: None,
+        proxy_phases: Vec::new(),
         proxy_input_message_id: None,
     };
     let digest = "<<<IMAGE_DIGEST>>>\nDark-theme Changes modal\n<<<END_IMAGE_DIGEST>>>";
@@ -9125,6 +9545,7 @@ fn serve_history_strips_bare_context_checkpoint_blocks() {
         created_at: None,
         proxy_activity: Vec::new(),
         proxy_activity_offsets: None,
+        proxy_phases: Vec::new(),
         proxy_input_message_id: None,
     };
     let checkpoint =

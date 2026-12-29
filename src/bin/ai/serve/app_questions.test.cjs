@@ -139,6 +139,7 @@ function harness({ messages, phone = true, requestHook } = {}) {
   vm.runInContext(between("// BEGIN history retry", "const HISTORY_RETRY_DELAYS_MS"), context);
   vm.runInContext(between("async function loadHistory(", "// Scrolling to the top of the transcript"), context);
   vm.runInContext(between("function attachUserRewind(", "function findUserHistoryIndex("), context);
+  vm.runInContext(between("function handleSessionMetadataEvent(", "function stopSessionMetadataStream("), context);
   context.addMsgMd = (text, parent) => context.addMsg("assistant", text, "asst md", parent);
   const links = () => elements.questionlist.children.filter((child) => child.classList.contains("question-link"));
   return { context, document, elements, links, requests, notes, failures, scrolls, focuses, follows,
@@ -414,6 +415,47 @@ for (const phone of [true, false]) test((phone ? "phone" : "desktop") + " a side
   assert.equal(h.scrolls[0].node.dataset.sideNote, "true");
   assert.equal(h.scrolls[0].node.dataset.historyIndex, "0");
   assert.deepEqual(h.failures, []);
+});
+
+for (const phone of [true, false]) test(`Delivered SSE preserves the expanded transcript in canonical order (phone=${phone})`, async () => {
+  const unmounted = phone ? 100 : 0;
+  const messages = Array.from({ length: unmounted + 902 }, (_, i) => ({
+    ...(i % 2 ? { role: "assistant", content: "Reply " + i } : user("Question " + i)),
+    message_id: 2 * i + 1,
+  }));
+  const noteIndex = unmounted + 2;
+  const delivered = { ...user("delivered guidance"), message_id: 2 * noteIndex, proxy_side_note_from: "user" };
+  const updated = [...messages.slice(0, noteIndex), delivered, ...messages.slice(noteIndex)];
+  const h = harness({ phone, messages });
+  await h.context.loadHistory({ messages: messages.slice(unmounted), histTotal: messages.length });
+  assert.equal(h.context.historyKeys.length, 902);
+  const assertTranscript = (h, firstIndex) => {
+    const root = h.elements.msgs;
+    assert.equal(h.context.historyKeys.length, updated.length - firstIndex);
+    assert.deepEqual(Array.from(root._histSnapshot, (m) => m.message_id), updated.slice(firstIndex).map((m) => m.message_id));
+    const notes = root.querySelectorAll(".msg.side-note");
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].dataset.historyIndex, String(noteIndex));
+    assert.equal(notes[0].dataset.messageId, String(delivered.message_id));
+    assert.equal(notes[0].dataset.question, delivered.content);
+    assert.deepEqual(h.failures, []);
+  };
+  h.setMessages(updated);
+  let refresh;
+  const loadHistory = h.context.loadHistory;
+  h.context.loadHistory = (...args) => { refresh = loadHistory(...args); return refresh; };
+  h.context.refreshSideNotes = () => {};
+  const event = JSON.stringify({ session_id: "session-a", history_changed: true });
+  h.context.handleSessionMetadataEvent("side_note_resolved", event);
+  await refresh;
+  assertTranscript(h, unmounted);
+  h.context.handleSessionMetadataEvent("side_note_resolved", event);
+  await refresh;
+  assertTranscript(h, unmounted);
+
+  const reloaded = harness({ phone, messages: updated });
+  await reloaded.context.loadHistory({ showAll: true });
+  assertTranscript(reloaded, 0);
 });
 
 test("side-note parsing tolerates a leading runtime reminder block", async () => {

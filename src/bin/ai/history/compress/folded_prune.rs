@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::ai::history::session_snapshot::SOURCE_PREFIX;
 use crate::ai::history::types::{FOLDED_TOOL_ORIGIN, Message, ROLE_INTERNAL_NOTE};
 use crate::ai::tools::registry::common::{
-    ToolPrunePolicy, is_registered_tool_name, tool_history_policy,
+    ToolPrunePolicy, is_known_tool_name, tool_history_policy,
 };
 use crate::ai::types::ToolCall;
 
@@ -42,7 +42,7 @@ pub(super) struct FoldProvenance {
 /// Unknown tools (including unsupported wrappers) fail closed. A wrapper can
 /// only be enabled once its complete descendant policy is explicitly supported.
 pub(super) fn tool_allows_explicit_prune(name: &str) -> bool {
-    is_registered_tool_name(name) && tool_history_policy(name).allows_prune()
+    is_known_tool_name(name) && tool_history_policy(name).allows_prune()
 }
 
 /// Whether this tool's result may be explicitly offloaded *now*, given the
@@ -56,7 +56,7 @@ pub(super) fn tool_allows_explicit_prune_now(
     content: &str,
     authorization: &super::PruneAuthorization,
 ) -> bool {
-    if !is_registered_tool_name(name) {
+    if !is_known_tool_name(name) {
         return false;
     }
     match tool_history_policy(name).prune_policy() {
@@ -68,7 +68,7 @@ pub(super) fn tool_allows_explicit_prune_now(
 
 /// Whether this tool's prune policy defers to session authorization.
 pub(super) fn tool_prune_is_conditional(name: &str) -> bool {
-    is_registered_tool_name(name)
+    is_known_tool_name(name)
         && matches!(
             tool_history_policy(name).prune_policy(),
             ToolPrunePolicy::AfterIntegration
@@ -78,7 +78,7 @@ pub(super) fn tool_prune_is_conditional(name: &str) -> bool {
 /// Retention predicate for an already-offloaded stub; see
 /// [`crate::ai::tools::registry::common::ToolHistoryPolicy::retains_stub_mark`].
 pub(super) fn tool_retains_stub_mark(name: &str) -> bool {
-    is_registered_tool_name(name) && tool_history_policy(name).retains_stub_mark()
+    is_known_tool_name(name) && tool_history_policy(name).retains_stub_mark()
 }
 
 fn source_calls(calls: &[ToolCall], results: &FxHashMap<&str, &str>) -> Option<Vec<SourceCall>> {

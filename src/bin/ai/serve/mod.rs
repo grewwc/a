@@ -40,7 +40,9 @@ use crate::ai::tools::task_tools::BackendId;
 use crate::commonw::configw;
 
 #[cfg(feature = "serve")]
-use super::driver::side_note::{list_pending_web_side_notes, push_web_side_note};
+use super::driver::side_note::{
+    list_pending_web_side_notes, push_web_side_note, resolve_web_proxy_side_note,
+};
 #[cfg(feature = "serve")]
 use super::driver::turn_runtime::{
     SERVE_TITLE_SEED_ENV, SERVE_TITLE_SESSION_ENV, SessionTitleSeed,
@@ -51,8 +53,9 @@ use super::{
     agents,
     config_schema::AiConfig,
     history::{
-        SessionServeConfig, SessionStore, SessionTitleOrigin, invalidate_context_history_cache_for,
-        is_runtime_synthetic_user_message, read_proxy_delivery_attempt, redact_inline_image_data, truncate_history_messages,
+        ProxySideNoteResolution, SessionServeConfig, SessionStore, SessionTitleOrigin,
+        invalidate_context_history_cache_for, is_runtime_synthetic_user_message,
+        read_proxy_delivery_attempt, redact_inline_image_data, truncate_history_messages,
         write_stale_patch_targets_sqlite,
     },
     model_names, models,
@@ -159,8 +162,10 @@ fn apply_title_seed_env(
 }
 
 #[cfg(feature = "serve")]
-fn apply_session_history_env(cmd: &mut std::process::Command, history_file: &std::path::Path) {
-    cmd.env(super::persona::SERVE_SESSION_HISTORY_ENV, history_file);
+fn apply_turn_storage_env(cmd: &mut std::process::Command, history_file: &std::path::Path) {
+    use super::tools::storage::token_usage_store;
+    cmd.env(super::persona::SERVE_SESSION_HISTORY_ENV, history_file)
+        .env(token_usage_store::SERVE_DB_ENV, token_usage_store::store_path());
 }
 
 #[cfg(feature = "serve")]
@@ -248,7 +253,7 @@ fn run_one_shot_turn(
     // pipe, so the client's width travels through the environment.
     apply_term_cols_env(&mut cmd, term_cols);
     apply_title_seed_env(&mut cmd, session_id, title_seed);
-    apply_session_history_env(&mut cmd, history_file);
+    apply_turn_storage_env(&mut cmd, history_file);
     let out = cmd
         // The turn runs in the session's virtual cwd, so relative paths in
         // every tool resolve per session rather than against the daemon's.
@@ -498,17 +503,28 @@ async fn get_side_notes(
         if notes.is_empty() {
             return Ok(Vec::new());
         }
-        let attempt = read_proxy_delivery_attempt(&session_file).map_err(|error| error.to_string())?;
-        Ok(notes.into_iter().map(|note| {
-            let unconfirmed = attempt.as_ref().is_some_and(|attempt| {
-                note.delivery_id.as_deref() == Some(&attempt.delivery_id)
-            });
-            let mut value = serde_json::json!(note);
-            if unconfirmed {
-                value["delivery_unconfirmed"] = serde_json::json!(true);
-            }
-            value
-        }).collect::<Vec<_>>())
+        let attempt =
+            read_proxy_delivery_attempt(&session_file).map_err(|error| error.to_string())?;
+        let can_resolve = attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.submission_id.is_some())
+            && session_activity(&state, &store, &id) == SessionActivity::Idle;
+        Ok(notes
+            .into_iter()
+            .map(|note| {
+                let unconfirmed = attempt.as_ref().is_some_and(|attempt| {
+                    note.delivery_id.as_deref() == Some(&attempt.delivery_id)
+                });
+                let mut value = serde_json::json!(note);
+                if unconfirmed {
+                    value["delivery_unconfirmed"] = serde_json::json!(true);
+                    if can_resolve {
+                        value["delivery_resolvable"] = serde_json::json!(true);
+                    }
+                }
+                value
+            })
+            .collect::<Vec<_>>())
     });
     match notes {
         Ok(notes) => (
@@ -519,6 +535,75 @@ async fn get_side_notes(
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(feature = "serve")]
+#[derive(Deserialize)]
+struct SideNoteResolutionReq {
+    resolution: ProxySideNoteResolution,
+}
+
+/// Resolve one ambiguous proxy submission after its child has released the session.
+#[cfg(feature = "serve")]
+async fn post_side_note_resolution(
+    State(state): State<ServeState>,
+    headers: HeaderMap,
+    Path((id, delivery_id)): Path<(String, String)>,
+    Json(req): Json<SideNoteResolutionReq>,
+) -> Response {
+    use aios_kernel::flock::{SessionWorkLease, TurnLease};
+    use std::io::ErrorKind;
+
+    if let Err(error) = check_auth(&state, &headers) {
+        return error.into_response();
+    }
+    if SessionStore::validate_session_id(&id).is_err() {
+        return bad_request(format!("invalid session id: {id}")).into_response();
+    }
+    let Ok(delivery_id) = uuid::Uuid::parse_str(&delivery_id) else {
+        return bad_request("invalid side-note delivery id".to_owned()).into_response();
+    };
+    let delivery_id = delivery_id.to_string();
+    let lock = session_lock(&state, &id).await;
+    let Ok(_guard) = lock.try_lock() else {
+        return conflict(format!("session '{id}' has an active turn")).into_response();
+    };
+    if let Some(response) = adopted_turn_conflict(&state, &id) {
+        return response;
+    }
+    let session_file = SessionStore::new(&state.history_file).session_history_file(&id);
+    if !session_file.exists() {
+        return conflict("side note is no longer awaiting manual delivery confirmation".to_owned())
+            .into_response();
+    }
+    let result = (|| {
+        let _work = SessionWorkLease::acquire_retrying(&session_file, &id)?;
+        let _turn = TurnLease::acquire_for_history(&session_file, &id)?;
+        resolve_web_proxy_side_note(&session_file, &delivery_id, req.resolution)
+    })();
+    match result {
+        Ok(()) => {
+            state.events.publish_side_note_resolved(
+                &id,
+                req.resolution == ProxySideNoteResolution::Delivered,
+            );
+            Json(serde_json::json!({"delivery_id": delivery_id, "resolution": req.resolution}))
+                .into_response()
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::WouldBlock | ErrorKind::NotFound | ErrorKind::AlreadyExists
+            ) =>
+        {
+            conflict(error.to_string()).into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": error.to_string()})),
         )
             .into_response(),
     }
@@ -835,7 +920,7 @@ fn stream_child_turn(
     let mut cmd = std::process::Command::new(&exe);
     push_turn_args(&mut cmd, &session_id, &prompt, &overrides);
     apply_title_seed_env(&mut cmd, &session_id, &title_seed);
-    apply_session_history_env(&mut cmd, &history_file);
+    apply_turn_storage_env(&mut cmd, &history_file);
     // Run in the session's virtual cwd (see `serve/session_cwd.rs`), so
     // tools, MCP children and the prompt all see that session's directory.
     cmd.current_dir(&session_cwd);
@@ -1196,7 +1281,7 @@ pub(super) enum ServeLiveEvent {
     RequestError(String),
     /// Display-only text emitted by an explicitly handled local command.
     CommandOutput(String),
-    /// A proxy activity preview carrying its input ID and step index.
+    /// A proxy activity row carrying its input ID and step index.
     ProxyActivity(String),
     /// Canonical row marking a new proxy side-note round.
     ProxySideNote(i64),
@@ -1251,6 +1336,7 @@ enum ServeJsonKind {
     SubagentProgress,
     RequestError,
     CommandOutput,
+    ProxyActivity,
 }
 
 #[cfg(feature = "serve")]
@@ -1352,6 +1438,7 @@ impl ServeFrameDecoder {
             ServeJsonKind::SubagentProgress => ServeLiveEvent::SubagentProgress(pending.text),
             ServeJsonKind::RequestError => ServeLiveEvent::RequestError(pending.text),
             ServeJsonKind::CommandOutput => ServeLiveEvent::CommandOutput(pending.text),
+            ServeJsonKind::ProxyActivity => ServeLiveEvent::ProxyActivity(pending.text),
         })
     }
 
@@ -1375,6 +1462,7 @@ impl ServeFrameDecoder {
             "subagent_progress" => ServeJsonKind::SubagentProgress,
             "request_error" => ServeJsonKind::RequestError,
             "command_output" => ServeJsonKind::CommandOutput,
+            "proxy_activity" => ServeJsonKind::ProxyActivity,
             _ => return,
         };
         self.pending_json = Some(PendingServeJson {
@@ -2629,6 +2717,10 @@ pub(in crate::ai) async fn run_serve(
             get(get_side_notes)
                 .post(post_side_note)
                 .layer(DefaultBodyLimit::max(MAX_TURN_REQUEST_BYTES)),
+        )
+        .route(
+            "/sessions/{id}/side-notes/{delivery_id}/resolve",
+            post(post_side_note_resolution),
         )
         .route("/sessions/{id}/file", get(get_session_file))
         .route(

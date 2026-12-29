@@ -239,7 +239,12 @@ async fn exercise_same_turn(backend: BackendId, scenario: &str) {
                 assert_eq!(message, "fixture transient error");
                 retried = will_retry;
             }
-            MessageCompleted { item_id, text } => {
+            MessageCompleted {
+                item_id,
+                text,
+                phase,
+            } => {
+                assert!(phase.is_none());
                 assert_eq!(item_id, "agent");
                 reply = Some(text);
             }

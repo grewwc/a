@@ -40,6 +40,19 @@ mod tool_groups;
 mod tool_overflow;
 
 pub(in crate::ai) use prune_authorization::PruneAuthorization;
+
+/// Whether a raw tool result may be offloaded immediately at insertion time.
+///
+/// Reuses the explicit-prune authorization: unregistered tools, `Never`
+/// tools, and `AfterIntegration` results that still reference an
+/// un-integrated task keep their text verbatim for the round that produced it.
+pub(in crate::ai) fn tool_result_allows_immediate_offload(
+    tool_name: &str,
+    content: &str,
+    authorization: &PruneAuthorization,
+) -> bool {
+    folded_prune::tool_allows_explicit_prune_now(tool_name, content, authorization)
+}
 use recent_dialogue::RecentDialogue;
 use text_utils::{keep_ends_by_chars, truncate_head_tail_marked};
 #[cfg(test)]

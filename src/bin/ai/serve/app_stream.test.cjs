@@ -1532,9 +1532,10 @@ for (const replay of [false, true]) {
     const h = replay ? replayHarness({ phone }) : streamHarness({ phone });
     const box = replay ? h.view.box : h.box;
     h.context.setMessageTimestamp ??= () => {};
-    const command = "/usr/bin/zsh -lc 'cargo test --bin a token_usage_test_store_is_in_memory -- --nocapture'";
-    const preview = command.slice(0, 80) + "...";
-    const steps = ["[codex] command: " + preview, "[codex] Failed — command: " + preview];
+    const command = "/usr/bin/zsh -lc 'printf \"%s\\n\" \"quoted 'single' 中文 🧭 <b>literal</b>\" && cargo test --bin a -- --nocapture'\n# trailing 🚀 "
+      + "长参数🙂".repeat(1000);
+    assert.ok(command.length > 4000, "the fixture command exceeds one SSE frame");
+    const steps = ["[codex] command: " + command, "[codex] Failed — command: " + command];
     const inputId = 17;
     for (const [index, text] of steps.entries()) {
       h.emit("command_output", { text, proxy_input_message_id: inputId, proxy_activity_index: index });
@@ -1897,6 +1898,85 @@ function proxySideNoteHarness(replay, phone) {
     return bubble;
   };
   return h;
+}
+
+const phasedProxyReply = {
+  role: "assistant", message_id: 71, proxy_input_message_id: 70,
+  text: "Preview 🧭\n\nPartial\n\nFinal",
+  proxy_phases: [
+    { start: 0, end: 10, phase: "commentary" },
+    { start: 12, end: 19, phase: "partial_answer" },
+    { start: 21, end: 26, phase: "final_answer" },
+  ],
+  proxy_activity: ["[codex] web search: fixture", "[codex] Failed — tool lookup"],
+  proxy_activity_offsets: [10, 19],
+};
+
+for (const replay of [false, true]) test(
+  `${replay ? "replay" : "live"} interleaves declared phases and tool activity on commit`, () => {
+    const h = proxySideNoteHarness(replay, false);
+    const box = replay ? h.view.box : h.box;
+    const reply = phasedProxyReply;
+    h.emit("delta", { delta: "Preview 🧭", proxy_input_message_id: 70 });
+    h.emit("command_output", { text: reply.proxy_activity[0], proxy_input_message_id: 70, proxy_activity_index: 0 });
+    h.emit("delta", { delta: "\n\nPartial", proxy_input_message_id: 70 });
+    h.emit("command_output", { text: reply.proxy_activity[1], proxy_input_message_id: 70, proxy_activity_index: 1 });
+    h.emit("delta", { delta: "\n\nFinal", proxy_input_message_id: 70 });
+    h.emit("replace", reply);
+    if (replay) h.view.finish("ended", reply);
+    else { h.emit("done", reply); h.finishEmpty(); }
+    const answers = visibleAssistantAnswers(box);
+    assert.deepEqual(answers.map((row) => row.dataset.proxyPhase), ["commentary", "partial_answer", "final_answer"]);
+    assert.deepEqual(answers.map((row) => row.querySelector(".proxy-message-phase")?.textContent),
+      ["进度", "阶段答复", "最终答复"]);
+    const transcript = proxyTranscript(box).map((item) => typeof item === "string"
+      ? item.replace(/进度|阶段答复|最终答复/, "") : item);
+    assert.deepEqual(transcript, [
+      "Preview 🧭", ["codex activity · 1", reply.proxy_activity[0]], "Partial",
+      ["codex activity · 1 · 1 failed", reply.proxy_activity[1]], "Final",
+    ]);
+  }
+);
+
+test("mounted history renders phases even without activities and preserves legacy replies", async () => {
+  const reply = phasedProxyReply;
+  const h = retainedHistoryHarness([
+    { role: "user", message_id: 70, content: "question" },
+    { role: "assistant", message_id: reply.message_id, proxy_input_message_id: 70,
+      content: reply.text, proxy_phases: reply.proxy_phases },
+    { role: "assistant", message_id: 72, content: "Legacy reply" },
+  ]);
+  await h.c.loadHistory();
+  const answers = visibleAssistantAnswers(h.root);
+  assert.deepEqual(answers.map((row) => row.dataset.proxyPhase),
+    ["commentary", "partial_answer", "final_answer", undefined]);
+  assert.deepEqual(answers.map((row) => row.querySelector(".proxy-message-phase")?.textContent),
+    ["进度", "阶段答复", "最终答复", undefined]);
+  assert.deepEqual(answers.map((row) => row.textContent.replace(
+    row.querySelector(".proxy-message-phase")?.textContent || "", "").trim()),
+    ["Preview 🧭", "Partial", "Final", "Legacy reply"]);
+  assert.equal(h.c.proxyReplySegments("🧭", [], [], [{ start: 0, end: 1, phase: "commentary" }]), null);
+});
+
+for (const [text, offsets] of [["\n answer", [1]], ["\n answer continues", [1, 8]]]) {
+  test(`proxy commentary labels visible text after whitespace with ${offsets.length} tool offsets`, async () => {
+    const steps = offsets.map((_, index) => `[codex] tool lookup ${index + 1}`);
+    const h = retainedHistoryHarness([
+      { role: "user", message_id: 70, content: "question" },
+      { role: "assistant", message_id: 71, proxy_input_message_id: 70, content: text,
+        proxy_phases: [{ start: 0, end: text.length, phase: "commentary" }],
+        proxy_activity: steps, proxy_activity_offsets: offsets },
+    ]);
+    await h.c.loadHistory();
+    const answers = visibleAssistantAnswers(h.root);
+    assert.deepEqual(answers.map((row) => row.dataset.proxyPhase), offsets.map(() => "commentary"));
+    assert.deepEqual(answers.map((row) => row.querySelector(".proxy-message-phase")?.textContent),
+      offsets.length === 1 ? ["进度"] : ["进度", undefined]);
+    const transcript = proxyTranscript(h.root).map((item) => typeof item === "string"
+      ? item.replace("进度", "").trim() : item);
+    assert.deepEqual(transcript, ["question", ["codex activity · 1", steps[0]], "answer",
+      ...(offsets.length === 2 ? [["codex activity · 1", steps[1]], "continues"] : [])]);
+  });
 }
 
 for (const replay of [false, true]) for (const phone of [false, true]) {
@@ -7956,21 +8036,40 @@ test("the header badge reports today's tokens from /info and hides when unavaila
   h.route("/info", () => h.reply({
     model: "fixture", agent: "build", reasoning_effort: "max",
     today_tokens: { day: "2026-12-28", calls: 12, input_tokens: 1200, output_tokens: 345,
-      reasoning_tokens: 45, total_tokens: 1545, incomplete: false },
+      cached_input_tokens: 900, reasoning_tokens: 45, total_tokens: 1545, incomplete: false,
+      cache_ratio_known: true },
   }));
   await h.c.loadInfo();
   assert.equal(badge.hidden, false);
-  assert.equal(badge.textContent, "1.5K");
+  assert.equal(badge.textContent, "1.5K · 75.00%");
   assert.match(badge.title, /2026-12-28/);
-  assert.match(badge.title, /总计 1,545 · 输入 1,200 · 输出 345 · 推理 45 · 调用 12 次/);
+  assert.match(badge.title, /缓存命中率 75\.00%（缓存 900 \/ 输入 1,200）/);
+  assert.match(badge.title, /总计 1,545 · 缓存命中率 75\.00%（缓存 900 \/ 输入 1,200） · 输入 1,200 · 输出 345 · 推理 45 · 调用 12 次/);
+  // A hovered badge keeps its rendered value so the native tooltip stays open.
+  badge.matches = (selector) => selector === ":hover";
+  h.c.updateTodayTokens({ day: "2026-12-28", calls: 12, input_tokens: 1200, cached_input_tokens: 900,
+    reasoning_tokens: 45, total_tokens: 2000, incomplete: false, cache_ratio_known: true });
+  assert.equal(badge.textContent, "1.5K · 75.00%");
+  delete badge.matches;
   h.route("/info", () => h.reply({
     model: "fixture",
     today_tokens: { day: "2026-12-28", calls: 0, input_tokens: 0, output_tokens: 0,
-      reasoning_tokens: 0, total_tokens: 0, incomplete: false },
+      cached_input_tokens: 0, reasoning_tokens: 0, total_tokens: 0, incomplete: false,
+      cache_ratio_known: true },
   }));
   await h.c.loadInfo();
   assert.equal(badge.hidden, false);
   assert.equal(badge.textContent, "0");
+  assert.match(badge.title, /缓存命中率 -/);
+  h.route("/info", () => h.reply({
+    model: "fixture",
+    today_tokens: { day: "2026-12-28", calls: 3, input_tokens: 1200, output_tokens: 345,
+      cached_input_tokens: 0, reasoning_tokens: 45, total_tokens: 1545, incomplete: false,
+      cache_ratio_known: false },
+  }));
+  await h.c.loadInfo();
+  assert.equal(badge.textContent, "1.5K", "an unknown cache ratio keeps the bare total");
+  assert.match(badge.title, /缓存命中率 未知/);
   h.route("/info", () => h.reply({ model: "fixture", today_tokens: null }));
   await h.c.loadInfo();
   assert.equal(badge.hidden, true, "an unavailable usage store hides the badge");
@@ -7988,20 +8087,22 @@ test("the today-token badge refreshes from the lightweight usage endpoint", asyn
   h.route("/info", () => h.reply({
     model: "fixture",
     today_tokens: { day: "2026-12-28", calls: 12, input_tokens: 1200, output_tokens: 345,
-      reasoning_tokens: 45, total_tokens: 1545, incomplete: false },
+      cached_input_tokens: 900, reasoning_tokens: 45, total_tokens: 1545, incomplete: false,
+      cache_ratio_known: true },
   }));
   await h.c.loadInfo();
-  assert.equal(badge.textContent, "1.5K");
+  assert.equal(badge.textContent, "1.5K · 75.00%");
   let reads = 0;
   h.route("/usage/today", () => {
     reads += 1;
     return h.reply({ day: "2026-12-28", calls: 20, input_tokens: 2_000_000, output_tokens: 500_000,
-      reasoning_tokens: 100_000, total_tokens: 2_600_000, incomplete: false });
+      cached_input_tokens: 1_900_000, reasoning_tokens: 100_000, total_tokens: 2_600_000,
+      incomplete: false, cache_ratio_known: true });
   });
   h.elapse(60000); // The harness clock starts near zero; clear the initial throttle window.
   await h.c.refreshTodayTokens(60000);
   assert.equal(reads, 1);
-  assert.equal(badge.textContent, "2.6M");
+  assert.equal(badge.textContent, "2.6M · 95.00%");
   assert.equal(h.reads("/usage/today")[0].cache, "no-store");
   await h.c.refreshTodayTokens(60000);
   assert.equal(reads, 1, "the throttle coalesces refresh ticks");
@@ -8012,7 +8113,7 @@ test("the today-token badge refreshes from the lightweight usage endpoint", asyn
   assert.equal(reads, 3, "an explicit refresh bypasses the throttle");
   h.route("/usage/today", () => Promise.reject(new Error("offline")));
   await h.c.refreshTodayTokens();
-  assert.equal(badge.textContent, "2.6M", "a failed read keeps the last shown total");
+  assert.equal(badge.textContent, "2.6M · 95.00%", "a failed read keeps the last shown total");
   h.c.abortEvents();
 });
 

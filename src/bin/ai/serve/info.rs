@@ -430,10 +430,13 @@ pub(crate) struct TodayUsage {
     day: String,
     calls: u64,
     input_tokens: u64,
+    cached_input_tokens: u64,
     output_tokens: u64,
     reasoning_tokens: u64,
     total_tokens: u64,
     incomplete: bool,
+    /// False when the provider did not report prompt/cache token fields.
+    cache_ratio_known: bool,
 }
 
 fn today_usage_totals() -> Option<TodayUsage> {
@@ -442,10 +445,12 @@ fn today_usage_totals() -> Option<TodayUsage> {
         day: usage.day,
         calls: usage.calls,
         input_tokens: usage.input,
+        cached_input_tokens: usage.cached_input,
         output_tokens: usage.output,
         reasoning_tokens: usage.reasoning,
         total_tokens: usage.total,
         incomplete: usage.incomplete,
+        cache_ratio_known: usage.cache_ratio_known,
     })
 }
 

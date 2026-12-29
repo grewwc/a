@@ -1810,6 +1810,72 @@ fn has_preserved_tool_overflow_stub_header(text: &str) -> bool {
     }
 }
 
+/// Whether `text` starts with the live driver's model-overflow stub
+/// (`build_model_overflow_stub` in `driver/turn_runtime/tool_result/overflow.rs`):
+/// its fixed notice lines, recovery locator, and summary line. The fixed line
+/// positions and locator shape keep arbitrary tool text from forging a stub.
+fn has_model_overflow_stub_header(text: &str) -> bool {
+    const SAVED_NOTICE: &str =
+        "Output too large; full result saved to a file. The COMPLETE output is NOT in context.";
+    const SAVED_GUIDE: [&str; 4] = [
+        "Do NOT read this overflow file by default. First use the summary / key_lines / head_preview / tail_preview below to decide whether you already have enough evidence.",
+        "Only call read_file on `file_path` when the current question genuinely depends on omitted exact text that is not recoverable from the previews.",
+        "The previews are anchors, not the content: when the task requires following, citing, or transforming this output, recover the full text (re-run the original operation or read the original source path) instead of treating the previews as the content.",
+        "Treat `file_path` as an overflow archive, not as the original source/document path.",
+    ];
+    const OMITTED_NOTICE: &str = "Output too large; full result omitted from context.";
+    let mut lines = text.lines();
+    match lines.next() {
+        Some(SAVED_NOTICE) => {
+            for expected in SAVED_GUIDE {
+                if lines.next() != Some(expected) {
+                    return false;
+                }
+            }
+            let Some(locator) = lines.next().and_then(|line| line.strip_prefix("- file_path: "))
+            else {
+                return false;
+            };
+            let Some(_summary) = lines.next().and_then(|line| line.strip_prefix("- summary: "))
+            else {
+                return false;
+            };
+            valid_model_overflow_locator(locator)
+        }
+        Some(OMITTED_NOTICE) => lines
+            .next()
+            .is_some_and(|line| line.starts_with("- summary: ")),
+        _ => false,
+    }
+}
+
+/// Accept only the two locator shapes the live writer emits: the typed
+/// `session-asset:tool-overflow/<file>` alias, or the absolute path under a
+/// `tool-overflow` directory used when the alias layout does not apply.
+fn valid_model_overflow_locator(locator: &str) -> bool {
+    let locator = locator.trim();
+    if locator.is_empty() {
+        return false;
+    }
+    if let Some(alias) = locator.strip_prefix("session-asset:tool-overflow/") {
+        return !alias.is_empty()
+            && !alias.contains('/')
+            && !alias.contains('\\')
+            && !alias.chars().any(char::is_whitespace);
+    }
+    let path = std::path::Path::new(locator);
+    path.is_absolute()
+        && path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "tool-overflow")
+        && path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            !name.is_empty() && !name.chars().any(char::is_whitespace)
+        })
+}
+
 pub(super) fn is_preserved_tool_overflow_stub(text: &str) -> bool {
     let mut text = text.trim_start();
     // Recognize only the complete recovery annotation used around a stub, not
@@ -1829,6 +1895,9 @@ pub(super) fn is_preserved_tool_overflow_stub(text: &str) -> bool {
         return false;
     }
     if has_preserved_tool_overflow_stub_header(text) {
+        return true;
+    }
+    if has_model_overflow_stub_header(text) {
         return true;
     }
     // Legacy formats (older sessions):

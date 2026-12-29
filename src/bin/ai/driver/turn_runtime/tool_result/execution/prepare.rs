@@ -131,23 +131,30 @@ pub(in crate::ai::driver::turn_runtime) fn prepare_tool_result(
     }
 
     let summary = summarize_large_tool_output(content);
-    let path = write_tool_overflow_file(app, tool_name, &summary.body).ok();
-    let content_for_model = build_model_overflow_stub(path.as_ref(), &summary);
-    let content_for_terminal = if let Some(path) = path {
-        format!(
-            "{}\n[Saved full output to {}]\n",
-            build_terminal_preview(
-                tool_name,
-                &tail_chars(&summary.body, TOOL_OVERFLOW_PREVIEW_CHARS)
-            ),
-            path.display()
-        )
-    } else {
+    // Archive the exact original output, not a re-serialized JSON body: the
+    // parsable summary may drop duplicate keys or change numeric spelling, but
+    // the recovery file must return the tool's bytes unchanged.
+    let path = match write_tool_overflow_file(app, tool_name, content) {
+        Ok(path) => path,
+        Err(_) => {
+            // Fail closed: with no recoverable archive the model keeps the
+            // original output instead of a summary-only stub that silently
+            // drops exact evidence for the rest of the turn.
+            return PreparedToolResult {
+                content_for_model: content.to_string(),
+                content_for_terminal: build_terminal_preview(tool_name, content),
+            };
+        }
+    };
+    let content_for_model = build_model_overflow_stub(Some(&path), &summary);
+    let content_for_terminal = format!(
+        "{}\n[Saved full output to {}]\n",
         build_terminal_preview(
             tool_name,
-            &tail_chars(&summary.body, TOOL_OVERFLOW_PREVIEW_CHARS),
-        )
-    };
+            &tail_chars(&summary.body, TOOL_OVERFLOW_PREVIEW_CHARS)
+        ),
+        path.display()
+    );
 
     PreparedToolResult {
         content_for_model,
@@ -155,21 +162,40 @@ pub(in crate::ai::driver::turn_runtime) fn prepare_tool_result(
     }
 }
 
-/// Tool results just produced in the current round must enter messages as raw content
-/// first, so the “keep the last N tool results verbatim” protection holds from the
-/// entry point, instead of being weakened here by stub/summary and then relying on
-/// `KEEP_RECENT_TOOL_MESSAGES` to bail out later.
-///
-/// The terminal side keeps the existing preview / overflow-file logic, so oversized
-/// results are not dumped wholesale to the screen.
+/// Prepare a just-produced tool result with the same stable preview / overflow
+/// stub the stored path uses. Oversized output is offloaded at insertion time
+/// only when the explicit-prune authorization allows it now: unregistered,
+/// `Never`, and un-integrated `AfterIntegration` results keep their raw text
+/// for the parent. Offloaded messages stay stable so later pruning never has
+/// to rewrite them and the request prefix remains reusable by provider prompt
+/// caches across rounds.
 pub(in crate::ai::driver::turn_runtime) fn prepare_recent_tool_result(
     app: &App,
     tool_name: &str,
     content: &str,
 ) -> PreparedToolResult {
-    let content_for_terminal = prepare_tool_result(app, tool_name, content).content_for_terminal;
-    PreparedToolResult {
-        content_for_model: content.to_string(),
-        content_for_terminal,
+    let prepared = prepare_tool_result(app, tool_name, content);
+    // Medium results stay lossless for the round that produced them; only the
+    // oversized offload boundary is fixed at insertion time so later pruning
+    // never has to rewrite this message.
+    if content.chars().count() <= max_tool_result_inline_chars(&app.current_model) {
+        return PreparedToolResult {
+            content_for_model: content.to_string(),
+            content_for_terminal: prepared.content_for_terminal,
+        };
+    }
+    let authorization =
+        crate::ai::driver::commands::session::current_prune_authorization(app);
+    if crate::ai::history::compress::tool_result_allows_immediate_offload(
+        tool_name,
+        content,
+        &authorization,
+    ) {
+        prepared
+    } else {
+        PreparedToolResult {
+            content_for_model: content.to_string(),
+            content_for_terminal: prepared.content_for_terminal,
+        }
     }
 }

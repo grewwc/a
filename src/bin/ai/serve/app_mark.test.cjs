@@ -1709,3 +1709,63 @@ test("session metadata stream compensates its first connection and survives a se
   }
   assert.equal(streamRequest.options.signal.aborted, true);
 });
+
+test("session metadata reconnect recovers a missed side-note delivery", async (t) => {
+  const earlier = { role: "assistant", message_id: 1, content: "Earlier reply" };
+  const later = { role: "assistant", message_id: 3, content: "Later reply" };
+  const delivered = { role: "user", message_id: 2, content: "Queued note", proxy_side_note_from: "user" };
+  let history = [earlier, later];
+  let notes = [{ from: "user", content: delivered.content, delivery_id: "pending", delivery_unconfirmed: true }];
+  const h = harness({ realNavigation: true, historyGet: () => response(history, 200, {
+    "x-history-total": String(history.length),
+  }) });
+  const c = h.context;
+  h.document.visibilityState = "visible";
+  for (const id of ["sidequeue", "sidequeuelist", "sidequeuecount"]) h.elements[id] = h.document.createElement("div");
+  Object.assign(c, {
+    booted: true, TextDecoder, setInterval: () => 1, clearInterval() {},
+    sideNoteInfo: (message) => message.proxy_side_note_from ? { from: message.proxy_side_note_from } : null,
+    addUserBubble: (content, _index, parent) => {
+      const row = h.document.createElement("div");
+      row.textContent = content;
+      return parent.appendChild(row);
+    },
+  });
+  vm.runInContext(between("let sideNotesSeq = 0;", "async function stopTurn()"), c);
+  vm.runInContext(between("function parseBlock(raw)", "// BEGIN session metadata events"), c);
+  const reads = [], originalFetch = c.fetch;
+  c.fetch = (url, options) => {
+    const path = new URL(url).pathname;
+    if (path === "/session-metadata/events") {
+      const next = deferred();
+      reads.push(next);
+      return Promise.resolve({ ok: true, status: 200, body: { getReader: () => ({ read: () => next.promise }) } });
+    }
+    if (path === "/sessions/open-session/side-notes") return Promise.resolve(response({ notes }));
+    return originalFetch(url, options);
+  };
+  t.after(() => {
+    c.stopSessionMetadataStream();
+    reads.at(-1)?.resolve({ done: true });
+  });
+
+  c.restartSessionMetadataStream();
+  await Promise.all([c.loadHistory(), c.refreshSideNotes()]);
+  assert.equal(h.elements.sidequeue.hidden, false);
+  assert.equal(h.elements.msgs.textContent, "Earlier replyLater reply");
+  assert.equal(reads.length, 1);
+
+  reads[0].resolve({ done: true });
+  await settle();
+  // The server commits Delivered while there is no subscriber.
+  history = [earlier, delivered, later];
+  notes = [];
+  h.advance(2000);
+  await settle();
+  await settle();
+
+  assert.equal(reads.length, 2);
+  assert.equal(c.sessionId, "open-session");
+  assert.equal(h.elements.sidequeue.hidden, true);
+  assert.equal(h.elements.msgs.textContent, "Earlier replyQueued noteLater reply");
+});

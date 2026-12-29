@@ -1197,11 +1197,14 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // Team backend columns fit the width available on both form factors.
 // Inline code keeps its fill with no border.
 // The header token-usage badge shares the secondary metadata weight and size.
+// Proxy phase labels use muted metadata, and queue actions wrap at narrow widths.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
+  assert.equal(ruleValues(phoneApplicable, ".proxy-message-phase").color, "var(--dim)");
+  assert.equal(ruleValues(phoneApplicable, "#sidequeuelist .side-note-actions")["flex-wrap"], "wrap");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "e2372e0ba5b8279c8307d3d7633659dcd8f1f33efa9ed756287bbbecccfd1198",
+    "917bf06ad39a42717c116bbe4ec5f6ddb3a9c454889b968862662fcf005a3d0d",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -1211,7 +1214,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "e2372e0ba5b8279c8307d3d7633659dcd8f1f33efa9ed756287bbbecccfd1198",
+    "917bf06ad39a42717c116bbe4ec5f6ddb3a9c454889b968862662fcf005a3d0d",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1519,8 +1522,8 @@ test("desktop pastel, math, plan/task cards and warm side-note metadata pin ever
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
     // Includes the header token-usage badge, sidebar group dividers, phone user
     // cards, warm side-note metadata, proxy activity and footer, Team backend
-    // columns, and borderless inline code.
-    "2e8c70a51a3416288a471777e881f70e89eaf788212a33a18ddba9253dcd8a60",
+    // columns, borderless inline code, and the shared phase and queue action styles.
+    "ec3550d0e60e3cf7ee97e747a1ba77baeae2835be35f4984b9fe22fb97de11ff",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

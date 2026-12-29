@@ -264,7 +264,8 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   // Group headers draw a divider when they follow another list row.
   // Inline code uses a borderless fill.
   // The header carries the secondary-weight today-token badge.
-  assert.equal(Buffer.byteLength(css), 124853);
+  // Proxy phase labels use muted metadata typography. Side-note actions wrap on narrow screens.
+  assert.equal(Buffer.byteLength(css), 125308);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "618475e71a591dec5a5887cc36fdcc082007ef9674db4ddabb4a5faf34e492e3");
+    "530ee676a0006094d6b6a58795d6cfbe9cabb90705e34d7a63f5649a5e0e2cc5");
 });

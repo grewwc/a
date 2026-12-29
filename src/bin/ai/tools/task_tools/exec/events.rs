@@ -269,7 +269,7 @@ pub(in crate::ai::tools::task_tools) fn item_activity_for_type(
         "command_execution" => item
             .get("command")
             .and_then(Value::as_str)
-            .map(|command| format!("command: {}", truncate_head(command, 80)))
+            .map(|command| format!("command: {command}"))
             .unwrap_or_else(|| "command started".to_string()),
         "mcp_tool_call" => format!("tool {}", mcp_tool_name(item)),
         "tool_call" | "tool_use" => {
@@ -358,5 +358,25 @@ pub(in crate::ai::tools::task_tools) fn truncate_head(text: &str, max_chars: usi
         out
     } else {
         text.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn command_activity_preserves_the_full_command() {
+        let command = format!(
+            "/usr/bin/zsh -lc 'printf \"%s\\n\" \"quoted 'single' 中文 🧭\" && cargo test --bin a -- --nocapture' # {}",
+            "长参数🙂".repeat(30)
+        );
+        assert!(command.chars().count() > 80);
+        let item = json!({"type": "command_execution", "command": command});
+        assert_eq!(
+            item_activity_for_type(&item, "command_execution"),
+            format!("command: {command}")
+        );
     }
 }

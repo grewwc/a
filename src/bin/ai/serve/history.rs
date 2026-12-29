@@ -512,16 +512,19 @@ pub(super) fn serve_stored_history_message(
     if let Some(input_id) = message.proxy_input_message_id {
         value["proxy_input_message_id"] = serde_json::json!(input_id);
     }
-    add_proxy_activity_fields(&mut value, message);
+    add_proxy_reply_fields(&mut value, message);
     Ok(value)
 }
 
-fn add_proxy_activity_fields(value: &mut serde_json::Value, message: &StoredMessage) {
+fn add_proxy_reply_fields(value: &mut serde_json::Value, message: &StoredMessage) {
     if !message.proxy_activity.is_empty() {
         value["proxy_activity"] = serde_json::json!(message.proxy_activity);
         if let Some(offsets) = &message.proxy_activity_offsets {
             value["proxy_activity_offsets"] = serde_json::json!(offsets);
         }
+    }
+    if !message.proxy_phases.is_empty() {
+        value["proxy_phases"] = serde_json::json!(message.proxy_phases);
     }
 }
 
@@ -722,17 +725,23 @@ fn proxy_replace_event(
     if before_input {
         payload["proxy_before_input"] = serde_json::json!(true);
     }
-    if !stored.proxy_activity.is_empty() {
-        add_proxy_activity_fields(&mut payload, stored);
+    if !stored.proxy_activity.is_empty() || !stored.proxy_phases.is_empty() {
+        add_proxy_reply_fields(&mut payload, stored);
         let data = payload.to_string();
         if data.len() <= PROXY_REPLAY_COMMIT_BYTES {
             return Some(ServeSse::new("replace", data));
         }
         // Keep a large activity list from evicting the reply itself from replay.
-        let object = payload.as_object_mut().unwrap();
-        object.remove("proxy_activity");
-        object.remove("proxy_activity_offsets");
-        payload["proxy_activity_in_history"] = serde_json::json!(true);
+        if !stored.proxy_activity.is_empty() {
+            let object = payload.as_object_mut().unwrap();
+            object.remove("proxy_activity");
+            object.remove("proxy_activity_offsets");
+            payload["proxy_activity_in_history"] = serde_json::json!(true);
+        }
+        if !stored.proxy_phases.is_empty() && payload.to_string().len() > PROXY_REPLAY_COMMIT_BYTES
+        {
+            payload.as_object_mut().unwrap().remove("proxy_phases");
+        }
     }
     Some(ServeSse::new("replace", payload.to_string()))
 }

@@ -522,6 +522,8 @@ pub(crate) fn set_serve_child_for_test(value: bool) {
 /// not inherit those role markers. Tool subprocesses intentionally inherit
 /// [`SERVE_TURN_OWNER_PID_ENV`] so a restart can be deferred safely.
 pub(crate) fn mark_serve_child_from_env() {
+    use crate::ai::tools::storage::token_usage_store;
+
     let serve_child = std::env::var(SERVE_CHILD_ENV).ok();
     if let Some(kind) = &serve_child {
         SERVE_CHILD.store(true, Ordering::Relaxed);
@@ -532,6 +534,9 @@ pub(crate) fn mark_serve_child_from_env() {
         );
         if let Ok(images) = std::env::var(SERVE_PROXY_IMAGES_ENV) {
             let _ = SERVE_PROXY_IMAGES.set(images);
+        }
+        if let Some(path) = std::env::var_os(token_usage_store::SERVE_DB_ENV) {
+            token_usage_store::set_serve_db_path(path.into());
         }
         if kind == SERVE_SSE_CHILD_VALUE
             && let Ok(prefix) = std::env::var(SERVE_PROXY_BACKEND_PREFIX_ENV)
@@ -553,6 +558,7 @@ pub(crate) fn mark_serve_child_from_env() {
         std::env::remove_var(SERVE_NATIVE_SKILL_PREFIX_ENV);
         std::env::remove_var(SERVE_PROXY_BACKEND_PREFIX_ENV);
         std::env::remove_var(SERVE_PROXY_IMAGES_ENV);
+        std::env::remove_var(token_usage_store::SERVE_DB_ENV);
         std::env::remove_var(SERVE_CONFIRM_ENV);
     }
 }
@@ -742,7 +748,8 @@ pub(crate) enum ServeLiveKind {
     ProxySideNote = 27,
     /// Backend selected by the child for this direct proxy turn.
     ProxyBackend = 28,
-    /// Bounded JSON preview with the proxy input's canonical ID and step index.
+    /// Count-bounded JSON activity preview with the proxy input's canonical ID
+    /// and step index.
     ProxyActivity = 29,
     /// Delivery ID of the pending proxy side note accepted by the backend.
     ProxySideNoteStarted = 30,
@@ -971,8 +978,9 @@ pub(crate) fn serve_json_frames(kind: ServeLiveKind, text: &str) -> Vec<(ServeLi
         ServeLiveKind::SubagentProgress => "subagent_progress",
         ServeLiveKind::RequestError => "request_error",
         ServeLiveKind::CommandOutput => "command_output",
+        ServeLiveKind::ProxyActivity => "proxy_activity",
         _ => panic!(
-            "only tool, subagent progress, request error, and command output JSON events support chunking"
+            "only tool, subagent progress, request error, command output, and proxy activity JSON events support chunking"
         ),
     };
     let mut chunks = Vec::new();
@@ -1033,6 +1041,10 @@ pub(crate) fn publish_serve_frame(kind: ServeLiveKind, text: &str) {
     if !serve_live_streaming() {
         return;
     }
+    if kind == ServeLiveKind::ProxyActivity {
+        publish_serve_json_frame(kind, text);
+        return;
+    }
     with_serve_thinking_state(|state| match kind {
         ServeLiveKind::ThinkingStart => {
             state.start();
@@ -1076,9 +1088,7 @@ pub(crate) fn publish_serve_frame(kind: ServeLiveKind, text: &str) {
                 .map(|done| serde_json::to_string(done).expect("serializable thinking outcome"));
             write_serve_frame(kind, payload.as_deref().unwrap_or(text));
         }
-        ServeLiveKind::ProxySideNote
-        | ServeLiveKind::ProxyActivity
-        | ServeLiveKind::ProxySideNoteStarted => {
+        ServeLiveKind::ProxySideNote | ServeLiveKind::ProxySideNoteStarted => {
             write_serve_frame_inner(kind, text, true);
         }
         _ => {

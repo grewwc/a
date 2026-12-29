@@ -13,16 +13,21 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
+use rust_tools::commonw::FastSet;
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(feature = "serve", test))]
+use crate::ai::history::{
+    ProxySideNoteResolution, proxy_side_note_delivery_message, read_proxy_delivery_resolution,
+    resolve_proxy_delivery_attempt,
+};
 use crate::ai::{
     history::{
-        Message, ProxyDeliveryAttempt, begin_proxy_delivery_attempt, proxy_side_note_message_id,
+        Message, ProxyDeliveryAttempt, begin_proxy_delivery_attempt, proxy_side_note_is_settled,
         read_proxy_delivery_attempt, runtime_synthetic_user_message,
     },
     unix_secs,
 };
-use rust_tools::commonw::FastSet;
 
 const SIDE_NOTE_DIR: &str = "side_notes";
 const FOREGROUND_FILE: &str = "foreground.jsonl";
@@ -50,8 +55,12 @@ impl PendingSideNotes {
             .expect("proxy side note has a delivery ID")
     }
 
-    pub(super) fn reserve_proxy_delivery(&self, history_file: &Path, attempt: &ProxyDeliveryAttempt) -> io::Result<()> {
-        let _lock = lock_side_note_queue(&self.file).map_err(io::Error::other)?;
+    pub(super) fn reserve_proxy_delivery(
+        &self,
+        history_file: &Path,
+        attempt: &ProxyDeliveryAttempt,
+    ) -> io::Result<()> {
+        let _lock = lock_side_note_queue(&self.file)?;
         if self.queue_remainder(&fs::read_to_string(&self.file)?).is_none() {
             return Err(io::Error::other("side-note queue changed before steering"));
         }
@@ -125,7 +134,7 @@ impl PendingSideNotes {
         let mut woken = WOKEN_FOREGROUND_QUEUES
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let _lock = lock_side_note_queue(&self.file)?;
+        let _lock = lock_side_note_queue(&self.file).map_err(|error| error.to_string())?;
         self.acknowledge_locked()?;
         woken.remove(&self.file);
         if fs::metadata(&self.file).is_ok_and(|metadata| metadata.len() > 0) {
@@ -137,16 +146,18 @@ impl PendingSideNotes {
 
 /// The empty lock file coordinates processes across queue replacement. It stores
 /// no session data; the queue retains the existing SideNote JSONL encoding.
-fn lock_side_note_queue(file: &Path) -> Result<fs::File, String> {
+fn lock_side_note_queue(file: &Path) -> io::Result<fs::File> {
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(file.with_extension("lock"))
-        .map_err(|error| format!("open side-note queue lock: {error}"))?;
+        .map_err(|error| {
+            io::Error::new(error.kind(), format!("open side-note queue lock: {error}"))
+        })?;
     lock.lock()
-        .map_err(|error| format!("lock side-note queue: {error}"))?;
+        .map_err(|error| io::Error::new(error.kind(), format!("lock side-note queue: {error}")))?;
     Ok(lock)
 }
 
@@ -190,9 +201,8 @@ fn read_pending_side_notes_locked(
         }
         if !matches!(selection, NoteSelection::Proxy)
             && let Some(id) = &queued.note.delivery_id
-            && proxy_side_note_message_id(history_file, id, &queued.note.from)
+            && proxy_side_note_is_settled(history_file, id, &queued.note.from)
                 .map_err(|error| format!("read side-note delivery: {error}"))?
-                .is_some()
         {
             // History won a previous commit even though the JSONL still
             // contains this record. Only its queue acknowledgement remains.
@@ -248,6 +258,55 @@ pub(super) fn read_next_proxy_side_note(
     read_side_note_snapshot(history_file, None, NoteSelection::Proxy, 1)
 }
 
+/// Resolve one ambiguous admission while the caller owns the session's work and turn leases.
+#[cfg(any(feature = "serve", test))]
+pub(in crate::ai) fn resolve_web_proxy_side_note(
+    history_file: &Path,
+    delivery_id: &str,
+    resolution: ProxySideNoteResolution,
+) -> io::Result<()> {
+    if let Some(previous) = read_proxy_delivery_resolution(history_file, delivery_id)? {
+        return if previous == resolution {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "side note already resolved",
+            ))
+        };
+    }
+    let unavailable = || {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "side note is no longer awaiting manual delivery confirmation",
+        )
+    };
+    let attempt = read_proxy_delivery_attempt(history_file)?
+        .filter(|attempt| attempt.delivery_id == delivery_id && attempt.submission_id.is_some())
+        .ok_or_else(unavailable)?;
+    let batch = read_next_proxy_side_note(history_file)
+        .map_err(io::Error::other)?
+        .filter(|batch| batch.delivery_id() == delivery_id)
+        .ok_or_else(unavailable)?;
+    let mut settled = false;
+    let acknowledgement = commit_side_note_snapshot(&batch, None, |notes| {
+        let note = &notes[0];
+        let message =
+            proxy_side_note_delivery_message(note.content.clone(), &note.from, delivery_id);
+        resolve_proxy_delivery_attempt(history_file, &attempt, resolution, &message)?;
+        settled = true;
+        Ok(())
+    });
+    if settled {
+        // The queue reader can retry cleanup after a durable settlement.
+        return Ok(());
+    }
+    match acknowledgement {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Err(unavailable()),
+    }
+}
+
 fn read_side_note_snapshot(
     history_file: &Path,
     target: Option<&str>,
@@ -258,7 +317,11 @@ fn read_side_note_snapshot(
     if !file.exists() {
         return Ok(None);
     }
-    let _lock = lock_side_note_queue(&file)?;
+    let _lock = match lock_side_note_queue(&file) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
     read_pending_side_notes_locked(file, history_file, target, selection, limit)
 }
 
@@ -509,7 +572,7 @@ fn push_side_note_with_origin(
             .unwrap_or_else(|err| err.into_inner())
     });
     // Persist the append before publishing any foreground scheduling notification.
-    let _queue_lock = lock_side_note_queue(&file)?;
+    let _queue_lock = lock_side_note_queue(&file).map_err(|error| error.to_string())?;
     let selection = match origin {
         SideNoteOrigin::Legacy => NoteSelection::native(target),
         origin => NoteSelection::Native(origin),
@@ -558,7 +621,7 @@ fn consume_matching_side_notes(
             .lock()
             .unwrap_or_else(|err| err.into_inner())
     });
-    let _queue_lock = lock_side_note_queue(&file)?;
+    let _queue_lock = lock_side_note_queue(&file).map_err(|error| error.to_string())?;
     let Some(batch) =
         read_pending_side_notes_locked(file.clone(), history_file, target, selection, usize::MAX)?
     else {
@@ -577,21 +640,27 @@ fn consume_matching_side_notes(
 pub(super) fn commit_side_note_snapshot(
     batch: &PendingSideNotes,
     target: Option<&str>,
-    commit: impl FnOnce(&[SideNote]) -> Result<(), String>,
-) -> Result<usize, String> {
+    commit: impl FnOnce(&[SideNote]) -> io::Result<()>,
+) -> io::Result<usize> {
     let mut wake_state = is_foreground_target(target).then(|| {
         WOKEN_FOREGROUND_QUEUES
             .lock()
             .unwrap_or_else(|err| err.into_inner())
     });
     let _queue_lock = lock_side_note_queue(&batch.file)?;
-    let current = fs::read_to_string(&batch.file)
-        .map_err(|error| format!("read prepared side-note queue: {error}"))?;
+    let current = fs::read_to_string(&batch.file).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("read prepared side-note queue: {error}"),
+        )
+    })?;
     let Some((before, after)) = batch.queue_remainder(&current) else {
         return Ok(0);
     };
     commit(batch.notes())?;
-    batch.replace_queue_locked(before, after)?;
+    batch
+        .replace_queue_locked(before, after)
+        .map_err(io::Error::other)?;
     if let Some(woken) = wake_state.as_mut() {
         woken.remove(&batch.file);
         if !after.is_empty() {

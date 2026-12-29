@@ -2909,3 +2909,36 @@ fn persisted_summary_reserves_budget_for_latest_correction_and_pending() {
         draft.chars().count()
     );
 }
+
+#[test]
+fn live_model_overflow_stubs_are_recognized_as_preserved() {
+    let saved = "Output too large; full result saved to a file. The COMPLETE output is NOT in context.\n\
+Do NOT read this overflow file by default. First use the summary / key_lines / head_preview / tail_preview below to decide whether you already have enough evidence.\n\
+Only call read_file on `file_path` when the current question genuinely depends on omitted exact text that is not recoverable from the previews.\n\
+The previews are anchors, not the content: when the task requires following, citing, or transforming this output, recover the full text (re-run the original operation or read the original source path) instead of treating the previews as the content.\n\
+Treat `file_path` as an overflow archive, not as the original source/document path.\n\
+- file_path: session-asset:tool-overflow/abc.txt\n\
+- summary: first line\n\
+- head_preview: body\n";
+    assert!(is_preserved_tool_overflow_stub(saved), "{saved}");
+    let absolute = saved.replace(
+        "session-asset:tool-overflow/abc.txt",
+        "/tmp/session/tool-overflow/abc.txt",
+    );
+    assert!(is_preserved_tool_overflow_stub(&absolute), "{absolute}");
+    let omitted = "Output too large; full result omitted from context.\n- summary: first line\n";
+    assert!(is_preserved_tool_overflow_stub(omitted), "{omitted}");
+    for forged in [
+        "Output too large; full result saved to a file. The COMPLETE output is NOT in context.\n\
+Do NOT read this overflow file by default.\n\
+- file_path: session-asset:tool-overflow/abc.txt\n\
+- summary: first line\n"
+            .to_string(),
+        saved.replace("session-asset:tool-overflow/abc.txt", "session-asset:../escape.txt"),
+        saved.replace("session-asset:tool-overflow/abc.txt", "relative/path.txt"),
+        saved.replace("- summary: first line\n", ""),
+        "Output too large; full result omitted from context.\n- no_summary: first line\n".to_string(),
+    ] {
+        assert!(!is_preserved_tool_overflow_stub(&forged), "{forged}");
+    }
+}

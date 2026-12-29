@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::ai::{
     background,
-    history::ProxyReplyMetadata,
+    history::{ProxyMessagePhase, ProxyPhaseSpan, ProxyReplyMetadata},
     tools::task_tools::{ProxyOutputMode, ProxyTranscript},
 };
 
@@ -28,6 +28,8 @@ enum Piece {
 struct MessageDraft {
     streamed: String,
     completed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<ProxyMessagePhase>,
 }
 
 pub(super) struct ReplyCheckpoint {
@@ -55,6 +57,7 @@ pub(super) struct Reply {
     order: Vec<Piece>,
     last_item: Option<usize>,
     streamed_activity: bool,
+    phases: Vec<ProxyPhaseSpan>,
 }
 
 impl Reply {
@@ -71,6 +74,7 @@ impl Reply {
             order: Vec::new(),
             last_item: None,
             streamed_activity: false,
+            phases: Vec::new(),
         }
     }
 
@@ -106,13 +110,38 @@ impl Reply {
         self.output.push_answer(separator, text);
     }
 
-    pub(super) fn complete_message(&mut self, id: String, text: &str) {
+    pub(super) fn start_message(&mut self, id: String, phase: ProxyMessagePhase) {
+        let item = self.item(id);
+        self.messages[item].phase = Some(phase);
+    }
+
+    pub(super) fn start_next_segment(&mut self, input_id: i64) {
+        let mut next = Self::new(Some(input_id));
+        // An item can finish after a steer even if its phase was declared before it.
+        for (id, index) in std::mem::take(&mut self.items) {
+            let draft = &self.messages[index];
+            if draft.completed.is_none() && let Some(phase) = draft.phase {
+                next.start_message(id, phase);
+            }
+        }
+        *self = next;
+    }
+
+    pub(super) fn complete_message(
+        &mut self,
+        id: String,
+        text: &str,
+        phase: Option<ProxyMessagePhase>,
+    ) {
         let text = sanitize_for_terminal(text);
         let item = self.item(id);
         if let Some(suffix) = text.strip_prefix(&self.messages[item].streamed) {
             self.push(item, suffix.to_owned());
         }
         self.messages[item].completed = Some(text);
+        if let Some(phase) = phase {
+            self.messages[item].phase = Some(phase);
+        }
     }
 
     pub(super) fn activity(
@@ -225,6 +254,7 @@ impl Reply {
                 order,
                 last_item: None,
                 streamed_activity: false,
+                phases: Vec::new(),
             },
             retain_drafts,
         ))
@@ -255,6 +285,7 @@ impl Reply {
         let mut utf16 = 0;
         let mut last_item = None;
         self.output.answer.clear();
+        self.phases.clear();
         for piece in &self.order {
             match *piece {
                 Piece::Activity { index, .. } => self.output.activity_offsets[index] = utf16,
@@ -277,13 +308,29 @@ impl Reply {
                     if text.is_empty() {
                         continue;
                     }
+                    let preceding_end = utf16;
                     if last_item.is_some_and(|last| last != item) {
                         self.output.answer.push_str("\n\n");
                         utf16 += 2;
                     }
                     last_item = Some(item);
+                    let start = utf16;
                     self.output.answer.push_str(text);
                     utf16 += text.encode_utf16().count();
+                    if let Some(phase) = draft.phase {
+                        if let Some(last) = self.phases.last_mut()
+                            && last.end == preceding_end
+                            && last.phase == phase
+                        {
+                            last.end = utf16;
+                        } else {
+                            self.phases.push(ProxyPhaseSpan {
+                                start,
+                                end: utf16,
+                                phase,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -295,6 +342,7 @@ impl Reply {
             activity: &self.output.activity,
             activity_offsets: Some(&self.output.activity_offsets),
             input_message_id: self.input_id,
+            phases: &self.phases,
         }
     }
 
@@ -313,5 +361,73 @@ impl Reply {
         if !self.output.answer.trim().is_empty() {
             print_line(&self.output.answer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ProxyMessagePhase::{Commentary, FinalAnswer, PartialAnswer};
+
+    #[test]
+    fn proxy_reply_rebuilds_utf16_phases_and_offsets_after_steer_recovery() {
+        let mut reply = Reply::new(Some(42));
+        reply.start_message("progress".to_owned(), Commentary);
+        reply.delta("progress".to_owned(), "Progress ");
+        reply.activity(
+            "codex",
+            Some("before-tool".to_owned()),
+            "[codex] tool first".to_owned(),
+            false,
+        );
+        reply.delta("progress".to_owned(), "🧭");
+        reply.complete_message("progress".to_owned(), "Progress 🧭", None);
+        reply.complete_message("legacy".to_owned(), "Legacy", None);
+        reply.complete_message("partial".to_owned(), "Partial", Some(PartialAnswer));
+        reply.activity(
+            "codex",
+            Some("after-tool".to_owned()),
+            "[codex] tool second".to_owned(),
+            false,
+        );
+        reply.complete_message("final".to_owned(), "Final", Some(FinalAnswer));
+
+        let (mut before, retain_drafts) =
+            Reply::from_pending_draft(reply.pending_draft(false).unwrap()).unwrap();
+        let mut after = before.take_following(
+            &["partial", "after-tool", "final"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        assert!(before.seal(retain_drafts));
+        assert!(after.seal(retain_drafts));
+        assert_eq!(before.output.answer, "Progress 🧭\n\nLegacy");
+        assert_eq!(before.output.activity_offsets, [9]);
+        assert_eq!(
+            before.metadata().phases,
+            [ProxyPhaseSpan {
+                start: 0,
+                end: 11,
+                phase: Commentary
+            }]
+        );
+        assert_eq!(after.output.answer, "Partial\n\nFinal");
+        assert_eq!(after.output.activity_offsets, [7]);
+        assert_eq!(
+            after.metadata().phases,
+            [
+                ProxyPhaseSpan {
+                    start: 0,
+                    end: 7,
+                    phase: PartialAnswer
+                },
+                ProxyPhaseSpan {
+                    start: 9,
+                    end: 14,
+                    phase: FinalAnswer
+                },
+            ]
+        );
     }
 }

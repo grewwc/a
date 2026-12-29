@@ -5,16 +5,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+use aios_kernel::primitives::LlmUsageReceipt;
 use serde_json::Value;
 
 use crate::ai::{
-    background::{capture_serve_frames, has_captured_serve_frame, with_serve_live_streaming_for_test},
+    background::{
+        capture_serve_frames, has_captured_serve_frame, with_serve_live_streaming_for_test,
+    },
     history::{
-        ProxyDeliveryAttempt, StoredMessage, begin_proxy_delivery_attempt, proxy_input_images,
-        proxy_side_note_author, read_proxy_delivery_attempt, read_proxy_delivery_reply,
-        save_proxy_delivery_reply, truncate_history_messages,
+        ProxyDeliveryAttempt, ProxySideNoteResolution, StoredMessage, begin_proxy_delivery_attempt,
+        proxy_input_images, proxy_side_note_author, read_proxy_delivery_attempt,
+        read_proxy_delivery_reply, save_proxy_delivery_reply, truncate_history_messages,
     },
     provider::ReasoningEffort,
+    tools::storage::token_usage_store,
     tools::task_tools::flush_pending_usage_settlements,
 };
 
@@ -168,6 +172,156 @@ fn submit_with_note_after_preview(app: &mut App) -> (String, Vec<(ServeLiveKind,
 }
 
 #[test]
+fn proxy_app_server_persists_phases_and_tool_failure_at_their_offsets() {
+    use crate::ai::history::{ProxyMessagePhase::*, ProxyPhaseSpan};
+
+    for backend in BACKENDS {
+        let fixture = Fixture::new(backend, "serve-phased-reply");
+        let mut app = fixture.app();
+        let (result, _) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+        result.unwrap();
+        let rows = fixture.rows(&app);
+        assert_eq!(rows.len(), 2);
+        let reply = &rows[1];
+        assert_eq!(reply.message.content, "Preview 🧭\n\nPartial\n\nFinal");
+        assert_eq!(reply.proxy_input_message_id, Some(rows[0].message_id));
+        assert_eq!(
+            reply.proxy_phases,
+            [
+                ProxyPhaseSpan {
+                    start: 0,
+                    end: 10,
+                    phase: Commentary
+                },
+                ProxyPhaseSpan {
+                    start: 12,
+                    end: 19,
+                    phase: PartialAnswer
+                },
+                ProxyPhaseSpan {
+                    start: 21,
+                    end: 26,
+                    phase: FinalAnswer
+                },
+            ]
+        );
+        let backend = backend.as_str();
+        assert_eq!(
+            reply.proxy_activity,
+            [
+                format!("[{backend}] web search: fixture query"),
+                format!("[{backend}] tool lookup"),
+                format!("[{backend}] Failed — tool lookup"),
+            ]
+        );
+        assert_eq!(
+            reply.proxy_activity_offsets.as_deref(),
+            Some(&[10, 10, 19][..])
+        );
+    }
+}
+
+fn proxy_activity_payloads(frames: &[(ServeLiveKind, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pending: Option<(usize, String)> = None;
+    for (kind, payload) in frames {
+        match kind {
+            ServeLiveKind::ProxyActivity => out.push(payload.clone()),
+            ServeLiveKind::JsonStart => {
+                let (header, text) = payload.split_once('\n').expect("json start header");
+                let (name, bytes) = header.split_once(' ').expect("json start kind");
+                if name == "proxy_activity" {
+                    pending = Some((bytes.parse().expect("json byte length"), text.to_owned()));
+                }
+            }
+            ServeLiveKind::JsonChunk => {
+                if let Some((_, text)) = pending.as_mut() {
+                    text.push_str(payload);
+                }
+            }
+            ServeLiveKind::JsonEnd => {
+                if let Some((expected, mut text)) = pending.take() {
+                    text.push_str(payload);
+                    assert_eq!(text.len(), expected);
+                    out.push(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn proxy_app_server_preserves_full_long_command_in_frames_and_history() {
+    for backend in BACKENDS {
+        let fixture = Fixture::new(backend, "serve-long-command");
+        let mut app = fixture.app();
+        let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+        result.unwrap();
+        let command = fs::read_to_string(fixture.root.join("long-command")).unwrap();
+        assert!(
+            command.len() > 4_000,
+            "fixture command must exceed one atomic frame"
+        );
+        let tag = format!("[{}] ", backend.as_str());
+        let expected = vec![
+            format!("{tag}command: {command}"),
+            format!("{tag}Failed — command: {command}"),
+        ];
+        let rows = fixture.rows(&app);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].message.content, "Done");
+        assert_eq!(rows[1].proxy_activity, expected);
+        assert_eq!(rows[1].proxy_activity_offsets, Some(vec![0, 0]));
+        assert!(
+            frames
+                .iter()
+                .all(|(_, payload)| payload.len() <= crate::ai::background::MAX_SERVE_FRAME_BYTES)
+        );
+        let payloads = proxy_activity_payloads(&frames);
+        assert_eq!(payloads.len(), expected.len());
+        for (index, (payload, text)) in payloads.iter().zip(&expected).enumerate() {
+            let value: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(value["text"].as_str(), Some(text.as_str()));
+            assert_eq!(value["proxy_input_message_id"], rows[0].message_id);
+            assert_eq!(value["proxy_activity_index"], index);
+        }
+    }
+}
+
+#[test]
+fn proxy_app_server_keeps_item_phase_across_confirmed_steer() {
+    use crate::ai::history::{ProxyMessagePhase, ProxyPhaseSpan};
+
+    for scenario in ["serve-phased-steer-repeat", "serve-phased-steer"] {
+        for backend in [BackendId::TRAECLI, BackendId::CODEX] {
+            let fixture = Fixture::new(backend, scenario);
+            let mut app = fixture.app();
+            submit_with_note_after_preview(&mut app);
+            let rows = fixture.rows(&app);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.message.content.as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                [INITIAL, "Preview 🧭", NOTE, "Working 🧭"]
+            );
+            assert_eq!(rows[3].proxy_input_message_id, Some(rows[2].message_id));
+            assert_eq!(
+                rows[3].proxy_phases,
+                [ProxyPhaseSpan {
+                    start: 0,
+                    end: 10,
+                    phase: ProxyMessagePhase::Commentary,
+                }],
+                "{backend:?} {scenario}"
+            );
+            assert_eq!(fixture.wire("turn/steer").len(), 1);
+        }
+    }
+}
+
+#[test]
 fn same_turn_steers_follow_live_previews_preserve_order_and_settle_usage_once() {
     for backend in BACKENDS {
         let fixture = Fixture::new(backend, "serve-live");
@@ -181,7 +335,14 @@ fn same_turn_steers_follow_live_previews_preserve_order_and_settle_usage_once() 
         let first_image = fixture.root.join("first image.png");
         fs::write(&first_image, "fixture image").unwrap();
         let uploads = [("first image.png".to_owned(), first_image.clone())];
+        let receipt = LlmUsageReceipt {
+            backend: backend.as_str(),
+            thread_id: fs::read_to_string(fixture.root.join("thread-id")).unwrap(),
+            turn_id: "active-turn".to_owned(),
+        };
         let (ids, frames) = run(async {
+            // Hold receipt persistence until the proxy has finished the turn.
+            let drain_guard = token_usage_store::drain_lock();
             let enqueue = async {
                 wait_for_preview_activity().await;
                 [NOTE, NOTE, &note_with_image].map(|text| queue(&history, text))
@@ -189,9 +350,15 @@ fn same_turn_steers_follow_live_previews_preserve_order_and_settle_usage_once() 
             let (result, ids) =
                 tokio::join!(submit_in_mode(&mut app, INITIAL, true, &uploads), enqueue);
             result.unwrap();
+            assert_eq!(
+                token_usage_store::inflight_total_for_test(&receipt),
+                Some(27)
+            );
+            drop(drain_guard);
             ids
         });
         flush_pending_usage_settlements(Instant::now() + Duration::from_secs(4), false).unwrap();
+        assert_eq!(token_usage_store::inflight_total_for_test(&receipt), None);
         let starts = fixture.wire("turn/start");
         assert_eq!(starts.len(), 1, "{backend:?}");
         assert_eq!(starts[0]["params"]["input"][0]["text"], INITIAL);
@@ -294,9 +461,56 @@ fn same_turn_steers_follow_live_previews_preserve_order_and_settle_usage_once() 
             (usage[0].cached_prompt_tokens, usage[0].reasoning_tokens),
             (3, 2)
         );
-        let receipt = usage[0].attribution.receipt.as_ref().unwrap();
-        assert_eq!(receipt.turn_id, "active-turn");
-        assert_eq!(receipt.backend, backend.as_str());
+        assert_eq!(usage[0].attribution.receipt.as_ref(), Some(&receipt));
+    }
+}
+
+#[test]
+fn proxy_steer_commit_error_still_settles_observed_usage() {
+    for backend in BACKENDS {
+        let fixture = Fixture::new(backend, "serve-steer-commit-error");
+        let mut app = fixture.app();
+        let history = app.session_history_file.clone();
+        let receipt = LlmUsageReceipt {
+            backend: backend.as_str(),
+            thread_id: fs::read_to_string(fixture.root.join("thread-id")).unwrap(),
+            turn_id: "active-turn".to_owned(),
+        };
+        run(async {
+            let drain_guard = token_usage_store::drain_lock();
+            let enqueue = async {
+                wait_for_preview_activity().await;
+                let conn = rusqlite::Connection::open(&history).unwrap();
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_steered_note BEFORE INSERT ON messages WHEN NEW.role = 'user'
+                     BEGIN SELECT RAISE(ABORT, 'fixture steer commit failure'); END;",
+                ).unwrap();
+                queue(&history, NOTE);
+            };
+            let (result, ()) = tokio::join!(submit_in_mode(&mut app, INITIAL, true, &[]), enqueue);
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("fixture steer commit failure"),
+                "{error}"
+            );
+            assert_eq!(
+                token_usage_store::inflight_total_for_test(&receipt),
+                Some(30)
+            );
+            drop(drain_guard);
+        });
+        flush_pending_usage_settlements(Instant::now() + Duration::from_secs(4), false).unwrap();
+        assert_eq!(token_usage_store::inflight_total_for_test(&receipt), None);
+        let model = format!("fixture-steer-usage-{}", backend.as_str());
+        let rows =
+            token_usage_store::query_grouped(None, token_usage_store::UsageGroup::Model).unwrap();
+        let settled = rows.iter().find(|row| row.label == model).unwrap();
+        assert_eq!(
+            (settled.calls, settled.input, settled.output, settled.total),
+            (1, 25, 5, 30)
+        );
+        assert_eq!(fixture.wire("turn/steer").len(), 1);
+        assert_eq!(list_pending_web_side_notes(&history).unwrap().len(), 1);
     }
 }
 
@@ -383,123 +597,117 @@ fn proxy_accepts_steer_during_an_admitted_follow_up_turn() {
 }
 
 #[test]
-fn proxy_missing_thread_releases_pending_delivery_and_retries_on_next_submission() {
-    for backend in BACKENDS {
-        let fixture = Fixture::new(backend, "serve-missing-thread");
-        let mut app = fixture.app();
-        let old_thread = uuid::Uuid::new_v4().to_string();
-        let replacement = fs::read_to_string(fixture.root.join("thread-id")).unwrap();
-        let cwd = runtime_ctx::effective_cwd().unwrap();
-        let identity = identity(&app).unwrap();
-        save_proxy_thread(&mut app, &cwd, &identity, Some(&old_thread), true).unwrap();
-        let history = app.session_history_file.clone();
-        let previous = append_serve_input(&app, "Previous input", backend, &[]).unwrap();
-        let delivery_id = queue(&history, NOTE);
-        let attempt = ProxyDeliveryAttempt {
-            backend: backend.as_str().to_owned(),
-            thread_id: old_thread.clone(),
-            turn_id: Some("previous-turn".to_owned()),
-            delivery_id: delivery_id.clone(),
-            submission_id: (backend == BackendId::TRAECLI).then(|| uuid::Uuid::new_v4().to_string()),
-        };
-        begin_proxy_delivery_attempt(&history, &attempt).unwrap();
-        let metadata = ProxyReplyMetadata {
-            input_message_id: Some(previous),
-            ..Default::default()
-        };
-        let prefix = "Confirmed reply prefix";
-        if backend == BackendId::CODEX {
-            let mut draft = reply::Reply::new(Some(previous));
-            draft.complete_message("prefix".to_owned(), prefix);
-            draft.complete_message("unconfirmed".to_owned(), "Unconfirmed old reply");
-            save_proxy_delivery_reply(
-                &history,
-                &attempt,
-                prefix,
-                metadata,
-                draft.pending_draft(false).unwrap(),
-            )
-            .unwrap();
-        } else {
-            append_proxy_reply(&history, None, prefix.to_owned(), metadata).unwrap();
-        }
-        let prefix_id = fixture.rows(&app)[1].message_id;
+fn proxy_codex_missing_thread_releases_pending_delivery_and_retries_on_next_submission() {
+    let backend = BackendId::CODEX;
+    let fixture = Fixture::new(backend, "serve-missing-thread");
+    let mut app = fixture.app();
+    let old_thread = uuid::Uuid::new_v4().to_string();
+    let replacement = fs::read_to_string(fixture.root.join("thread-id")).unwrap();
+    let cwd = runtime_ctx::effective_cwd().unwrap();
+    let identity = identity(&app).unwrap();
+    save_proxy_thread(&mut app, &cwd, &identity, Some(&old_thread), true).unwrap();
+    let history = app.session_history_file.clone();
+    let previous = append_serve_input(&app, "Previous input", backend, &[]).unwrap();
+    let delivery_id = queue(&history, NOTE);
+    let attempt = ProxyDeliveryAttempt {
+        backend: backend.as_str().to_owned(),
+        thread_id: old_thread.clone(),
+        turn_id: Some("previous-turn".to_owned()),
+        delivery_id: delivery_id.clone(),
+        submission_id: None,
+    };
+    begin_proxy_delivery_attempt(&history, &attempt).unwrap();
+    let metadata = ProxyReplyMetadata {
+        input_message_id: Some(previous),
+        ..Default::default()
+    };
+    let prefix = "Confirmed reply prefix";
+    let mut draft = reply::Reply::new(Some(previous));
+    draft.complete_message("prefix".to_owned(), prefix, None);
+    draft.complete_message("unconfirmed".to_owned(), "Unconfirmed old reply", None);
+    save_proxy_delivery_reply(
+        &history,
+        &attempt,
+        prefix,
+        metadata,
+        draft.pending_draft(false).unwrap(),
+    )
+    .unwrap();
+    let prefix_id = fixture.rows(&app)[1].message_id;
 
-        let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
-        result.unwrap();
-        let rows = fixture.rows(&app);
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[2].message.content, INITIAL);
-        assert_eq!(rows[3].message.content, "Preview 🧭");
-        assert_eq!(rows[1].message_id, prefix_id);
-        assert_eq!(rows[1].message.content, prefix);
-        assert_eq!(
-            fixture.wire("thread/resume")[0]["params"]["threadId"],
-            old_thread
-        );
-        assert_eq!(fixture.wire("thread/start").len(), 1);
-        let starts = fixture.wire("turn/start");
-        assert_eq!(starts.len(), 1);
-        assert_eq!(starts[0]["params"]["threadId"], replacement);
-        assert_eq!(starts[0]["params"]["input"][0]["text"], INITIAL);
-        assert!(fixture.wire("turn/steer").is_empty());
-        assert!(read_proxy_delivery_attempt(&history).unwrap().is_none());
-        assert!(read_proxy_delivery_reply(&history).unwrap().is_none());
-        let notes = list_pending_web_side_notes(&history).unwrap();
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].delivery_id.as_deref(), Some(delivery_id.as_str()));
-        assert_eq!(proxy_side_note_message_id(&history, &delivery_id, "user").unwrap(), None);
-        assert!(frames.iter().all(|(kind, _)| *kind != ServeLiveKind::ProxySideNote));
+    let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+    result.unwrap();
+    let rows = fixture.rows(&app);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[2].message.content, INITIAL);
+    assert_eq!(rows[3].message.content, "Preview 🧭");
+    assert_eq!(rows[1].message_id, prefix_id);
+    assert_eq!(rows[1].message.content, prefix);
+    assert_eq!(
+        fixture.wire("thread/resume")[0]["params"]["threadId"],
+        old_thread
+    );
+    assert_eq!(fixture.wire("thread/start").len(), 1);
+    let starts = fixture.wire("turn/start");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["params"]["threadId"], replacement);
+    assert_eq!(starts[0]["params"]["input"][0]["text"], INITIAL);
+    assert!(fixture.wire("turn/steer").is_empty());
+    assert!(read_proxy_delivery_attempt(&history).unwrap().is_none());
+    assert!(read_proxy_delivery_reply(&history).unwrap().is_none());
+    let notes = list_pending_web_side_notes(&history).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].delivery_id.as_deref(), Some(delivery_id.as_str()));
+    assert_eq!(
+        proxy_side_note_message_id(&history, &delivery_id, "user").unwrap(),
+        None
+    );
+    assert!(frames.iter().all(|(kind, _)| *kind != ServeLiveKind::ProxySideNote));
 
-        let mut reopened = fixture.app();
-        let (result, frames) = run(submit_in_mode(&mut reopened, "Continue", true, &[]));
-        result.unwrap();
-        assert_eq!(fixture.wire("thread/start").len(), 1);
-        let resumes = fixture.wire("thread/resume");
-        assert_eq!(resumes.len(), 2);
-        assert_eq!(resumes[1]["params"]["threadId"], replacement);
-        let steers = fixture.wire("turn/steer");
-        assert_eq!(steers.len(), 1);
-        assert_eq!(steers[0]["params"]["threadId"], replacement);
-        assert_eq!(steers[0]["params"]["input"][0]["text"], NOTE);
-        if let Some(old_submission) = &attempt.submission_id {
-            assert_ne!(steers[0]["params"]["submissionId"], old_submission.as_str());
-        } else {
-            assert_eq!(steers[0]["params"]["clientUserMessageId"], delivery_id);
-        }
-        let rows = fixture.rows(&reopened);
-        let contents: Vec<_> = rows
-            .iter()
-            .map(|row| row.message.content.as_str().unwrap())
-            .collect();
-        assert_eq!(
-            contents,
-            [
-                "Previous input",
-                prefix,
-                INITIAL,
-                "Preview 🧭",
-                "Continue",
-                "Resumed reply",
-                NOTE,
-                "Accepted note 1",
-            ]
-        );
-        assert_eq!(rows[1].message_id, prefix_id);
-        assert_eq!(rows[1].proxy_input_message_id, Some(previous));
-        assert_eq!(rows[7].proxy_input_message_id, Some(rows[6].message_id));
-        assert_eq!(
-            proxy_side_note_message_id(&history, &delivery_id, "user").unwrap(),
-            Some(rows[6].message_id)
-        );
-        assert_eq!(
-            frames.iter().filter(|(kind, _)| *kind == ServeLiveKind::ProxySideNote).count(),
-            1
-        );
-        assert!(list_pending_web_side_notes(&history).unwrap().is_empty());
-        assert!(read_proxy_delivery_attempt(&history).unwrap().is_none());
-        assert!(read_proxy_delivery_reply(&history).unwrap().is_none());
-    }
+    let mut reopened = fixture.app();
+    let (result, frames) = run(submit_in_mode(&mut reopened, "Continue", true, &[]));
+    result.unwrap();
+    assert_eq!(fixture.wire("thread/start").len(), 1);
+    let resumes = fixture.wire("thread/resume");
+    assert_eq!(resumes.len(), 2);
+    assert_eq!(resumes[1]["params"]["threadId"], replacement);
+    let steers = fixture.wire("turn/steer");
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0]["params"]["threadId"], replacement);
+    assert_eq!(steers[0]["params"]["input"][0]["text"], NOTE);
+    assert_eq!(steers[0]["params"]["clientUserMessageId"], delivery_id);
+    let rows = fixture.rows(&reopened);
+    let contents: Vec<_> = rows
+        .iter()
+        .map(|row| row.message.content.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        contents,
+        [
+            "Previous input",
+            prefix,
+            INITIAL,
+            "Preview 🧭",
+            "Continue",
+            "Resumed reply",
+            NOTE,
+            "Accepted note 1",
+        ]
+    );
+    assert_eq!(rows[1].message_id, prefix_id);
+    assert_eq!(rows[1].proxy_input_message_id, Some(previous));
+    assert_eq!(rows[7].proxy_input_message_id, Some(rows[6].message_id));
+    assert_eq!(
+        proxy_side_note_message_id(&history, &delivery_id, "user").unwrap(),
+        Some(rows[6].message_id)
+    );
+    assert_eq!(
+        frames.iter().filter(|(kind, _)| *kind == ServeLiveKind::ProxySideNote).count(),
+        1
+    );
+    assert!(list_pending_web_side_notes(&history).unwrap().is_empty());
+    assert!(read_proxy_delivery_attempt(&history).unwrap().is_none());
+    assert!(read_proxy_delivery_reply(&history).unwrap().is_none());
 }
 
 #[test]
@@ -536,6 +744,105 @@ fn proxy_legacy_startup_relays_explicit_input_and_retains_pending_note() {
         let notes = list_pending_web_side_notes(&app.session_history_file).unwrap();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].delivery_id.as_deref(), Some(delivery_id.as_str()));
+    }
+}
+
+#[test]
+fn proxy_traecli_exec_fallback_keeps_admission_after_a_missing_thread() {
+    for resolution in [
+        ProxySideNoteResolution::Delivered,
+        ProxySideNoteResolution::Discarded,
+    ] {
+        let fixture = Fixture::new(BackendId::TRAECLI, "serve-steer-missing-receipt");
+        let mut app = fixture.app();
+        let history = app.session_history_file.clone();
+        let (delivery, _) = submit_with_note_after_preview(&mut app);
+        let original = fixture.rows(&app);
+        let attempt = read_proxy_delivery_attempt(&history).unwrap().unwrap();
+        let steers = fixture.wire("turn/steer");
+        assert_eq!(steers.len(), 1);
+        assert_eq!(
+            steers[0]["params"]["submissionId"].as_str(),
+            attempt.submission_id.as_deref()
+        );
+        assert!(attempt.submission_id.is_some());
+
+        let replacement = uuid::Uuid::new_v4().to_string();
+        fs::write(fixture.root.join("thread-id"), &replacement).unwrap();
+        fs::write(fixture.root.join("exec-fallback"), b"").unwrap();
+        fs::write(fixture.root.join("exec-thread-missing"), b"").unwrap();
+        let mut reopened = fixture.app();
+        run(submit_in_mode(&mut reopened, "Via exec", true, &[]))
+            .0
+            .unwrap();
+        let exec = fixture.wire("exec");
+        assert_eq!(exec.len(), 2);
+        assert_eq!(exec[0]["argv"][1], "resume");
+        assert!(
+            exec[0]["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|arg| arg.as_str() == Some(attempt.thread_id.as_str()))
+        );
+        assert_ne!(exec[1]["argv"][1], "resume");
+        assert!(exec.iter().all(|call| call["prompt"] == "Via exec"));
+        let after_exec = fixture.rows(&reopened);
+        assert_eq!(after_exec[2].message_id, original[1].message_id + 2);
+        assert_eq!(after_exec[2].message.content, "Via exec");
+        assert_eq!(after_exec[3].message.content, "Legacy reply");
+        assert_eq!(
+            read_proxy_delivery_attempt(&history).unwrap().as_ref(),
+            Some(&attempt)
+        );
+
+        fs::remove_file(fixture.root.join("exec-fallback")).unwrap();
+        let mut reopened = fixture.app();
+        let (result, frames) = run(submit_in_mode(&mut reopened, "Via app-server", true, &[]));
+        result.unwrap();
+        assert_eq!(
+            fixture.wire("thread/resume")[0]["params"]["threadId"],
+            replacement
+        );
+        assert_eq!(
+            fixture.wire("turn/start")[1]["params"]["input"][0]["text"],
+            "Via app-server"
+        );
+        assert_eq!(fixture.wire("turn/steer"), steers);
+        assert!(frames.iter().any(|(kind, text)| {
+            *kind == ServeLiveKind::RequestError && text.contains("awaiting delivery confirmation")
+        }));
+        assert_eq!(fixture.rows(&reopened)[5].message.content, "Resumed reply");
+        assert_eq!(read_proxy_delivery_attempt(&history).unwrap(), Some(attempt));
+        let notes = list_pending_web_side_notes(&history).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].delivery_id.as_deref(), Some(delivery.as_str()));
+
+        let reserved = original[1].message_id + 1;
+        queue(&history, "New side note");
+        resolve_web_proxy_side_note(&history, &delivery, resolution).unwrap();
+        run(submit_in_mode(&mut reopened, "Drain queue", true, &[]))
+            .0
+            .unwrap();
+        assert!(list_pending_web_side_notes(&history).unwrap().is_empty());
+        assert!(read_proxy_delivery_attempt(&history).unwrap().is_none());
+        let after_resolution = fixture.wire("turn/steer");
+        assert_eq!(after_resolution.len(), 2);
+        assert_eq!(after_resolution[0], steers[0]);
+        assert_eq!(
+            after_resolution[1]["params"]["input"][0]["text"],
+            "New side note"
+        );
+        assert_eq!(
+            proxy_side_note_message_id(&history, &delivery, "user").unwrap(),
+            (resolution == ProxySideNoteResolution::Delivered).then_some(reserved)
+        );
+        let rows = fixture.rows(&reopened);
+        assert_eq!(rows[1].message_id, original[1].message_id);
+        if resolution == ProxySideNoteResolution::Delivered {
+            assert_eq!(rows[2].message_id, reserved);
+            assert_eq!(rows[2].message.content, NOTE);
+        }
     }
 }
 
@@ -1334,6 +1641,189 @@ fn proxy_traecli_keeps_completed_reply_when_steer_receipt_is_missing() {
         attempt.submission_id.as_deref()
     );
     assert_eq!(fixture.wire("thread/resume").len(), 1);
+}
+
+#[test]
+fn proxy_traecli_missing_thread_keeps_the_note_pending_until_manual_resolution() {
+    for resolution in [
+        ProxySideNoteResolution::Delivered,
+        ProxySideNoteResolution::Discarded,
+    ] {
+        let fixture = Fixture::new(BackendId::TRAECLI, "serve-steer-missing-receipt");
+        let mut app = fixture.app();
+        let history = app.session_history_file.clone();
+        let (delivery, _) = submit_with_note_after_preview(&mut app);
+        let attempt = read_proxy_delivery_attempt(&history).unwrap().unwrap();
+        assert_eq!(attempt.delivery_id, delivery);
+        let original_steer = fixture.wire("turn/steer");
+        assert_eq!(original_steer.len(), 1);
+        assert_eq!(original_steer[0]["params"]["input"][0]["text"], NOTE);
+        assert_eq!(
+            original_steer[0]["params"]["submissionId"].as_str(),
+            attempt.submission_id.as_deref()
+        );
+        let original_reply = fixture.rows(&app)[1].message_id;
+        drop(app);
+
+        let replacement = uuid::Uuid::new_v4().to_string();
+        fs::write(fixture.root.join("thread-id"), &replacement).unwrap();
+        fs::write(fixture.root.join("missing-thread"), b"").unwrap();
+        let mut reopened = fixture.app();
+        run(submit_in_mode(&mut reopened, "Continue", true, &[]))
+            .0
+            .unwrap();
+        assert_eq!(
+            fixture.wire("thread/resume")[0]["params"]["threadId"],
+            attempt.thread_id
+        );
+        assert_eq!(fixture.wire("thread/start").len(), 2);
+        assert_eq!(
+            fixture.wire("turn/start")[1]["params"]["threadId"],
+            replacement
+        );
+        assert_eq!(fixture.wire("turn/steer"), original_steer);
+        assert_eq!(read_proxy_delivery_attempt(&history).unwrap(), Some(attempt));
+        let notes = list_pending_web_side_notes(&history).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].delivery_id.as_deref(), Some(delivery.as_str()));
+        assert_eq!(
+            proxy_side_note_message_id(&history, &delivery, "user").unwrap(),
+            None
+        );
+        drop(reopened);
+
+        let next = queue(&history, "New side note");
+        resolve_web_proxy_side_note(&history, &delivery, resolution).unwrap();
+        assert!(read_proxy_delivery_attempt(&history).unwrap().is_none());
+        let mut reopened = fixture.app();
+        run(submit_in_mode(&mut reopened, "Drain queue", true, &[]))
+            .0
+            .unwrap();
+        assert!(list_pending_web_side_notes(&history).unwrap().is_empty());
+        let steers = fixture.wire("turn/steer");
+        assert_eq!(steers.len(), 2);
+        assert_eq!(steers[0], original_steer[0]);
+        assert_eq!(steers[1]["params"]["threadId"], replacement);
+        assert_eq!(steers[1]["params"]["input"][0]["text"], "New side note");
+        assert_eq!(fixture.wire("turn/start").len(), 3);
+        assert_eq!(fixture.wire("thread/start").len(), 2);
+        let rows = fixture.rows(&reopened);
+        assert_eq!(rows[1].message_id, original_reply);
+        assert_eq!(rows[1].message.content, "Preview 🧭\n\nFinal");
+        let resolved = usize::from(resolution == ProxySideNoteResolution::Delivered);
+        assert_eq!(rows[3 + resolved].message.content, "Resumed reply");
+        assert_eq!(
+            rows.iter().filter(|row| row.message.content == NOTE).count(),
+            resolved
+        );
+        let next_id = proxy_side_note_message_id(&history, &next, "user")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.last().unwrap().proxy_input_message_id, Some(next_id));
+    }
+}
+
+#[test]
+fn proxy_traecli_manual_resolution_unblocks_the_queue_without_readmitting_the_original() {
+    for (scenario, resolution) in [
+        (
+            "serve-steer-missing-receipt",
+            ProxySideNoteResolution::Delivered,
+        ),
+        (
+            "serve-steer-missing-submission-result",
+            ProxySideNoteResolution::Discarded,
+        ),
+    ] {
+        let fixture = Fixture::new(BackendId::TRAECLI, scenario);
+        let mut app = fixture.app();
+        let history = app.session_history_file.clone();
+        let (delivery, _) = submit_with_note_after_preview(&mut app);
+        let queue_file = side_note_file(&history, None);
+        let stale_queue = fs::read(&queue_file).unwrap();
+        drop(app);
+
+        let mut reopened = fixture.app();
+        run(submit_in_mode(&mut reopened, "Continue", true, &[]))
+            .0
+            .unwrap();
+        let before = fixture.rows(&reopened);
+        assert_eq!(before.len(), 4);
+        assert_eq!(before[2].message.content, "Continue");
+        assert_eq!(before[3].message.content, "Resumed reply");
+        assert_eq!(fixture.wire("turn/steer").len(), 1);
+        assert_eq!(
+            read_proxy_delivery_attempt(&history)
+                .unwrap()
+                .unwrap()
+                .delivery_id,
+            delivery
+        );
+        resolve_web_proxy_side_note(&history, &delivery, resolution).unwrap();
+        assert!(read_proxy_delivery_attempt(&history).unwrap().is_none());
+        assert!(list_pending_web_side_notes(&history).unwrap().is_empty());
+
+        // Simulate a crash after SQLite commit and before the JSONL acknowledgement.
+        fs::write(queue_file, stale_queue).unwrap();
+        resolve_web_proxy_side_note(&history, &delivery, resolution).unwrap();
+        assert!(list_pending_web_side_notes(&history).unwrap().is_empty());
+        let next = queue(&history, "New side note");
+        let (result, frames) = run(submit_in_mode(&mut reopened, "Drain queue", true, &[]));
+        result.unwrap();
+        assert!(list_pending_web_side_notes(&history).unwrap().is_empty());
+        let steers = fixture.wire("turn/steer");
+        assert_eq!(steers.len(), 2);
+        assert_eq!(steers[0]["params"]["input"][0]["text"], NOTE);
+        assert_eq!(steers[1]["params"]["input"][0]["text"], "New side note");
+        let starts = fixture.wire("turn/start");
+        let prompts: Vec<_> = starts
+            .iter()
+            .map(|start| start["params"]["input"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(prompts, [INITIAL, "Continue", "Drain queue"]);
+
+        let rows = fixture.rows(&reopened);
+        let delivered = resolution == ProxySideNoteResolution::Delivered;
+        let later_input = 2 + usize::from(delivered);
+        if delivered {
+            assert_eq!(rows[2].message.content, NOTE);
+            assert_eq!(
+                proxy_side_note_message_id(&history, &delivery, "user").unwrap(),
+                Some(rows[2].message_id)
+            );
+        }
+        for (actual, prior) in rows[..2]
+            .iter()
+            .chain(&rows[later_input..later_input + 2])
+            .zip(&before)
+        {
+            assert_eq!(actual.message_id, prior.message_id);
+            assert_eq!(actual.message, prior.message);
+            assert_eq!(actual.proxy_input_message_id, prior.proxy_input_message_id);
+        }
+        assert_eq!(rows[1].message.content, "Preview 🧭\n\nFinal");
+        assert_eq!(rows[1].proxy_input_message_id, Some(rows[0].message_id));
+        assert_eq!(
+            rows[later_input + 1].proxy_input_message_id,
+            Some(rows[later_input].message_id)
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.message.content == NOTE)
+                .count(),
+            usize::from(delivered)
+        );
+        let next_id = proxy_side_note_message_id(&history, &next, "user")
+            .unwrap()
+            .unwrap();
+        let note_frames: Vec<_> = frames
+            .iter()
+            .filter(|(kind, _)| *kind == ServeLiveKind::ProxySideNote)
+            .map(|(_, payload)| payload.as_str())
+            .collect();
+        assert_eq!(note_frames, [next_id.to_string()]);
+        assert_eq!(rows.last().unwrap().proxy_input_message_id, Some(next_id));
+    }
 }
 
 #[test]

@@ -880,7 +880,7 @@ for (const phone of [true, false]) test((phone ? "phone" : "desktop") + " sessio
   assert.equal(meta["white-space"], "nowrap");
   if (phone) {
     assert.equal(bar.display, "grid");
-    assert.equal(bar["grid-template-columns"], "minmax(0,1fr) auto auto auto");
+    assert.equal(bar["grid-template-columns"], "minmax(0,1fr) auto auto auto auto");
     assert.equal(bar["flex-shrink"], "0");
     assert.equal(title["grid-column"], "1");
     assert.equal(title["grid-row"], "1");
@@ -1521,6 +1521,40 @@ for (const width of [390, 1280]) {
     await reloaded.h.activateSummary(reloaded.first);
     reloaded.h.flushToggles();
     assert.equal((await mount(reloaded.h.stored.get("serve.foldopen"))).first.open, false);
+  });
+
+  for (const [backend, label] of [["traecli", "TraeCLI"], ["codex", "codex"]]) test(`long ${label} commands wrap fully in history and stay escaped at ${width}px`, async () => {
+    const h = sessionFoldHarness(width);
+    vm.runInContext(between("const esc =", "\n"), h.context);
+    const tag = "[" + backend + "] ";
+    const command = "/usr/bin/zsh -lc 'printf \"%s\\n\" \"<b>quoted</b> 'single' 中文 🧭\" && cargo test --bin a -- --nocapture'\n# trailing 🚀 "
+      + "长参数🙂".repeat(1000);
+    assert.ok(command.length > 4000, "the fixture command exceeds one SSE frame");
+    const steps = [tag + "command: " + command, tag + "Failed — command: " + command];
+    await h.context.loadHistory({
+      messages: [{ role: "assistant", message_id: 50, content: "saved reply", proxy_activity: steps }],
+      histTotal: 1, showAll: true,
+    });
+    const group = h.elements.msgs.querySelector(".traecli-activity-group");
+    const details = group.querySelector("details");
+    assert.equal(details.querySelector("summary").textContent, label + " activity · 2 · 1 failed");
+    assert.equal(details.open, false);
+    const rows = [...details.querySelectorAll(".live-command-output")];
+    const escapeHtml = (value) => value.replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+    assert.deepEqual(rows.map((row) => row.innerHTML), steps.map(escapeHtml));
+    assert.equal(rows[1].classList.contains("err"), true);
+    assert.ok(rows[0].innerHTML.includes("&lt;b&gt;quoted&lt;/b&gt;"), "HTML is escaped");
+    assert.ok(!rows[0].innerHTML.includes("<b>quoted</b>"), "raw HTML is not injected");
+    const rule = responsiveRule(".msg.asst.command-output", width <= 700);
+    assert.equal(rule["white-space"], "pre-wrap");
+    assert.equal(rule["overflow-wrap"], "anywhere");
+    assert.equal(rule["word-break"], "break-word");
+    assert.equal(rule["text-overflow"], undefined);
+    assert.equal(rule["overflow"], undefined);
+    assert.equal(rule["-webkit-line-clamp"], undefined);
+    await h.activateSummary(details, width <= 700 ? 1 : 0);
+    h.flushToggles();
+    assert.equal(details.open, true);
   });
 
   test(`merged Codex history activity restores an open legacy group at ${width}px`, async () => {
@@ -3535,6 +3569,25 @@ for (const extra of [
   assert.deepEqual(keys.submissions, []);
   assert.deepEqual(h.requests, []);
   assert.equal(h.elements.prompt.value, "keep this draft");
+});
+
+for (const phone of [false, true]) test(`${phone ? "phone" : "desktop"} selection loads an idle session's side-note resolution controls`, async () => {
+  const h = harness({ phone });
+  loadChat(h);
+  h.sideNotes.push({ from: "user", content: "Unconfirmed", delivery_id: "pending",
+    delivery_unconfirmed: true, delivery_resolvable: true });
+
+  await h.select("target-session");
+  await new Promise(setImmediate);
+
+  assert.deepEqual(h.requests.filter(({ path }) => path.endsWith("/side-notes")), [
+    { path: "/sessions/target-session/side-notes", method: "GET", body: null },
+  ]);
+  assert.equal(h.elements.sidequeue.hidden, false);
+  const list = h.elements.sidequeuelist;
+  assert.equal(list.querySelector(".side-note-text").textContent, "Unconfirmed");
+  assert.deepEqual(list.querySelector(".side-note-actions").children.map(button => [button.textContent, button.disabled]),
+    [["标记已送达", false], ["丢弃", false]]);
 });
 
 test("desktop side-note queue lists waiting notes and clears after drain", async () => {

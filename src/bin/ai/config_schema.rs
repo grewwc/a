@@ -313,9 +313,6 @@ impl AiConfig {
     /// When true, persist the per-session DecisionLog sidecar JSONL file.
     /// Default true; the in-memory DecisionLogStore remains enabled.
     pub const DECISION_LOG_PERSIST_ENABLE: &str = "ai.decision_log.persist.enable";
-    /// When false, disable recording LLM token usage to the SQLite stats
-    /// table. Default true.
-    pub const TOKEN_USAGE_ENABLE: &str = "ai.token_usage.enable";
     /// SQLite database path for token usage stats. Defaults to
     /// `~/.config/rust_tools/token_usage.db`.
     pub const TOKEN_USAGE_DB: &str = "ai.token_usage.db";

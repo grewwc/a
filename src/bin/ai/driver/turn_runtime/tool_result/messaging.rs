@@ -487,25 +487,36 @@ fn prepare_tool_result_for_current_turn(
     } else {
         let content_for_terminal =
             build_large_current_turn_terminal_preview(&tool_call.function.name, content);
-        let path =
-            write_current_turn_tool_overflow_file(app, &tool_call.function.name, content).ok();
-        let mut content_for_model =
-            build_current_turn_tool_overflow_stub(path.as_ref(), &tool_call.function.name, content);
-        let anchors = current_tool_result_recall_anchors(tool_call);
-        if !anchors.is_empty() {
-            content_for_model.push_str("- original_call:\n");
-            for anchor in anchors {
-                content_for_model.push_str("  ");
-                content_for_model.push_str(&anchor);
-                content_for_model.push('\n');
+        match write_current_turn_tool_overflow_file(app, &tool_call.function.name, content) {
+            Ok(path) => {
+                let mut content_for_model = build_current_turn_tool_overflow_stub(
+                    &path,
+                    &tool_call.function.name,
+                    content,
+                );
+                let anchors = current_tool_result_recall_anchors(tool_call);
+                if !anchors.is_empty() {
+                    content_for_model.push_str("- original_call:\n");
+                    for anchor in anchors {
+                        content_for_model.push_str("  ");
+                        content_for_model.push_str(&anchor);
+                        content_for_model.push('\n');
+                    }
+                }
+                content_for_model.push_str(
+                    "- context_policy: result exceeded the current-turn raw hard cap; use the previews and original_call anchors first. Read the overflow archive only when exact omitted text is required.\n",
+                );
+                PreparedToolResult {
+                    content_for_model,
+                    content_for_terminal,
+                }
             }
-        }
-        content_for_model.push_str(
-            "- context_policy: result exceeded the current-turn raw hard cap; use the previews and original_call anchors first. Read the overflow archive only when exact omitted text is required.\n",
-        );
-        PreparedToolResult {
-            content_for_model,
-            content_for_terminal,
+            // History is truth: an unarchived result must stay inline rather
+            // than being replaced by a summary-only stub.
+            Err(_) => PreparedToolResult {
+                content_for_model: content.to_string(),
+                content_for_terminal,
+            },
         }
     };
     annotate_tool_result_evidence_status(app, tool_call, content, &mut prepared);
@@ -556,25 +567,18 @@ fn write_current_turn_tool_overflow_file(
 }
 
 fn build_current_turn_tool_overflow_stub(
-    path: Option<&PathBuf>,
+    path: &PathBuf,
     tool_name: &str,
     content: &str,
 ) -> String {
-    let mut out = if let Some(path) = path {
-        format!(
-            "Output too large for current-turn raw context; full `{tool_name}` result saved to overflow archive.\n\
-             The COMPLETE output is NOT in context.\n\
-             Do NOT read this overflow file by default; first use summary / key_lines / previews below.\n\
-             The previews are anchors, not the content: when the task requires following, citing, or transforming this output, recover the full text (re-run the original operation or read the original source path) instead of treating the previews as the content.\n\
-             - file_path: {}\n",
-            path.display()
-        )
-    } else {
-        format!(
-            "Output too large for current-turn raw context; full `{tool_name}` result omitted because overflow archival failed.\n\
-             The COMPLETE output is NOT in context.\n"
-        )
-    };
+    let mut out = format!(
+        "Output too large for current-turn raw context; full `{tool_name}` result saved to overflow archive.\n\
+         The COMPLETE output is NOT in context.\n\
+         Do NOT read this overflow file by default; first use summary / key_lines / previews below.\n\
+         The previews are anchors, not the content: when the task requires following, citing, or transforming this output, recover the full text (re-run the original operation or read the original source path) instead of treating the previews as the content.\n\
+         - file_path: {}\n",
+        path.display()
+    );
     out.push_str(&format!(
         "- output_size: >{} chars, {} bytes\n",
         TOOL_RESULT_RAW_HARD_CAP_CHARS,
@@ -2642,6 +2646,108 @@ mod tests {
         assert!(path.exists(), "archive should exist: {}", path.display());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
 
+        let store = crate::ai::history::SessionStore::new(history_file.as_path());
+        let _ = store.delete_session(&app.session_id);
+    }
+
+    #[test]
+    fn prepare_tool_results_for_history_archives_40k_and_96k_results() {
+        let history_file = std::env::temp_dir().join(format!(
+            "ai-current-tool-overflow-branches-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let app = test_app(history_file.clone());
+        let calls = vec![
+            tool_call(
+                "cmd-40k",
+                "execute_command",
+                serde_json::json!({ "command": "echo 40k" }),
+            ),
+            tool_call(
+                "cmd-96k",
+                "execute_command",
+                serde_json::json!({ "command": "echo 96k" }),
+            ),
+        ];
+        let contents = vec![
+            format!("40k first line\n{}\nlast", "a".repeat(40_000)),
+            format!(
+                "96k first line\n{}\nlast",
+                "b".repeat(TOOL_RESULT_RAW_HARD_CAP_CHARS + 32_000)
+            ),
+        ];
+        let exec_result = exec_result_from_calls_and_contents(&calls, &contents);
+
+        let prepared = prepare_tool_results_for_history(&app, &exec_result);
+
+        assert_ne!(prepared[0].content_for_model, contents[0]);
+        assert!(
+            prepared[0]
+                .content_for_model
+                .contains("Output too large; full result saved"),
+            "the 40K result takes the recent offload branch: {}",
+            prepared[0].content_for_model
+        );
+        assert_ne!(prepared[1].content_for_model, contents[1]);
+        assert!(
+            prepared[1]
+                .content_for_model
+                .contains("Output too large for current-turn raw context"),
+            "the 96K result takes the current-turn hard-cap branch: {}",
+            prepared[1].content_for_model
+        );
+
+        let store = crate::ai::history::SessionStore::new(history_file.as_path());
+        let _ = store.delete_session(&app.session_id);
+    }
+
+    #[test]
+    fn prepare_tool_results_for_history_keeps_raw_output_when_archive_fails() {
+        let history_file = std::env::temp_dir().join(format!(
+            "ai-current-tool-overflow-fail-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let mut app = test_app(history_file.clone());
+        let root = std::env::temp_dir().join(format!(
+            "ai-tool-overflow-blocked-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let blocker = root.join("not-a-directory");
+        std::fs::write(&blocker, b"block").unwrap();
+        app.config.history_file = blocker.join("nested").join("history.sqlite");
+        app.config.base_history_file = app.config.history_file.clone();
+
+        let calls = vec![
+            tool_call(
+                "cmd-40k",
+                "execute_command",
+                serde_json::json!({ "command": "echo 40k" }),
+            ),
+            tool_call(
+                "cmd-96k",
+                "execute_command",
+                serde_json::json!({ "command": "echo 96k" }),
+            ),
+        ];
+        let contents = vec![
+            "a".repeat(40_000),
+            "b".repeat(TOOL_RESULT_RAW_HARD_CAP_CHARS + 32_000),
+        ];
+        let exec_result = exec_result_from_calls_and_contents(&calls, &contents);
+
+        let prepared = prepare_tool_results_for_history(&app, &exec_result);
+
+        assert_eq!(
+            prepared[0].content_for_model, contents[0],
+            "an unarchivable 40K result must fail closed to the original text"
+        );
+        assert_eq!(
+            prepared[1].content_for_model, contents[1],
+            "an unarchivable >64K result must fail closed to the original text"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
         let store = crate::ai::history::SessionStore::new(history_file.as_path());
         let _ = store.delete_session(&app.session_id);
     }

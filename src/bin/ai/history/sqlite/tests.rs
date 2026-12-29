@@ -174,7 +174,7 @@ fn stored_message_missing_timestamps_stay_absent() {
 
 #[test]
 fn proxy_activity_migrates_old_rows_and_round_trips_full_and_tail() {
-    use super::super::ProxyReplyMetadata;
+    use super::super::{ProxyMessagePhase, ProxyPhaseSpan, ProxyReplyMetadata};
 
     let dir = std::env::temp_dir().join(format!("proxy-activity-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -200,6 +200,7 @@ fn proxy_activity_migrates_old_rows_and_round_trips_full_and_tail() {
         .execute_batch(
             "ALTER TABLE messages DROP COLUMN proxy_activity_offsets;
              ALTER TABLE messages DROP COLUMN proxy_input_message_id;
+             ALTER TABLE messages DROP COLUMN proxy_phases;
              PRAGMA user_version = 10;",
         )
         .unwrap();
@@ -210,6 +211,7 @@ fn proxy_activity_migrates_old_rows_and_round_trips_full_and_tail() {
     assert_eq!(old[2].proxy_activity, legacy_activity);
     assert!(old[2].proxy_activity_offsets.is_none());
     assert!(old[2].proxy_input_message_id.is_none());
+    assert!(old[2].proxy_phases.is_empty());
     let legacy_tail = read_stored_messages_tail_sqlite(&path, 1, false).unwrap().messages;
     assert_eq!(legacy_tail[0].proxy_activity, legacy_activity);
     assert!(legacy_tail[0].proxy_activity_offsets.is_none());
@@ -221,6 +223,18 @@ fn proxy_activity_migrates_old_rows_and_round_trips_full_and_tail() {
     let offsets = vec![3; activity.len()];
     let input_id = append_proxy_input_sqlite(&path, "relayed prompt".into(), &[]).unwrap();
     let answer = "😀A\n\nnext";
+    let phases = [
+        ProxyPhaseSpan {
+            start: 0,
+            end: 3,
+            phase: ProxyMessagePhase::Commentary,
+        },
+        ProxyPhaseSpan {
+            start: 5,
+            end: 9,
+            phase: ProxyMessagePhase::FinalAnswer,
+        },
+    ];
     append_proxy_reply_sqlite(
         &path,
         None,
@@ -229,6 +243,7 @@ fn proxy_activity_migrates_old_rows_and_round_trips_full_and_tail() {
             activity: &activity,
             activity_offsets: Some(&offsets),
             input_message_id: Some(input_id),
+            phases: &phases,
         },
     )
     .unwrap();
@@ -248,6 +263,7 @@ fn proxy_activity_migrates_old_rows_and_round_trips_full_and_tail() {
         Some(offsets.as_slice())
     );
     assert_eq!(reply.proxy_input_message_id, Some(input_id));
+    assert_eq!(reply.proxy_phases, phases);
     assert!(
         serde_json::to_value(&reply.message)
             .unwrap()
@@ -261,6 +277,7 @@ fn proxy_activity_migrates_old_rows_and_round_trips_full_and_tail() {
     assert_eq!(tail[0].proxy_activity, activity);
     assert_eq!(tail[0].proxy_activity_offsets, reply.proxy_activity_offsets);
     assert_eq!(tail[0].proxy_input_message_id, Some(input_id));
+    assert_eq!(tail[0].proxy_phases, phases);
     assert_eq!(
         read_context_history_sqlite(&path, "proxy-activity")
             .unwrap()
@@ -301,6 +318,7 @@ fn proxy_side_note_activity_is_atomic_with_delivery() {
                 activity: &activity,
                 activity_offsets: Some(&[2]),
                 input_message_id: None,
+                ..Default::default()
             },
         )
     };
@@ -422,6 +440,7 @@ fn proxy_history_invalidation_releases_pending_delivery_and_fences_stale_settlem
             None,
         )
         .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert_eq!(
             error.to_string(),
             "proxy steer attempt changed before settlement"
@@ -440,6 +459,63 @@ fn proxy_history_invalidation_releases_pending_delivery_and_fences_stale_settlem
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn manual_proxy_delivery_keeps_its_position_after_rewind_on_a_legacy_message_table() {
+    use super::super::{
+        ProxyDeliveryAttempt, ProxySideNoteResolution, proxy_side_note_delivery_message,
+    };
+
+    let dir =
+        std::env::temp_dir().join(format!("proxy-legacy-reservation-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE messages (
+                id INTEGER PRIMARY KEY, role TEXT NOT NULL, content TEXT NOT NULL,
+                created_at INTEGER NOT NULL DEFAULT (unixepoch())
+            )",
+        )
+        .unwrap();
+
+    let original_id = append_proxy_input_sqlite(&path, "Start".into(), &[]).unwrap();
+    let attempt = ProxyDeliveryAttempt {
+        backend: "traecli".into(),
+        thread_id: "thread".into(),
+        turn_id: None,
+        delivery_id: "pending".into(),
+        submission_id: Some("admission".into()),
+    };
+    begin_proxy_delivery_attempt(&path, &attempt).unwrap();
+    append_history_sqlite(&path, vec![msg("user", "Rewound prompt")]).unwrap();
+    truncate_messages_sqlite(&path, 1).unwrap();
+
+    // A legacy table can reuse deleted IDs. Even an append without a user
+    // prompt must leave the reservation free when the old suffix was removed.
+    append_history_sqlite(&path, vec![msg("system", "Resumed session")]).unwrap();
+    append_history_sqlite(&path, vec![msg("user", "Later prompt")]).unwrap();
+    let later_ids = read_stored_messages_sqlite(&path, original_id)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.message_id)
+        .collect::<Vec<_>>();
+    assert_eq!(later_ids.len(), 2);
+    let note = proxy_side_note_delivery_message("Delivered note".into(), "user", "pending");
+    resolve_proxy_delivery_attempt(&path, &attempt, ProxySideNoteResolution::Delivered, &note)
+        .unwrap();
+
+    let rows = read_stored_messages_sqlite(&path, original_id).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].message, note);
+    assert_eq!(
+        &[rows[1].message_id, rows[2].message_id],
+        later_ids.as_slice()
+    );
+    assert_eq!(read_proxy_delivery_attempt(&path).unwrap(), None);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -516,7 +516,10 @@ for (const outcome of ["queued", "rejected", "session switched"]) test("a side n
   loadSideNotes(h);
   c.turnRunning = true; c.turnRunningAt = c.Date.now();
   let resolve, reject;
-  c.api = () => new Promise((yes, no) => { resolve = yes; reject = no; });
+  const api = c.api;
+  c.api = (path, opts) => opts?.method === "POST"
+    ? new Promise((yes, no) => { resolve = yes; reject = no; })
+    : api(path, opts);
   const sending = h.elements.sidenote.onclick();
   assert.equal(h.elements.sidenote.disabled, true);
   assertControl(h, false);
@@ -563,6 +566,63 @@ test("refreshing and draining a visible queue preserves composer focus", async (
   c.renderSideNotes(notes.concat({ from: "agent", content: "another note" }));
   c.renderSideNotes([]);
   assert.equal(h.elements.sidequeue.hidden, true);
+});
+
+for (const [buttonIndex, resolution] of ["delivered", "discarded"].entries()) {
+  test("the pending queue resolves just the unconfirmed note as " + resolution, async (t) => {
+    const h = harness(), c = h.c;
+    t.after(async () => { c.renderSideNotes([]); await h.dispose(); });
+    c.NETWORK_READ_TIMEOUT_MS = 5000;
+    const original = { from: "user", content: "Original", delivery_id: "original",
+      delivery_unconfirmed: true, delivery_resolvable: true };
+    const queued = { from: "user", content: "Next", delivery_id: "next" };
+    const calls = [];
+    let loadCount = 0;
+    let settlePost;
+    c.loadHistory = async () => { loadCount++; };
+    c.api = (path, opts) => {
+      calls.push({ path, body: opts?.body ? JSON.parse(opts.body) : null });
+      if (opts?.method === "POST") return new Promise((resolve) => { settlePost = resolve; });
+      return Promise.resolve({ json: async () => ({ notes: [queued] }) });
+    };
+    c.renderSideNotes([original, queued]);
+    const list = h.elements.sidequeuelist;
+    assert.equal(list.children[1].querySelector(".side-note-actions"), null);
+    const buttons = list.children[0].querySelector(".side-note-actions").children;
+    assert.deepEqual(Array.from(buttons, button => button.textContent), ["标记已送达", "丢弃"]);
+    const sending = buttons[buttonIndex].onclick();
+    assert.ok(Array.from(buttons).every(button => button.disabled));
+    await buttons[1 - buttonIndex].onclick();
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].path, /\/side-notes\/original\/resolve$/);
+    assert.deepEqual(calls[0].body, { resolution });
+    settlePost();
+    await sending;
+    await settle();
+    assert.equal(list.children.length, 1);
+    assert.equal(list.querySelector(".side-note-text").textContent, "Next");
+    assert.equal(loadCount, resolution === "delivered" ? 1 : 0);
+  });
+}
+
+test("side-note resolution events refresh the selected queue and delivered history", () => {
+  const h = harness(), c = h.c;
+  const start = script.indexOf("function handleSessionMetadataEvent(");
+  const end = script.indexOf("function stopSessionMetadataStream(", start);
+  vm.runInContext(script.slice(start, end), c);
+  const sid = vm.runInContext("sessionId", c);
+  let queues = 0, histories = 0;
+  c.refreshSideNotes = () => { queues++; };
+  c.loadHistory = () => { histories++; };
+  c.handleSessionMetadataEvent("side_note_resolved", JSON.stringify({
+    session_id: "another-session", history_changed: true,
+  }));
+  assert.deepEqual([queues, histories], [0, 0]);
+  c.handleSessionMetadataEvent("side_note_resolved", JSON.stringify({ session_id: sid, history_changed: false }));
+  assert.deepEqual([queues, histories], [1, 0]);
+  c.handleSessionMetadataEvent("side_note_resolved", JSON.stringify({ session_id: sid, history_changed: true }));
+  assert.deepEqual([queues, histories], [2, 1]);
+  return h.dispose();
 });
 
 test("a blocked main-composer click preserves an existing side-note queue", async (t) => {

@@ -2745,11 +2745,14 @@ fn drain_side_notes_and_inject(
             // The usual lifecycle cleanup still owns ephemeral-session removal.
             if !persist_pending_turn_messages(app, false, turn_messages, persisted_turn_messages) {
                 turn_messages.truncate(previous_len);
-                return Err("side-note canonical append failed; input remains queued".to_string());
+                return Err(std::io::Error::other(
+                    "side-note canonical append failed; input remains queued",
+                ));
             }
             messages.extend(injected);
             Ok(())
-        })?;
+        })
+        .map_err(|error| error.to_string())?;
     if n > 0 {
         crate::ai::driver::print::print_tool_note_line(
             "side-note",

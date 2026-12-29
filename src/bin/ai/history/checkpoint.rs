@@ -663,6 +663,19 @@ impl CheckpointStore {
         })
     }
 
+    /// Whether the branch pointer can be deleted: the checked-out branch and
+    /// the protected default branch alias are not deletable.
+    pub(in crate::ai) fn branch_deletable(&self, name: &str) -> io::Result<bool> {
+        let branch = sanitize_name(name);
+        self.with_locked(|store| {
+            if store.aliases_default_branch_unlocked(&branch)? {
+                return Ok(false);
+            }
+            Ok(store.head_branch_unlocked()?.as_deref() != Some(branch.as_str())
+                && store.branch_path(&branch).exists())
+        })
+    }
+
     /// Attach HEAD to `name` without restoring its target. The caller must
     /// already have verified that the live history matches the branch target.
     pub(in crate::ai) fn attach_branch(&self, name: &str) -> io::Result<()> {
@@ -1290,6 +1303,31 @@ impl CheckpointStore {
             store
                 .live_matches_base_unlocked(live, None)
                 .map(|(matches, _)| matches)
+        })
+    }
+
+    /// Message count of the checked-out base checkpoint, resolved the same way
+    /// as [`Self::live_matches_base`]. `Some(0)` means no base checkpoint yet;
+    /// `None` means the count is unavailable and callers must compare in full.
+    pub(in crate::ai) fn base_message_count(&self) -> io::Result<Option<usize>> {
+        self.with_locked(|store| {
+            if matches!(
+                store.head_state_unlocked()?,
+                CheckpointHead::Attached { target: None, .. }
+            ) {
+                return Ok(Some(0));
+            }
+            let Some(base) = store.base_target_unlocked()? else {
+                return Ok(Some(0));
+            };
+            let Some(source) = store.checkpoint_source_unlocked(&base)? else {
+                return Ok(None);
+            };
+            let sqlite = match &source {
+                CheckpointSource::Generation { sqlite, .. }
+                | CheckpointSource::Legacy { sqlite } => sqlite,
+            };
+            Ok(message_count_sqlite_read_only(sqlite).ok())
         })
     }
 

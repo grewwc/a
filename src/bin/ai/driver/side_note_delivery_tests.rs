@@ -54,6 +54,66 @@ fn side_note_commit_failure_and_panic_retain_exact_queue() {
 }
 
 #[test]
+fn side_note_resolution_after_queue_validation_does_not_recreate_deleted_session() {
+    let dir = TestDir::new();
+    let store = crate::ai::history::SessionStore::new(&dir.history());
+    let session_id = "resolve-delete-race";
+    let history = store.session_history_file(session_id);
+    crate::ai::history::append_history_messages(&history, &[Message::text("user", "prompt")])
+        .unwrap();
+    let queue = push_web_side_note(&history, "queued note").unwrap();
+    let batch = read_next_proxy_side_note(&history).unwrap().unwrap();
+    let delivery_id = batch.delivery_id();
+    let resolution = ProxySideNoteResolution::Delivered;
+    let original = fs::read(&queue).unwrap();
+    assert_eq!(
+        resolve_web_proxy_side_note(&history, delivery_id, resolution)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(fs::read(&queue).unwrap(), original);
+    let attempt = ProxyDeliveryAttempt {
+        backend: "traecli".into(),
+        thread_id: "thread".into(),
+        turn_id: Some("turn".into()),
+        delivery_id: delivery_id.into(),
+        submission_id: Some(uuid::Uuid::new_v4().to_string()),
+    };
+    batch.reserve_proxy_delivery(&history, &attempt).unwrap();
+    let result = commit_side_note_snapshot(&batch, None, |notes| {
+        // Deletion can win after the queue snapshot was validated and before settlement locks SQLite.
+        assert!(store.delete_session(session_id).unwrap());
+        let note = &notes[0];
+        let message =
+            proxy_side_note_delivery_message(note.content.clone(), &note.from, delivery_id);
+        resolve_proxy_delivery_attempt(&history, &attempt, resolution, &message)
+    });
+    assert!(
+        !history.exists(),
+        "settlement recreated the deleted database"
+    );
+    assert!(
+        !queue.parent().unwrap().exists(),
+        "settlement recreated the queue path"
+    );
+    for sidecar in ["wal", "shm", "journal"] {
+        assert!(!history.with_extension(format!("sqlite-{sidecar}")).exists());
+    }
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    let missing_queue = commit_side_note_snapshot(&batch, None, |_| {
+        panic!("a removed queue must not reach settlement")
+    });
+    assert_eq!(missing_queue.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        resolve_web_proxy_side_note(&history, delivery_id, resolution)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[test]
 fn side_note_snapshot_acknowledgement_preserves_new_appends() {
     let dir = TestDir::new();
     let history = dir.history();
@@ -171,7 +231,10 @@ fn side_note_snapshot_commit_failure_and_replaced_prefix_preserve_queue() {
     let queue = push_side_note(&history, "[[image:shot.png]]", "user", None).unwrap();
     let original = fs::read_to_string(&queue).unwrap();
     let batch = read_pending_side_notes(&history, None).unwrap().unwrap();
-    assert!(commit_side_note_snapshot(&batch, None, |_| Err("append failed".to_string())).is_err());
+    assert!(
+        commit_side_note_snapshot(&batch, None, |_| Err(io::Error::other("append failed")))
+            .is_err()
+    );
     assert_eq!(fs::read_to_string(&queue).unwrap(), original);
     assert_eq!(
         commit_side_note_snapshot(&batch, None, |notes| {

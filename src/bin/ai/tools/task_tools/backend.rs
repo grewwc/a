@@ -346,8 +346,15 @@ impl UsageSettlement {
     ) {
         let model = model.unwrap_or(&self.requested_model).to_owned();
         let account = self.account.clone();
-        let receipt_bearing = receipt.is_some()
-            && crate::ai::tools::storage::token_usage_store::is_enabled();
+        let receipt_bearing = receipt.is_some();
+        if let Some(receipt) = &receipt
+            && let Some(backend) = BackendId::canonical_stored(Some(receipt.backend))
+            && self.source == backend.resolve().proxy_usage_source()
+        {
+            // Exec can first learn the counts at completion. Publish before
+            // the worker takes any settlement locks or reaches shutdown.
+            crate::ai::tools::storage::token_usage_store::record_inflight(receipt, &model, tokens);
+        }
         let attribution = LlmUsageAttribution { source: Some(self.source), receipt };
         PENDING_SETTLEMENTS.dispatch_with_receipt(&self.runtime, receipt_bearing, move || {
             account.record_reported_tokens(&model, tokens, attribution)

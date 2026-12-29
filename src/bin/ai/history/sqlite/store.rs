@@ -10,13 +10,16 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::ai::types::ToolCall;
 
 use super::super::compress::value_to_string;
+#[cfg(any(feature = "serve", test))]
+use super::super::types::ProxySideNoteResolution;
 use super::super::types::{
     Message, PROXY_INPUT_IMAGES_ORIGIN, PROXY_TRANSCRIPT_ORIGIN, ProxyDeliveryAttempt,
-    ProxyInputImage, ProxyReplyMetadata, ROLE_INTERNAL_NOTE, StoredMessage,
-    WAKE_NOTE_DEDUP_SCAN, parse_still_waiting_wake_identity, proxy_transcript_message,
+    ProxyInputImage, ProxyPhaseSpan, ProxyReplyMetadata, ROLE_INTERNAL_NOTE, StoredMessage,
+    WAKE_NOTE_DEDUP_SCAN, is_user_input_message, parse_still_waiting_wake_identity,
+    proxy_transcript_message,
 };
 use super::{
-    connection::open_history_db,
+    connection::{history_read_error, open_existing_history_db, open_history_db},
     migrations::init_history_schema,
     outcomes::{drop_ambiguous_tool_execution_outcomes, prune_orphan_tool_execution_outcomes},
     revision::{bump_history_revision, invalidate_context_snapshot, touch_session_activity},
@@ -208,13 +211,61 @@ pub(in crate::ai) fn append_proxy_reply_sqlite(
 
 const PROXY_DELIVERY_ATTEMPT_KEY: &str = "proxy_delivery_attempt_v1";
 const PROXY_DELIVERY_REPLY_KEY: &str = "proxy_delivery_reply_v1";
+const PROXY_DELIVERY_NOTE_ID_KEY: &str = "proxy_delivery_note_id_v1";
+
+fn proxy_delivery_resolution_key(id: &str) -> String {
+    format!("proxy_delivery_resolution_v1:{id}")
+}
+
+fn read_proxy_delivery_resolution_value(
+    conn: &Connection,
+    path: &Path,
+    id: &str,
+) -> io::Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        [proxy_delivery_resolution_key(id)],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| history_read_error(path, error))
+}
+
+#[cfg(any(feature = "serve", test))]
+pub(in crate::ai) fn read_proxy_delivery_resolution(
+    path: &Path,
+    id: &str,
+) -> io::Result<Option<ProxySideNoteResolution>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = super::connection::open_history_db_read_only(path)?;
+    #[cfg(all(test, feature = "serve", unix))]
+    if let Some(after_open) = crate::ai::test_support::PROXY_RESOLUTION_AFTER_DB_OPEN.take() {
+        after_open();
+    }
+    read_proxy_delivery_resolution_value(&conn, path, id)?
+        .map(|value| serde_json::from_str(&value).map_err(io::Error::other))
+        .transpose()
+}
 
 /// Release delivery state for a discarded thread. Keep canonical rows and the
 /// queue intact so unconfirmed notes can be picked up again.
-pub(super) fn discard_proxy_delivery(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
+pub(super) fn discard_proxy_delivery(
+    tx: &rusqlite::Transaction<'_>,
+    preserve_admission: bool,
+) -> io::Result<()> {
     tx.execute(
-        "DELETE FROM meta WHERE key IN (?1, ?2)",
-        [PROXY_DELIVERY_ATTEMPT_KEY, PROXY_DELIVERY_REPLY_KEY],
+        "DELETE FROM meta WHERE key IN (?1, ?2, ?3)
+         AND (NOT ?4 OR NOT EXISTS (
+             SELECT 1 FROM meta WHERE key = ?1 AND json_type(value, '$.submission_id') = 'text'
+         ))",
+        params![
+            PROXY_DELIVERY_ATTEMPT_KEY,
+            PROXY_DELIVERY_REPLY_KEY,
+            PROXY_DELIVERY_NOTE_ID_KEY,
+            preserve_admission,
+        ],
     )
     .map(|_| ())
     .map_err(io::Error::other)
@@ -240,7 +291,7 @@ pub(in crate::ai) fn read_proxy_delivery_attempt(
             |row| row.get(0),
         )
         .optional()
-        .map_err(io::Error::other)?;
+        .map_err(|error| history_read_error(path, error))?;
     value
         .map(|value| serde_json::from_str(&value).map_err(io::Error::other))
         .transpose()
@@ -253,6 +304,9 @@ pub(in crate::ai) fn begin_proxy_delivery_attempt(
     with_session_state_lock(path, || {
         let conn = open_history_db(path)?;
         init_history_schema(&conn)?;
+        if read_proxy_delivery_resolution_value(&conn, path, &attempt.delivery_id)?.is_some() {
+            return Err(io::Error::other("side note already resolved"));
+        }
         let value = serde_json::to_string(attempt).map_err(io::Error::other)?;
         conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -261,6 +315,62 @@ pub(in crate::ai) fn begin_proxy_delivery_attempt(
         .map(|_| ())
         .map_err(io::Error::other)
     })
+}
+
+fn read_reserved_proxy_note_id(conn: &Connection) -> io::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?1",
+        [PROXY_DELIVERY_NOTE_ID_KEY],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(io::Error::other)
+}
+
+/// Leave a free ID for the unresolved note after its original turn's output
+/// and before the next real input. Reserve it in the same transaction as that
+/// input, so an earlier resolution can simply append at the current boundary.
+/// Legacy admission attempts store backend IDs with no link to a canonical row.
+/// If later turns already exist when the mechanism first runs, the earliest
+/// safe reservation is after those rows. Resolution without a reservation
+/// appends at the tail. Both paths preserve canonical IDs and their references.
+fn first_id_after_pending_proxy_note(
+    conn: &Connection,
+    starts_turn: bool,
+) -> io::Result<Option<i64>> {
+    let reserved = read_reserved_proxy_note_id(conn)?;
+    if reserved.is_none() && !starts_turn {
+        return Ok(None);
+    }
+    // AUTOINCREMENT can be ahead of the newest surviving row after a rewind.
+    let last_id: Option<i64> = conn
+        .query_row(
+            "SELECT max(COALESCE((SELECT MAX(id) FROM messages), 0),
+                        COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'messages'), 0))
+             FROM meta WHERE key = ?1 AND json_type(value, '$.submission_id') = 'text'",
+            [PROXY_DELIVERY_ATTEMPT_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io::Error::other)?;
+    let Some(last_id) = last_id else {
+        return Ok(None);
+    };
+    let first_id = match reserved {
+        Some(id) if id <= last_id => return Ok(None),
+        // A legacy table without AUTOINCREMENT can reuse a reserved ID after a rewind.
+        Some(id) => id.checked_add(1),
+        None => last_id.checked_add(2),
+    }
+    .ok_or_else(|| io::Error::other("history message IDs exhausted"))?;
+    if reserved.is_none() {
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            params![PROXY_DELIVERY_NOTE_ID_KEY, first_id - 1],
+        )
+        .map_err(io::Error::other)?;
+    }
+    Ok(Some(first_id))
 }
 
 pub(in crate::ai) fn read_proxy_delivery_reply(
@@ -301,7 +411,8 @@ pub(in crate::ai) fn save_proxy_delivery_reply(
     draft: Value,
 ) -> io::Result<()> {
     with_session_state_lock(path, || {
-        let mut conn = open_history_db(path)?;
+        let mut conn = open_existing_history_db(path)?;
+        init_history_schema(&conn)?;
         let tx = conn.transaction().map_err(io::Error::other)?;
         let value = serde_json::to_string(attempt).map_err(io::Error::other)?;
         let pending: bool = tx
@@ -312,12 +423,13 @@ pub(in crate::ai) fn save_proxy_delivery_reply(
             )
             .map_err(io::Error::other)?;
         if !pending {
-            return Err(io::Error::other(
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
                 "proxy steer attempt changed before saving its reply",
             ));
         }
         let reply = proxy_transcript_message("assistant", text.to_owned());
-        insert_messages(&tx, std::iter::once((&reply, Some(metadata))), None)?;
+        insert_messages(&tx, std::iter::once((&reply, Some(metadata))), None, None)?;
         let saved = ProxyDeliveryReply {
             prefix_message_id: tx.last_insert_rowid(),
             draft,
@@ -345,13 +457,14 @@ fn delete_proxy_delivery_attempt(
         )
         .map_err(io::Error::other)?;
     if deleted != 1 {
-        return Err(io::Error::other(
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
             "proxy steer attempt changed before settlement",
         ));
     }
     conn.execute(
-        "DELETE FROM meta WHERE key = ?1",
-        [PROXY_DELIVERY_REPLY_KEY],
+        "DELETE FROM meta WHERE key IN (?1, ?2)",
+        [PROXY_DELIVERY_REPLY_KEY, PROXY_DELIVERY_NOTE_ID_KEY],
     )
     .map_err(io::Error::other)?;
     Ok(())
@@ -362,9 +475,37 @@ pub(in crate::ai) fn clear_proxy_delivery_attempt(
     attempt: &ProxyDeliveryAttempt,
 ) -> io::Result<()> {
     with_session_state_lock(path, || {
-        let mut conn = open_history_db(path)?;
+        let mut conn = open_existing_history_db(path)?;
         let tx = conn.transaction().map_err(io::Error::other)?;
         delete_proxy_delivery_attempt(&tx, attempt)?;
+        tx.commit().map_err(io::Error::other)
+    })
+}
+
+/// Settle an admission-ID attempt and its terminal disposition before acknowledging the queue.
+#[cfg(any(feature = "serve", test))]
+pub(in crate::ai) fn resolve_proxy_delivery_attempt(
+    path: &Path,
+    attempt: &ProxyDeliveryAttempt,
+    resolution: ProxySideNoteResolution,
+    note: &Message,
+) -> io::Result<()> {
+    with_session_state_lock(path, || {
+        let mut conn = open_existing_history_db(path)?;
+        init_history_schema(&conn)?;
+        let tx = conn.transaction().map_err(io::Error::other)?;
+        let note_id = read_reserved_proxy_note_id(&tx)?;
+        delete_proxy_delivery_attempt(&tx, attempt)?;
+        let value = serde_json::to_string(&resolution).map_err(io::Error::other)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            params![proxy_delivery_resolution_key(&attempt.delivery_id), value],
+        )
+        .map_err(io::Error::other)?;
+        if resolution == ProxySideNoteResolution::Delivered {
+            insert_messages(&tx, std::iter::once((note, None)), None, note_id)?;
+            bump_history_revision(&tx)?;
+        }
         tx.commit().map_err(io::Error::other)
     })
 }
@@ -380,20 +521,23 @@ pub(in crate::ai) fn settle_proxy_delivery_reply(
     following: Option<(&str, ProxyReplyMetadata<'_>)>,
 ) -> io::Result<Option<i64>> {
     with_session_state_lock(path, || {
-        let mut conn = open_history_db(path)?;
+        let mut conn = open_existing_history_db(path)?;
+        init_history_schema(&conn)?;
         let tx = conn.transaction().map_err(io::Error::other)?;
         delete_proxy_delivery_attempt(&tx, attempt)?;
         let (activity, offsets) = encode_proxy_activity(Some(metadata))?;
+        let phases = encode_proxy_phases(metadata.phases)?;
         let content = serde_json::to_string(text).map_err(io::Error::other)?;
         let updated = tx
             .execute(
-                "UPDATE messages SET content = ?1, proxy_activity = ?2, proxy_activity_offsets = ?3
-             WHERE id = ?4 AND proxy_input_message_id = ?5 AND role = 'assistant'
-             AND reasoning_content = ?6",
+                "UPDATE messages SET content = ?1, proxy_activity = ?2, proxy_activity_offsets = ?3, proxy_phases = ?4
+             WHERE id = ?5 AND proxy_input_message_id = ?6 AND role = 'assistant'
+             AND reasoning_content = ?7",
                 params![
                     content,
                     activity,
                     offsets,
+                    phases,
                     prefix_message_id,
                     metadata.input_message_id,
                     PROXY_TRANSCRIPT_ORIGIN
@@ -406,12 +550,12 @@ pub(in crate::ai) fn settle_proxy_delivery_reply(
             ));
         }
         let note_id = if let Some(note) = note {
-            insert_messages(&tx, std::iter::once((note, None)), None)?;
+            insert_messages(&tx, std::iter::once((note, None)), None, None)?;
             let note_id = tx.last_insert_rowid();
             if let Some((text, mut metadata)) = following {
                 let reply = proxy_transcript_message("assistant", text.to_owned());
                 metadata.input_message_id = Some(note_id);
-                insert_messages(&tx, std::iter::once((&reply, Some(metadata))), None)?;
+                insert_messages(&tx, std::iter::once((&reply, Some(metadata))), None, None)?;
             }
             Some(note_id)
         } else {
@@ -458,7 +602,11 @@ fn append_history_rows_unlocked<'a>(
     source_model: Option<&str>,
     steer: Option<&ProxyDeliveryAttempt>,
 ) -> io::Result<Option<i64>> {
-    let mut conn = open_history_db(path)?;
+    let mut conn = if steer.is_some() {
+        open_existing_history_db(path)?
+    } else {
+        open_history_db(path)?
+    };
     init_history_schema(&conn)?;
     let mut entries = entries.peekable();
     if entries.peek().is_none() {
@@ -472,6 +620,9 @@ fn append_history_rows_unlocked<'a>(
     let tx = conn
         .transaction()
         .map_err(|e| io::Error::other(e.to_string()))?;
+    if let Some(attempt) = steer {
+        delete_proxy_delivery_attempt(&tx, attempt)?;
+    }
     {
         let existing_first: Option<String> = tx
             .query_row(
@@ -498,12 +649,13 @@ fn append_history_rows_unlocked<'a>(
                 );
             }
         }
-        insert_messages(&tx, entries, source_model)?;
+        let starts_turn = entries
+            .clone()
+            .any(|(message, _)| is_user_input_message(message));
+        let first_id = first_id_after_pending_proxy_note(&tx, starts_turn)?;
+        insert_messages(&tx, entries, source_model, first_id)?;
     }
     let last_inserted = tx.last_insert_rowid();
-    if let Some(attempt) = steer {
-        delete_proxy_delivery_attempt(&tx, attempt)?;
-    }
     bump_history_revision(&tx)?;
     tx.commit().map_err(|e| io::Error::other(e.to_string()))?;
     Ok(Some(last_inserted))
@@ -608,7 +760,12 @@ fn replace_all_messages_sqlite_unlocked(path: &Path, messages: &[Message]) -> io
     invalidate_context_snapshot(&tx)?;
     tx.execute("DELETE FROM meta WHERE key='first_user_prompt'", [])
         .map_err(|e| io::Error::other(e.to_string()))?;
-    insert_messages(&tx, messages.iter().map(|message| (message, None)), None)?;
+    insert_messages(
+        &tx,
+        messages.iter().map(|message| (message, None)),
+        None,
+        None,
+    )?;
     prune_orphan_tool_execution_outcomes(&tx)?;
     refresh_first_user_prompt_meta(&tx, messages)?;
     bump_history_revision(&tx)?;
@@ -619,13 +776,14 @@ fn insert_messages<'a>(
     conn: &Connection,
     messages: impl Iterator<Item = (&'a Message, Option<ProxyReplyMetadata<'a>>)>,
     source_model: Option<&str>,
+    mut first_id: Option<i64>,
 ) -> io::Result<()> {
     let mut stmt = conn
         .prepare(
             "INSERT INTO messages
-                (role, content, tool_calls, tool_call_id, reasoning_content, source_model,
-                 reasoning_source_route, proxy_activity, proxy_activity_offsets, proxy_input_message_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                (id, role, content, tool_calls, tool_call_id, reasoning_content, source_model,
+                 reasoning_source_route, proxy_activity, proxy_activity_offsets, proxy_input_message_id, proxy_phases)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
     for (index, (message, proxy)) in messages.enumerate() {
@@ -652,6 +810,7 @@ fn insert_messages<'a>(
             .transpose()
             .map_err(|e| io::Error::other(e.to_string()))?;
         let (proxy_activity, proxy_activity_offsets) = encode_proxy_activity(proxy)?;
+        let proxy_phases = encode_proxy_phases(proxy.map_or(&[], |metadata| metadata.phases))?;
         let proxy_input_message_id = proxy.and_then(|proxy| {
             // A side-note reply follows its input in this same batch.
             proxy
@@ -659,6 +818,7 @@ fn insert_messages<'a>(
                 .or_else(|| (index > 0).then(|| conn.last_insert_rowid()))
         });
         stmt.execute(params![
+            first_id.take(),
             message.role,
             content,
             tool_calls,
@@ -669,6 +829,7 @@ fn insert_messages<'a>(
             proxy_activity,
             proxy_activity_offsets,
             proxy_input_message_id,
+            proxy_phases,
         ])
         .map_err(|e| io::Error::other(e.to_string()))?;
     }
@@ -688,6 +849,12 @@ fn encode_proxy_activity(
         .transpose()
         .map_err(io::Error::other)?;
     Ok((Some(activity), offsets))
+}
+
+fn encode_proxy_phases(phases: &[ProxyPhaseSpan]) -> io::Result<Option<String>> {
+    (!phases.is_empty())
+        .then(|| serde_json::to_string(phases).map_err(io::Error::other))
+        .transpose()
 }
 
 fn refresh_first_user_prompt_meta(conn: &Connection, messages: &[Message]) -> io::Result<()> {
@@ -1111,12 +1278,13 @@ fn read_stored_where_until(
     let activity_column = optional_column("proxy_activity");
     let offsets_column = optional_column("proxy_activity_offsets");
     let input_id_column = optional_column("proxy_input_message_id");
+    let phases_column = optional_column("proxy_phases");
     drop(schema);
     let order = if descending { "DESC" } else { "ASC" };
     let mut stmt = conn
         .prepare(&format!(
         "SELECT role, content, tool_calls, tool_call_id, reasoning_content, id, {timestamp_column},
-                {activity_column}, {offsets_column}, {input_id_column}
+                {activity_column}, {offsets_column}, {input_id_column}, {phases_column}
          FROM messages WHERE {predicate} ORDER BY id {order}"
     ))
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -1145,6 +1313,10 @@ fn read_stored_where_until(
                     .get::<_, Option<String>>(8)?
                     .and_then(|raw| serde_json::from_str(&raw).ok()),
                 proxy_input_message_id: row.get(9)?,
+                proxy_phases: row
+                    .get::<_, Option<String>>(10)?
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default(),
             })
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -1182,6 +1354,29 @@ pub(in crate::ai) fn proxy_side_note_message_id(
         return Ok(None);
     }
     let conn = super::connection::open_history_db_read_only(path)?;
+    lookup_proxy_side_note_message_id(&conn, delivery_id, author)
+}
+
+pub(in crate::ai) fn proxy_side_note_is_settled(
+    path: &Path,
+    delivery_id: &str,
+    author: &str,
+) -> io::Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let conn = super::connection::open_history_db_read_only(path)?;
+    Ok(
+        read_proxy_delivery_resolution_value(&conn, path, delivery_id)?.is_some()
+            || lookup_proxy_side_note_message_id(&conn, delivery_id, author)?.is_some(),
+    )
+}
+
+fn lookup_proxy_side_note_message_id(
+    conn: &Connection,
+    delivery_id: &str,
+    author: &str,
+) -> io::Result<Option<i64>> {
     let origin = super::super::types::proxy_side_note_delivery_origin(delivery_id, author);
     conn.query_row(
         "SELECT id FROM messages WHERE role = 'user' AND reasoning_content = ?1 LIMIT 1",

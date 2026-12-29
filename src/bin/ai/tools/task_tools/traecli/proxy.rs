@@ -31,7 +31,6 @@ use super::super::exec::{
 
 const OUTPUT_QUEUE_SIZE: usize = 64;
 const MAX_ACTIVITY_ITEMS: usize = 2_048;
-const MAX_ACTIVITY_JSON_BYTES: usize = 128 * 1024;
 
 #[derive(Default)]
 pub(crate) enum ProxyOutputMode {
@@ -316,7 +315,6 @@ pub(crate) struct ProxyTranscript {
     answer_utf16_len: usize,
     pub(crate) activity: Vec<String>,
     pub(crate) activity_offsets: Vec<usize>,
-    activity_json_bytes: usize,
     activity_limit_reached: bool,
     output_mode: ProxyOutputMode,
     buffered_output: Vec<ProxyOutput>,
@@ -354,20 +352,13 @@ impl ProxyTranscript {
         if self.activity_limit_reached {
             return;
         }
-        // Reserve the marker, list delimiters and separators. Budget the
-        // encoded preview so control-character escaping counts toward the limit.
-        let bytes = serde_json::to_string(&text)
-            .expect("a string serializes to JSON")
-            .len()
-            + 1;
-        let marker = format!("[{backend}] Additional activity omitted (preview limit reached).");
-        let marker_bytes = marker.len() + 3;
-        self.activity_limit_reached = self.activity.len() + 1 >= MAX_ACTIVITY_ITEMS
-            || self.activity_json_bytes + bytes + marker_bytes + 2 > MAX_ACTIVITY_JSON_BYTES;
+        self.activity_limit_reached = self.activity.len() + 1 >= MAX_ACTIVITY_ITEMS;
         let (text, failed) = if self.activity_limit_reached {
-            (marker, false)
+            (
+                format!("[{backend}] Additional activity omitted (preview limit reached)."),
+                false,
+            )
         } else {
-            self.activity_json_bytes += bytes;
             (text, failed)
         };
         let index = self.activity.len();
@@ -989,7 +980,7 @@ JSONL"#,
 
     #[test]
     fn serve_proxy_activity_previews_are_bounded_and_report_omissions() {
-        for (name, count_bound) in [("read".to_owned(), true), ("界".repeat(4_000), false)] {
+        for name in ["read".to_owned(), "界".repeat(4_000)] {
             let event = serde_json::json!({"type":"item.started", "item":{"type":"tool_use", "name": name}});
             let line = event.to_string();
             let mut trace = ExecTrace {
@@ -1009,10 +1000,15 @@ JSONL"#,
                 trace.transcript.activity.last().unwrap(),
                 "[traecli] Additional activity omitted (preview limit reached)."
             );
-            assert_eq!(trace.transcript.activity.len() == MAX_ACTIVITY_ITEMS, count_bound);
-            assert_eq!(trace.transcript.buffered_output.len(), trace.transcript.activity.len());
-            assert_eq!(trace.transcript.activity_offsets, vec![0; trace.transcript.activity.len()]);
-            assert!(serde_json::to_vec(&trace.transcript.activity).unwrap().len() <= MAX_ACTIVITY_JSON_BYTES);
+            assert_eq!(trace.transcript.activity.len(), MAX_ACTIVITY_ITEMS);
+            assert_eq!(
+                trace.transcript.buffered_output.len(),
+                trace.transcript.activity.len()
+            );
+            assert_eq!(
+                trace.transcript.activity_offsets,
+                vec![0; trace.transcript.activity.len()]
+            );
             let (_, frames) = capture_serve_frames(|| {
                 with_serve_live_streaming_for_test(true, || {
                     for event in trace.transcript.buffered_output {
@@ -1027,6 +1023,146 @@ JSONL"#,
                         && text.len() <= background::MAX_SERVE_FRAME_BYTES)
             );
             assert_eq!(frames.len(), trace.transcript.activity.len());
+        }
+    }
+
+    fn decode_proxy_activity_frames(frames: &[(ServeLiveKind, String)]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut pending: Option<(usize, String)> = None;
+        for (kind, payload) in frames {
+            match kind {
+                ServeLiveKind::ProxyActivity => out.push(payload.clone()),
+                ServeLiveKind::JsonStart => {
+                    let (header, text) = payload.split_once('\n').expect("json start header");
+                    let (name, bytes) = header.split_once(' ').expect("json start kind");
+                    if name == "proxy_activity" {
+                        pending = Some((bytes.parse().expect("json byte length"), text.to_owned()));
+                    }
+                }
+                ServeLiveKind::JsonChunk => {
+                    if let Some((_, text)) = pending.as_mut() {
+                        text.push_str(payload);
+                    }
+                }
+                ServeLiveKind::JsonEnd => {
+                    if let Some((expected, mut text)) = pending.take() {
+                        text.push_str(payload);
+                        assert_eq!(text.len(), expected);
+                        out.push(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn serve_proxy_exec_streams_full_long_commands_for_both_backends() {
+        for backend in [BackendId::CODEX, BackendId::TRAECLI] {
+            let command = format!(
+                "/usr/bin/zsh -lc 'printf \"%s\\n\" \"quoted 'single' 中文 🧭\" && cargo test --bin a -- --nocapture'\n# trailing 🚀 {}",
+                "长参数🙂".repeat(400),
+            );
+            let tag = backend.as_str();
+            let expected = format!("[{tag}] command: {command}");
+            let event = serde_json::json!({
+                "type": "item.started",
+                "item": {"id": "cmd-long", "type": "command_execution", "command": command},
+            });
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                r#"cat >/dev/null
+printf '%s\n' "$FIXTURE_EVENT"
+printf '%s\n' '{"type":"turn.completed"}'"#,
+            ])
+            .env("FIXTURE_EVENT", event.to_string());
+            let (outcome, frames) = capture_serve_frames(|| {
+                with_serve_live_streaming_for_test(true, || {
+                    run_proxy_exec(
+                        backend.resolve().as_ref(),
+                        cmd,
+                        "prompt".into(),
+                        None,
+                        &AtomicBool::new(false),
+                        None,
+                        ProxyOutputMode::Streaming(41),
+                    )
+                })
+            });
+            let outcome = outcome.unwrap();
+            assert!(outcome.failure.is_none());
+            assert_eq!(outcome.activity, [expected.clone()]);
+            assert!(
+                frames.len() > 1,
+                "a command beyond one atomic frame must be chunked"
+            );
+            assert!(
+                frames
+                    .iter()
+                    .all(|(_, payload)| payload.len() <= background::MAX_SERVE_FRAME_BYTES)
+            );
+            let payloads = decode_proxy_activity_frames(&frames);
+            assert_eq!(payloads.len(), 1);
+            let payload: Value = serde_json::from_str(&payloads[0]).unwrap();
+            assert_eq!(payload["text"], expected);
+            assert_eq!(payload["proxy_input_message_id"], 41);
+            assert_eq!(payload["proxy_activity_index"], 0);
+        }
+    }
+
+    #[test]
+    fn proxy_transcript_keeps_a_command_larger_than_the_old_preview_cap() {
+        let command = format!(
+            "/usr/bin/zsh -lc 'printf \"%s\\n\" \"quoted 'single' 中文 🧭\"' -- {}",
+            "长参数🙂".repeat(12_000),
+        );
+        assert!(command.len() > 128 * 1024);
+        for backend in [BackendId::CODEX, BackendId::TRAECLI] {
+            let tag = backend.as_str();
+            let expected = format!("[{tag}] command: {command}");
+            let event = serde_json::json!({
+                "type": "item.started",
+                "item": {"id": "cmd-huge", "type": "command_execution", "command": command},
+            });
+            let mut trace = ExecTrace {
+                transcript: ProxyTranscript::new(ProxyOutputMode::Buffered {
+                    delivery_id: "pending-note".into(),
+                }),
+                ..Default::default()
+            };
+            trace.render(
+                OutputLine::Stdout(event.to_string()),
+                backend.resolve().as_ref(),
+                None,
+            );
+            assert_eq!(trace.transcript.activity, [expected.clone()]);
+            assert!(
+                serde_json::to_vec(&trace.transcript.activity)
+                    .unwrap()
+                    .len()
+                    > 128 * 1024
+            );
+            let (_, frames) = capture_serve_frames(|| {
+                with_serve_live_streaming_for_test(true, || {
+                    for event in trace.transcript.buffered_output {
+                        event.publish(Some(53));
+                    }
+                })
+            });
+            assert!(frames.len() > 1);
+            assert!(
+                frames
+                    .iter()
+                    .all(|(_, payload)| payload.len() <= background::MAX_SERVE_FRAME_BYTES)
+            );
+            let payloads = decode_proxy_activity_frames(&frames);
+            assert_eq!(payloads.len(), 1);
+            let payload: Value = serde_json::from_str(&payloads[0]).unwrap();
+            assert_eq!(payload["text"], expected);
+            assert_eq!(payload["proxy_input_message_id"], 53);
+            assert_eq!(payload["proxy_activity_index"], 0);
         }
     }
 

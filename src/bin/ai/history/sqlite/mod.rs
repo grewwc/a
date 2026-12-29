@@ -62,8 +62,9 @@ pub(in crate::ai) use context::{
     write_context_snapshot_sqlite_if_revision,
 };
 pub(in crate::ai) use metadata::{
-    MarkMessageUpdate, add_session_write_root_sqlite, clear_session_write_roots_sqlite,
-    read_first_user_prompt_sqlite, read_session_archived_sqlite, read_session_cwd_sqlite,
+    MarkMessageUpdate, add_session_write_root_sqlite, clear_missing_serve_proxy_thread,
+    clear_session_write_roots_sqlite, read_first_user_prompt_sqlite, read_session_archived_sqlite,
+    read_session_cwd_sqlite,
     read_session_list_metadata_sqlite, read_session_mark_message_sqlite,
     read_session_marked_sqlite, read_session_origin_sqlite, read_session_serve_config_sqlite,
     read_session_serve_proxy_sqlite,
@@ -101,17 +102,19 @@ pub(in crate::ai) use rollback::{
 pub(in crate::ai) use store::{
     ContextHistory, SessionListMetadata, SnapshotReadMeta, SnapshotStamp, append_history_sqlite,
     append_history_sqlite_for_model, append_proxy_input_sqlite, append_proxy_reply_sqlite,
-    begin_proxy_delivery_attempt, clear_proxy_delivery_attempt, coalesce_repeated_wait_wake_notes_sqlite,
-    commit_proxy_steer, count_user_turns_sqlite,
-    message_count_sqlite_read_only, proxy_side_note_message_id, read_all_messages_sqlite,
-    read_all_messages_sqlite_read_only, read_all_messages_with_models_sqlite,
-    read_assistant_reply_sqlite, read_history_with_ids_sqlite, read_last_source_model_sqlite,
-    read_message_watermark_sqlite, read_previous_turn_messages_sqlite, read_proxy_delivery_attempt,
-    read_proxy_delivery_reply, save_proxy_delivery_reply, settle_proxy_delivery_reply,
+    begin_proxy_delivery_attempt, clear_proxy_delivery_attempt,
+    coalesce_repeated_wait_wake_notes_sqlite, commit_proxy_steer, count_user_turns_sqlite,
+    message_count_sqlite_read_only, proxy_side_note_is_settled, proxy_side_note_message_id,
+    read_all_messages_sqlite, read_all_messages_sqlite_read_only,
+    read_all_messages_with_models_sqlite, read_assistant_reply_sqlite,
+    read_history_with_ids_sqlite, read_last_source_model_sqlite, read_message_watermark_sqlite,
+    read_previous_turn_messages_sqlite, read_proxy_delivery_attempt, read_proxy_delivery_reply,
     read_recent_reply_candidates_sqlite, read_stored_messages_by_ids_sqlite,
     read_stored_messages_sqlite, read_stored_messages_tail_sqlite, replace_all_messages_sqlite,
-    reserve_turn_index_sqlite,
+    reserve_turn_index_sqlite, save_proxy_delivery_reply, settle_proxy_delivery_reply,
 };
+#[cfg(any(feature = "serve", test))]
+pub(in crate::ai) use store::{read_proxy_delivery_resolution, resolve_proxy_delivery_attempt};
 #[cfg(feature = "serve")]
 pub(in crate::ai) use store::read_proxy_delivery_prefix_id;
 pub(in crate::ai) use trim::{

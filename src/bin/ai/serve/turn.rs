@@ -78,10 +78,21 @@ pub(crate) async fn stream_session_metadata(
     }
     let events = state.events.subscribe_session_metadata();
     let stream = stream::unfold(events, |mut events| async move {
-        let session_id = events.recv().await.ok()?;
-        let data = serde_json::json!({"session_id": session_id}).to_string();
+        let (kind, data) = match events.recv().await.ok()? {
+            SessionMetadataEvent::Title(session_id) => (
+                "session_title",
+                serde_json::json!({"session_id": session_id}),
+            ),
+            SessionMetadataEvent::SideNoteResolved {
+                session_id,
+                history_changed,
+            } => (
+                "side_note_resolved",
+                serde_json::json!({"session_id": session_id, "history_changed": history_changed}),
+            ),
+        };
         Some((
-            Ok::<_, std::convert::Infallible>(ServeSse::new("session_title", data).into_event()),
+            Ok::<_, std::convert::Infallible>(ServeSse::new(kind, data.to_string()).into_event()),
             events,
         ))
     });

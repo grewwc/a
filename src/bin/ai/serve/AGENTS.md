@@ -81,12 +81,17 @@ HTTP/SSE surface lives in `mod.rs`.
    Rows without offsets show activity before the reply.
    Proxy prose and preview frames carry the canonical input ID, and previews
    also carry a step index. The stored reply keeps the input ID so mounted
-   history can take over even when the input is outside the history window. `ExecTrace`
-   (`tools/task_tools/traecli/proxy.rs`) bounds previews by count and encoded
-   size and emits one omission marker. A reply that would exceed the replay
-   budget with its activity carries a history reference for the activity.
-   For SSE children that recovery is authoritative, so proxy transcript rows
-   are not also printed to stdout. Plain turn children use stdout.
+   history can take over even when the input is outside the history window.
+   `ProxyTranscript` (`tools/task_tools/traecli/proxy.rs`) bounds activity
+   previews by item count (`MAX_ACTIVITY_ITEMS`) and emits one omission
+   marker. A reply whose activity would exceed the replay budget strips the
+   inline activity and sets `proxy_activity_in_history`; the full activity
+   remains in SQLite/history. Live frame decoding and JSON reassembly have a
+   defensive cap (`MAX_SERVE_FRAME_LEN`, `background.rs`), and the stdout
+   line-pump fallback caps each forwarded line (`MAX_SSE_LINE_CHARS`,
+   `mod.rs`). For SSE children that recovery is authoritative, so proxy
+   transcript rows are not also printed to stdout. Plain turn children use
+   stdout.
    Native serve children publish the `input_committed` live frame after the
    turn's first real user row is persisted (`driver/turn_runtime/persistence.rs`);
    `ServeTurnMetadata::decorate_input_event` (`history.rs`) attaches that row's

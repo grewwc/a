@@ -9,7 +9,7 @@ import uuid
 backend, scenario, fixture_dir, *args = sys.argv[1:]
 root = Path(fixture_dir)
 trae = backend == "traecli"
-if scenario == "serve-legacy":
+if scenario == "serve-legacy" or (root / "exec-fallback").exists():
     if args[0] == "app-server":
         if trae:
             assert "--session-source" in args, args
@@ -22,6 +22,9 @@ if scenario == "serve-legacy":
     prompt = sys.stdin.read()
     with (root / "wire.jsonl").open("a") as log:
         log.write(json.dumps({"method": "exec", "prompt": prompt, "argv": args}) + "\n")
+    if (root / "exec-thread-missing").exists() and args[1] == "resume":
+        print(json.dumps({"type": "error", "message": "thread not found"}), flush=True)
+        sys.exit(1)
     for message in [
         {"type": "thread.started", "thread_id": (root / "thread-id").read_text().strip()},
         {"type": "turn.started"},
@@ -161,19 +164,26 @@ def serve_fixture():
         return request, item, result
 
     resumed = opened.exists()
+    missing_receipt = scenario in (
+        "serve-steer-missing-receipt", "serve-steer-missing-submission-result",
+    )
     unwritten = scenario.startswith("serve-deferred-unwritten")
     output_disconnect = scenario.startswith("serve-disconnect-output")
     command_only = scenario == "serve-disconnect-output-command-only"
     summary_then_full = scenario == "serve-disconnect-output-summary-to-full"
-    if scenario == "serve-missing-thread" and not resumed:
+    missing_thread = root / "missing-thread"
+    if missing_thread.exists() or (scenario == "serve-missing-thread" and not resumed):
         rejected = read("thread/resume")
         assert rejected["params"]["threadId"] != thread_id
         fail(rejected, "no rollout found for thread id " + rejected["params"]["threadId"])
-    thread = read("thread/resume" if resumed else "thread/start")
+        thread = read("thread/start")
+        missing_thread.unlink(missing_ok=True)
+    else:
+        thread = read("thread/resume" if resumed else "thread/start")
     assert thread["params"]["sandbox"] == "danger-full-access"
     assert thread["params"]["cwd"] == cwd
     assert thread["params"]["model"] == "fixture-model"
-    if resumed:
+    if thread["method"] == "thread/resume":
         assert thread["params"]["threadId"] == thread_id
     opened.touch()
     reply(thread, thread_result("fixture-model"))
@@ -217,13 +227,14 @@ def serve_fixture():
         turn_id = "resumed-turn"
         reply(start, {"turn": turn(turn_id, "inProgress")})
         turn_event("turn/started", turn_id, "inProgress")
-        if scenario == "serve-steer-missing-submission-result":
+        drain = missing_receipt and start["params"]["input"][0]["text"] == "Drain queue"
+        if missing_receipt and not drain:
             # Keep the resumed turn active across several steer polls.
             readable, _, _ = select.select([sys.stdin], [], [], 0.3)
             assert not readable, "unexpected request while steer delivery is pending"
         notify("item/completed", threadId=thread_id, turnId=turn_id,
                item={"type": "agentMessage", "id": "resumed-reply", "text": "Resumed reply"})
-        note_count = {"serve-steer-method-missing": 2, "serve-missing-thread": 1}.get(scenario, 0)
+        note_count = 1 if drain else {"serve-steer-method-missing": 2, "serve-missing-thread": 1}.get(scenario, 0)
         for index in range(1, note_count + 1):
             steer, item, result = read_steer(turn_id)
             reply(steer, result)
@@ -251,12 +262,66 @@ def serve_fixture():
     start_result = {"turn": turn(active, "inProgress")}
     if trae or scenario != "serve-live":
         reply(start, start_result)
+    if scenario == "serve-phased-reply":
+        event("item/started", item={"type": "agentMessage", "id": "p", "text": "", "phase": "commentary"})
+        event("item/agentMessage/delta", itemId="p", delta="Preview 🧭")
+        event("item/completed", item={"type": "agentMessage", "id": "p", "text": "Preview 🧭"})
+        event("item/started", item={"type": "webSearch", "id": "search", "query": ""})
+        event("item/completed", item={"type": "webSearch", "id": "search", "query": "fixture query"})
+        tool = {"type": "dynamicToolCall", "id": "tool", "tool": "lookup", "arguments": {}}
+        event("item/started", item={**tool, "status": "inProgress"})
+        event("item/completed", item={"type": "agentMessage", "id": "a", "text": "Partial", "phase": "partial_answer"})
+        event("item/completed", item={**tool, "status": "failed", "success": False})
+        event("item/completed", item={"type": "agentMessage", "id": "f", "text": "Final", "phase": "final_answer"})
+        turn_event("turn/completed", active, "completed")
+        sys.stdin.read()
+        return
+    if scenario == "serve-long-command":
+        command = (
+            "/usr/bin/zsh -lc 'printf \"%s\\n\" \"quoted 'single' 中文 🧭\" "
+            "&& cargo test --bin a -- --nocapture' -- --flag "
+            + ("长参数🙂" * 900)
+            + "\n# trailing 🚀"
+        )
+        (root / "long-command").write_text(command)
+        event("item/started", item={"type": "commandExecution", "id": "cmd-long", "command": command})
+        event("item/completed", item={
+            "type": "commandExecution", "id": "cmd-long", "command": command,
+            "status": "failed", "exitCode": 2,
+        })
+        event("item/completed", item={"type": "agentMessage", "id": "final", "text": "Done"})
+        turn_event("turn/completed", active, "completed")
+        sys.stdin.read()
+        return
     if not command_only:
         event("item/agentMessage/delta", itemId="preview", delta="Preview ")
         event("item/agentMessage/delta", itemId="preview", delta="🧭")
         event("item/completed", item={"type": "agentMessage", "id": "preview", "text": "Preview 🧭"})
         event("item/started", item={"type": "commandExecution", "id": "cmd", "command": "printf preview"})
     (root / "preview").touch()
+
+    if scenario == "serve-steer-commit-error":
+        steer, note, result = read_steer()
+        event("thread/tokenUsage/updated", context={"model": f"fixture-steer-usage-{backend}"},
+              tokenUsage={"total": usage(25, 5, 2, 1), "last": usage(25, 5, 2, 1)})
+        reply(steer, result)
+        if not trae:
+            event("item/started", item=note)
+        sys.stdin.read()
+        return
+
+    if scenario in ("serve-phased-steer", "serve-phased-steer-repeat"):
+        message = {"type": "agentMessage", "id": "after-note", "text": "Working 🧭"}
+        event("item/started", item={**message, "text": "", "phase": "commentary"})
+        steer, note, result = read_steer()
+        reply(steer, result)
+        event("item/started", item=note)
+        if scenario == "serve-phased-steer-repeat":
+            message["phase"] = "commentary"
+        event("item/completed", item=message)
+        turn_event("turn/completed", active, "completed")
+        sys.stdin.read()
+        return
 
     if scenario == "serve-upload":
         turn_event("turn/completed", active, "completed")
@@ -279,10 +344,11 @@ def serve_fixture():
         sys.stdin.read()
         return
 
-    if scenario == "serve-steer-missing-submission-result":
+    if missing_receipt:
         assert trae
         steer, _, _ = read_steer()
-        reply(steer, {"turnId": active})
+        if scenario == "serve-steer-missing-submission-result":
+            reply(steer, {"turnId": active})
         event("item/completed", item={"type": "agentMessage", "id": "final", "text": "Final"})
         turn_event("turn/completed", active, "completed")
         for line in sys.stdin:

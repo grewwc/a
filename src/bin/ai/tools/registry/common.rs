@@ -712,6 +712,21 @@ pub(crate) fn is_registered_tool_name(name: &str) -> bool {
     REGISTERED_TOOL_NAMES.contains(name)
 }
 
+/// Whether `name` is a known tool: either a statically registered builtin or a
+/// runtime-generated MCP tool `mcp_<server>_<tool>`. MCP tools are not in the
+/// static registry and follow the default history policy (prune allowed) unless
+/// a policy is explicitly registered for them.
+pub(crate) fn is_known_tool_name(name: &str) -> bool {
+    if is_registered_tool_name(name) {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("mcp_") else {
+        return false;
+    };
+    rest.split_once('_')
+        .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
+}
+
 /// Returns the skill/agent manifest-declared tool names that match no
 /// registered builtin tool. `mcp_*` entries are excluded deliberately: MCP
 /// availability is resolved against live servers at turn time (`select_mcp_tools`

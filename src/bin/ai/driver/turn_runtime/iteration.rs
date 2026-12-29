@@ -1270,8 +1270,13 @@ const LARGE_RECLAIM_WINDOW_TOKENS_NUMERATOR: usize = 3;
 const LARGE_RECLAIM_WINDOW_TOKENS_DENOMINATOR: usize = 8;
 const MAX_LARGE_RECLAIM_PRESSURE_TOKENS: usize = 400_000;
 /// Reclaim rounds per request; each round is itself bounded by the
-/// per-call item/char caps in `llm_prune`.
-const MAX_RECLAIM_ROUNDS_PER_REQUEST: usize = 4;
+/// per-call item/char caps in `llm_prune`. On pressure, one burst drains to a
+/// lower watermark so later requests in the turn append without rewriting the
+/// projection prefix again (keeping provider prompt caches reusable).
+const MAX_RECLAIM_ROUNDS_PER_REQUEST: usize = 16;
+/// Fraction of the pressure threshold one reclaim burst drains toward.
+const RECLAIM_TARGET_NUMERATOR: usize = 3;
+const RECLAIM_TARGET_DENOMINATOR: usize = 4;
 
 fn reclaim_pressure_threshold(budget: request::CurrentRequestBudget) -> usize {
     let allowance_threshold = budget.limits.input_allowance_tokens / 2;
@@ -1290,6 +1295,14 @@ fn reclaim_pressure_threshold(budget: request::CurrentRequestBudget) -> usize {
 
 fn under_reclaim_pressure(budget: request::CurrentRequestBudget) -> bool {
     budget.prompt_tokens >= reclaim_pressure_threshold(budget)
+}
+
+/// Prompt-token watermark one reclaim burst drains toward, leaving a quarter
+/// of the pressure threshold as headroom before the next rewrite is needed.
+fn reclaim_target_tokens(threshold: usize) -> usize {
+    threshold
+        .saturating_mul(RECLAIM_TARGET_NUMERATOR)
+        .saturating_div(RECLAIM_TARGET_DENOMINATOR)
 }
 
 /// Reclaim old tool evidence only while the measured request is under token
@@ -1311,20 +1324,24 @@ async fn reclaim_tool_evidence_under_pressure(
     let (mut budget, mut prepared) =
         request::preview_request_budget_with_projection(app, model, messages, true, tools_enabled)
             .await;
-    for _ in 0..MAX_RECLAIM_ROUNDS_PER_REQUEST {
-        if !under_reclaim_pressure(budget)
-            || reclaim_tool_evidence_before_request(app, messages) == 0
-        {
-            break;
+    let threshold = reclaim_pressure_threshold(budget);
+    let target = reclaim_target_tokens(threshold);
+    if budget.prompt_tokens >= threshold {
+        for _ in 0..MAX_RECLAIM_ROUNDS_PER_REQUEST {
+            if budget.prompt_tokens <= target
+                || reclaim_tool_evidence_before_request(app, messages) == 0
+            {
+                break;
+            }
+            (budget, prepared) = request::preview_request_budget_with_projection(
+                app,
+                model,
+                messages,
+                true,
+                tools_enabled,
+            )
+            .await;
         }
-        (budget, prepared) = request::preview_request_budget_with_projection(
-            app,
-            model,
-            messages,
-            true,
-            tools_enabled,
-        )
-        .await;
     }
     (budget, prepared)
 }
@@ -2811,6 +2828,7 @@ mod tests {
             .unwrap()
         };
         let cap = super::RECLAIM_PRESSURE_TOKENS;
+        assert_eq!(super::reclaim_target_tokens(400_000), 300_000);
         // 100K allowance -> half (50K) wins over the 110K cap.
         assert!(!super::under_reclaim_pressure(budget(
             49_999, 100_000, 128_000

@@ -247,6 +247,15 @@ pub(super) fn open_history_db(path: &Path) -> Result<HistoryConnection, io::Erro
     open_history_db_with_busy_timeout(path, Duration::from_secs(5))
 }
 
+/// Open an existing history for mutation while holding its session state lock.
+pub(super) fn open_existing_history_db(path: &Path) -> io::Result<HistoryConnection> {
+    try_open_history_db(
+        path,
+        Duration::from_secs(5),
+        OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE,
+    )
+}
+
 pub(super) fn open_history_db_with_busy_timeout(
     path: &Path,
     busy_timeout: Duration,
@@ -262,17 +271,23 @@ pub(super) fn open_history_db_with_busy_timeout(
     // and left to the async call site's
     // non-blocking retry loop (`tokio::time::sleep`); purely synchronous call sites
     // rely on SQLite's own busy_timeout. Other errors propagate unchanged.
-    try_open_history_db(path, busy_timeout)
+    try_open_history_db(path, busy_timeout, OpenFlags::default())
 }
 
 fn try_open_history_db(
     path: &Path,
     busy_timeout: Duration,
+    flags: OpenFlags,
 ) -> Result<HistoryConnection, io::Error> {
     let path_owned = path.to_path_buf();
-    let identity = fs::metadata(path)
-        .ok()
-        .and_then(|metadata| file_identity(&metadata));
+    let identity = match fs::metadata(path) {
+        Ok(metadata) => file_identity(&metadata),
+        Err(error) if !flags.contains(OpenFlags::SQLITE_OPEN_CREATE) => {
+            close_cached_write_conn(path);
+            return Err(error);
+        }
+        Err(_) => None,
+    };
     let cached = match identity {
         Some(identity) => take_cached_write_conn(path, identity).map(|conn| (conn, identity)),
         None => {
@@ -283,7 +298,7 @@ fn try_open_history_db(
     let (conn, identity) = match cached {
         Some((conn, identity)) => (conn, Some(identity)),
         None => {
-            let conn = fresh_connection(path, busy_timeout)?;
+            let conn = fresh_connection(path, busy_timeout, flags)?;
             let identity = fs::metadata(path)
                 .ok()
                 .and_then(|metadata| file_identity(&metadata));
@@ -300,8 +315,13 @@ fn try_open_history_db(
     })
 }
 
-fn fresh_connection(path: &Path, busy_timeout: Duration) -> Result<Connection, io::Error> {
-    let conn = Connection::open(path).map_err(|error| sqlite_error(path, "open", error))?;
+fn fresh_connection(
+    path: &Path,
+    busy_timeout: Duration,
+    flags: OpenFlags,
+) -> Result<Connection, io::Error> {
+    let conn = Connection::open_with_flags(path, flags)
+        .map_err(|error| sqlite_error(path, "open", error))?;
     conn.busy_timeout(busy_timeout)
         .map_err(|error| sqlite_error(path, "set busy_timeout", error))?;
     conn.pragma_update(None, "journal_mode", "WAL")
@@ -335,7 +355,7 @@ pub(super) fn with_cached_read_conn<T>(
 
     let conn = match take_cached_read_conn(&path_owned, fingerprint) {
         Some(conn) => conn,
-        None => fresh_connection(&path_owned, busy_timeout)?,
+        None => fresh_connection(&path_owned, busy_timeout, OpenFlags::default())?,
     };
     let mut checked_out = ReadConnGuard {
         entry: Some(CachedHistoryConn {
@@ -454,8 +474,16 @@ pub(super) fn sqlite_error(path: &Path, operation: &str, error: RusqliteError) -
 /// directories, initialize the database, or switch the journal mode.
 pub(super) fn open_history_db_read_only(path: &Path) -> Result<Connection, io::Error> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|error| io::Error::other(error.to_string()))?;
+        .map_err(|error| history_read_error(path, error))?;
     conn.busy_timeout(Duration::from_secs(5))
         .map_err(|error| io::Error::other(error.to_string()))?;
     Ok(conn)
+}
+
+/// SQLite can first notice a deleted database when a query opens its WAL.
+pub(super) fn history_read_error(path: &Path, error: RusqliteError) -> io::Error {
+    match fs::metadata(path) {
+        Err(missing) if missing.kind() == io::ErrorKind::NotFound => missing,
+        _ => io::Error::other(error),
+    }
 }

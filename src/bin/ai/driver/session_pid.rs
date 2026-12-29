@@ -105,13 +105,15 @@ fn read_bounded_snapshot_file(path: &std::path::Path) -> Option<AgentSnapshotFil
     agent_snapshots_are_bounded(&snapshot_file.snapshots).then_some(snapshot_file)
 }
 
-fn process_start_token(pid: i32) -> Option<String> {
-    let output = Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
+pub(in crate::ai) fn process_start_token(pid: i32, timezone: Option<&str>) -> Option<String> {
+    let mut command = Command::new("ps");
+    command.args(["-o", "lstart=", "-p", &pid.to_string()])
         .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .output()
-        .ok()?;
+        .env("LANG", "C");
+    if let Some(timezone) = timezone {
+        command.env("TZ", timezone);
+    }
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -122,7 +124,7 @@ fn process_start_token(pid: i32) -> Option<String> {
 
 fn own_process_start_token() -> Option<String> {
     OWN_PROCESS_START_TOKEN
-        .get_or_init(|| process_start_token(std::process::id() as i32))
+        .get_or_init(|| process_start_token(std::process::id() as i32, None))
         .clone()
 }
 
@@ -245,7 +247,7 @@ pub(in crate::ai) fn read_agent_snapshots(
         let Some(snapshot_file) = read_bounded_snapshot_file(&path) else {
             continue;
         };
-        if process_start_token(pid as i32).as_deref()
+        if process_start_token(pid as i32, None).as_deref()
             == Some(snapshot_file.process_start_token.as_str())
         {
             return snapshot_file.snapshots;

@@ -482,6 +482,9 @@ fn query_healthz(
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
+        // Management probes talk to a daemon on this host's bind address;
+        // ambient HTTP proxy variables must not intercept them.
+        .no_proxy()
         // Management probes accept private-CA certificates without requiring
         // that CA in this machine's trust store.
         .danger_accept_invalid_certs(tls.is_some())

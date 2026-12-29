@@ -1,6 +1,8 @@
 use aios_kernel::primitives::LlmReportedTokens;
 use serde_json::Value;
 
+use crate::ai::history::ProxyMessagePhase;
+
 use super::super::exec::events::{item_activity_for_type, truncate_head};
 use super::{
     AppServerError, AppServerTurn, AppServerTurnId, AppServerTurnStatus,
@@ -26,9 +28,14 @@ pub(crate) enum AppServerEventKind {
         item_id: String,
         delta: String,
     },
+    MessageStarted {
+        item_id: String,
+        phase: ProxyMessagePhase,
+    },
     MessageCompleted {
         item_id: String,
         text: String,
+        phase: Option<ProxyMessagePhase>,
     },
     UserMessageStarted {
         item_id: String,
@@ -214,12 +221,22 @@ fn item_event(
     use AppServerEventKind::*;
     let id = || required_string(item, "id").map(str::to_owned);
     let kind = match item["type"].as_str() {
-        Some("agentMessage") if !started => MessageCompleted {
+        Some("agentMessage") if started => {
+            let Some(phase) = message_phase(item) else {
+                return Ok(None);
+            };
+            MessageStarted {
+                item_id: id()?,
+                phase,
+            }
+        }
+        Some("agentMessage") => MessageCompleted {
             item_id: id()?,
             text: item["text"]
                 .as_str()
                 .ok_or_else(|| AppServerError::Protocol("missing completed agent text".into()))?
                 .to_owned(),
+            phase: message_phase(item),
         },
         Some("userMessage")
             if started
@@ -237,6 +254,35 @@ fn item_event(
         } else {
             AppServerCompaction::Completed
         }),
+        Some("webSearch") => {
+            let detail = web_search_detail(item);
+            if started && detail.is_none() {
+                return Ok(None);
+            }
+            Activity {
+                item_id: id()?,
+                text: detail.map_or_else(
+                    || "web search".to_owned(),
+                    |text| format!("web search: {}", truncate_head(text, 80)),
+                ),
+                failed: false,
+            }
+        }
+        Some("dynamicToolCall") => {
+            let tool = item["tool"].as_str().unwrap_or("dynamic");
+            let name = item["namespace"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .map_or_else(
+                    || tool.to_owned(),
+                    |namespace| format!("{namespace}.{tool}"),
+                );
+            Activity {
+                item_id: id()?,
+                text: format!("tool {}", truncate_head(&name, 80)),
+                failed: !started && (item["status"] == "failed" || item["success"] == false),
+            }
+        }
         Some(kind @ ("commandExecution" | "fileChange" | "mcpToolCall")) => {
             let failed = !started
                 && (matches!(item["status"].as_str(), Some("failed" | "declined"))
@@ -261,6 +307,128 @@ fn item_event(
         _ => return Ok(None),
     };
     Ok(Some(kind))
+}
+
+fn message_phase(item: &Value) -> Option<ProxyMessagePhase> {
+    match item["phase"].as_str()? {
+        "commentary" => Some(ProxyMessagePhase::Commentary),
+        "partial_answer" => Some(ProxyMessagePhase::PartialAnswer),
+        "final_answer" => Some(ProxyMessagePhase::FinalAnswer),
+        _ => None,
+    }
+}
+
+fn web_search_detail(item: &Value) -> Option<&str> {
+    let action = &item["action"];
+    [
+        &item["query"],
+        &action["query"],
+        &action["queries"][0],
+        &action["url"],
+        &action["pattern"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|text| !text.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn proxy_decodes_optional_message_phases_for_both_protocols() {
+        for protocol in [AppServerProtocol::Codex, AppServerProtocol::TraeCli] {
+            for (value, phase) in [
+                (json!("commentary"), Some(ProxyMessagePhase::Commentary)),
+                (
+                    json!("partial_answer"),
+                    Some(ProxyMessagePhase::PartialAnswer),
+                ),
+                (json!("final_answer"), Some(ProxyMessagePhase::FinalAnswer)),
+                (json!("unknown"), None),
+                (Value::Null, None),
+            ] {
+                let item =
+                    json!({"type": "agentMessage", "id": "reply", "text": "Hello", "phase": value});
+                assert!(matches!(
+                    item_event(&item, false, protocol).unwrap(),
+                    Some(AppServerEventKind::MessageCompleted { phase: actual, .. }) if actual == phase
+                ));
+                let started = item_event(&item, true, protocol).unwrap();
+                if let Some(phase) = phase {
+                    assert!(matches!(
+                        started,
+                        Some(AppServerEventKind::MessageStarted { phase: actual, .. }) if actual == phase
+                    ));
+                } else {
+                    assert!(started.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_previews_search_action_and_dynamic_tool_failures() {
+        let protocol = AppServerProtocol::Codex;
+        let mut search = json!({"type": "webSearch", "id": "search", "query": ""});
+        assert!(item_event(&search, true, protocol).unwrap().is_none());
+        search["action"] = json!({"type": "search", "queries": ["fixture query"]});
+        assert!(matches!(
+            item_event(&search, false, protocol).unwrap(),
+            Some(AppServerEventKind::Activity { text, failed: false, .. })
+                if text == "web search: fixture query"
+        ));
+        for (status, success, failed) in [
+            ("completed", Some(true), false),
+            ("completed", Some(false), true),
+            ("failed", None, true),
+        ] {
+            let tool = json!({
+                "type": "dynamicToolCall", "id": "tool", "namespace": "fixture", "tool": "lookup",
+                "status": status, "success": success, "arguments": {"secret": "not displayed"},
+            });
+            assert!(matches!(
+                item_event(&tool, false, protocol).unwrap(),
+                Some(AppServerEventKind::Activity { text, failed: actual, .. })
+                    if text == "tool fixture.lookup" && actual == failed
+            ));
+        }
+    }
+
+    #[test]
+    fn proxy_command_execution_preserves_full_command_for_both_protocols() {
+        let command = format!(
+            "/usr/bin/zsh -lc 'printf \"%s\\n\" \"quoted 'single' 中文 🧭\" && cargo test --bin a -- --nocapture'\n# trailing 🚀 {}",
+            "长参数🙂".repeat(40),
+        );
+        assert!(command.chars().count() > 80);
+        for protocol in [AppServerProtocol::Codex, AppServerProtocol::TraeCli] {
+            let started = json!({
+                "type": "commandExecution", "id": "cmd", "command": command,
+            });
+            assert!(matches!(
+                item_event(&started, true, protocol).unwrap(),
+                Some(AppServerEventKind::Activity { text, failed: false, .. })
+                    if text == format!("command: {command}")
+            ));
+            let failed = json!({
+                "type": "commandExecution", "id": "cmd", "command": command,
+                "status": "failed", "exitCode": 2,
+            });
+            assert!(matches!(
+                item_event(&failed, false, protocol).unwrap(),
+                Some(AppServerEventKind::Activity { text, failed: true, .. })
+                    if text == format!("command: {command}")
+            ));
+            let completed = json!({
+                "type": "commandExecution", "id": "cmd", "command": command,
+                "status": "completed", "exitCode": 0,
+            });
+            assert!(item_event(&completed, false, protocol).unwrap().is_none());
+        }
+    }
 }
 
 pub(super) fn usage_tokens(value: &Value) -> LlmReportedTokens {

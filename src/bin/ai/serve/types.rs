@@ -169,7 +169,17 @@ pub(crate) struct EventRecord {
 #[cfg(feature = "serve")]
 pub(crate) struct SessionEventBus {
     logs: std::sync::Mutex<HashMap<String, Arc<SessionEventLog>>>,
-    metadata: broadcast::Sender<String>,
+    metadata: broadcast::Sender<SessionMetadataEvent>,
+}
+
+#[cfg(feature = "serve")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SessionMetadataEvent {
+    Title(String),
+    SideNoteResolved {
+        session_id: String,
+        history_changed: bool,
+    },
 }
 
 #[cfg(feature = "serve")]
@@ -302,10 +312,19 @@ impl SessionEventBus {
     /// Invalidate a session title after its durable metadata commit. Receivers
     /// re-read `/sessions`; the event deliberately carries no title text.
     pub(crate) fn publish_session_title(&self, session: &str) {
-        let _ = self.metadata.send(session.to_string());
+        let _ = self
+            .metadata
+            .send(SessionMetadataEvent::Title(session.to_owned()));
     }
 
-    pub(crate) fn subscribe_session_metadata(&self) -> broadcast::Receiver<String> {
+    pub(super) fn publish_side_note_resolved(&self, session_id: &str, history_changed: bool) {
+        let _ = self.metadata.send(SessionMetadataEvent::SideNoteResolved {
+            session_id: session_id.to_owned(),
+            history_changed,
+        });
+    }
+
+    pub(super) fn subscribe_session_metadata(&self) -> broadcast::Receiver<SessionMetadataEvent> {
         self.metadata.subscribe()
     }
 

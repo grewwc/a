@@ -591,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_recent_tool_result_keeps_large_output_raw_for_model() {
+    fn prepare_recent_tool_result_offloads_large_output_with_stable_preview() {
         let history_file = std::env::temp_dir().join(format!(
             "ai-tool-overflow-recent-{}.sqlite",
             uuid::Uuid::new_v4()
@@ -603,15 +603,132 @@ mod tests {
         std::fs::write(&app.session_history_file, b"test").unwrap();
 
         let content = "x".repeat(MAX_TOOL_RESULT_INLINE_CHARS + 256);
-        let prepared = prepare_recent_tool_result(&app, "mcp_big_payload", &content);
+        let prepared = prepare_recent_tool_result(&app, "execute_command", &content);
 
-        assert_eq!(prepared.content_for_model, content);
+        assert_ne!(prepared.content_for_model, content);
+        assert!(
+            prepared.content_for_model.contains("Output too large"),
+            "oversized recent results must enter messages as the stable preview stub"
+        );
+        assert!(
+            prepared.content_for_model.contains("file_path:"),
+            "the preview stub must point at the saved full output"
+        );
         assert!(
             prepared
                 .content_for_terminal
                 .contains("Saved full output to"),
             "terminal preview should still keep overflow ergonomics"
         );
+
+        let _ = store.delete_session(&app.session_id);
+    }
+
+    #[test]
+    fn prepare_recent_tool_result_keeps_unintegrated_task_evidence_verbatim() {
+        let history_file = std::env::temp_dir().join(format!(
+            "ai-tool-overflow-unintegrated-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let mut app = test_app(history_file.clone());
+        let store = SessionStore::new(history_file.as_path());
+        store.ensure_root_dir().unwrap();
+        app.session_history_file = store.session_history_file(&app.session_id);
+        std::fs::write(&app.session_history_file, b"test").unwrap();
+
+        let content = format!(
+            "[task_id=task_pending]\n{}",
+            "report body ".repeat(20_000)
+        );
+        let prepared = prepare_recent_tool_result(&app, "task_wait", &content);
+        assert_eq!(
+            prepared.content_for_model, content,
+            "un-integrated AfterIntegration results must stay verbatim for the parent"
+        );
+
+        let _ = store.delete_session(&app.session_id);
+    }
+
+    #[test]
+    fn prepare_recent_tool_result_keeps_raw_output_when_archive_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "ai-tool-overflow-blocked-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let blocker = root.join("not-a-directory");
+        std::fs::write(&blocker, b"block").unwrap();
+        let app = test_app(blocker.join("nested").join("history.sqlite"));
+
+        let content = "x".repeat(MAX_TOOL_RESULT_INLINE_CHARS * 3);
+        let prepared = prepare_recent_tool_result(&app, "execute_command", &content);
+        assert_eq!(
+            prepared.content_for_model, content,
+            "an unarchivable oversized result must fail closed to the original text"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_recent_tool_result_offloads_large_mcp_output() {
+        let history_file = std::env::temp_dir().join(format!(
+            "ai-tool-overflow-mcp-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let mut app = test_app(history_file.clone());
+        let store = SessionStore::new(history_file.as_path());
+        store.ensure_root_dir().unwrap();
+        app.session_history_file = store.session_history_file(&app.session_id);
+        std::fs::write(&app.session_history_file, b"test").unwrap();
+
+        let content = "m".repeat(MAX_TOOL_RESULT_INLINE_CHARS + 256);
+        let mcp = prepare_recent_tool_result(&app, "mcp_browser_get_page", &content);
+        assert_ne!(mcp.content_for_model, content);
+        assert!(
+            mcp.content_for_model
+                .contains("Output too large; full result saved"),
+            "dynamic mcp_<server>_<tool> results must use the default prune policy"
+        );
+        let malformed = prepare_recent_tool_result(&app, "mcp_onlyserver", &content);
+        assert_eq!(
+            malformed.content_for_model, content,
+            "only mcp_<server>_<tool> shapes count as trusted MCP tools"
+        );
+
+        let _ = store.delete_session(&app.session_id);
+    }
+
+    #[test]
+    fn prepare_tool_result_archives_raw_json_bytes_exactly() {
+        let history_file = std::env::temp_dir().join(format!(
+            "ai-tool-overflow-json-raw-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let mut app = test_app(history_file.clone());
+        let store = SessionStore::new(history_file.as_path());
+        store.ensure_root_dir().unwrap();
+        app.session_history_file = store.session_history_file(&app.session_id);
+        std::fs::write(&app.session_history_file, b"test").unwrap();
+
+        let content = format!(
+            r#"{{"id":1,"id":2,"precise":123456789012345678901234567890,"pad":"{}"}}"#,
+            "x".repeat(MAX_TOOL_RESULT_INLINE_CHARS + 256)
+        );
+        let prepared = prepare_tool_result(&app, "execute_command", &content);
+        assert!(
+            prepared
+                .content_for_model
+                .contains("Output too large; full result saved")
+        );
+        let locator = extract_stub_path(&prepared.content_for_model).unwrap();
+        let locator = locator.to_string_lossy().into_owned();
+        let assets = store.session_assets_dir(&app.session_id);
+        let path =
+            crate::ai::tools::storage::file_store::session_asset_for_alias(&locator, &assets)
+                .expect("alias must resolve under this session's assets");
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert_eq!(saved, content, "archived recovery bytes must match the tool output");
 
         let _ = store.delete_session(&app.session_id);
     }

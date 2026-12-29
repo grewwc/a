@@ -77,6 +77,12 @@ mod test_support {
     use std::sync::{LazyLock, Mutex};
 
     pub(super) static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    #[cfg(all(feature = "serve", unix))]
+    std::thread_local! {
+        pub(super) static PROXY_RESOLUTION_AFTER_DB_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
 }
 
 /// Synchronous entry point: decides whether to enter background mode before creating
@@ -259,6 +265,7 @@ pub fn entry() -> Result<(), Box<dyn std::error::Error>> {
     // pipe. One-shot exit gives the reader and persistence a shared deadline.
     // Ordinary usage telemetry is best-effort; only receipted usage can fail
     // the process when its exactly-once settlement remains incomplete.
+    // A later usage reader can recover published proxy usage after this process exits.
     let deadline = std::time::Instant::now() + tools::task_tools::USAGE_SETTLEMENT_TIMEOUT;
     let settlement = tools::task_tools::flush_pending_usage_settlements(deadline, one_shot)
         .map_err(|error| {

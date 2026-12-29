@@ -18,6 +18,7 @@ use crate::ai::{
         read_proxy_delivery_attempt, read_proxy_delivery_reply, save_proxy_delivery_reply,
         settle_proxy_delivery_reply,
     },
+    tools::storage::token_usage_store,
     tools::task_tools::{
         UsageSettlement,
         app_server::{
@@ -103,8 +104,10 @@ pub(super) async fn relay(
         }
     };
     if saved_thread.as_deref() != Some(connection.thread.id.as_str()) {
+        // A missing thread leaves receipt-based delivery ambiguous.
         if replaced_missing_thread
             && let Some(attempt) = unresolved.as_ref()
+            && attempt.submission_id.is_none()
             && attempt.backend == identity.backend.as_str()
             && Some(attempt.thread_id.as_str()) == saved_thread.as_deref()
         {
@@ -388,7 +391,7 @@ impl Context<'_> {
         })?;
         if let Some(reply) = reply {
             reply.print_if_plain();
-            *reply = Reply::new(Some(message_id));
+            reply.start_next_segment(message_id);
         }
         publish_proxy_note(batch, Some(message_id));
         Ok(message_id)
@@ -407,10 +410,9 @@ impl Context<'_> {
                 &note.from,
                 batch.delivery_id(),
             );
-            message_id = Some(commit(&message).map_err(|error| error.to_string())?);
+            message_id = Some(commit(&message)?);
             Ok(())
-        })
-        .map_err(io::Error::other)?;
+        })?;
         if committed == 0 {
             return Err(io::Error::other(
                 "side-note queue changed before confirmation",
@@ -637,7 +639,11 @@ impl Context<'_> {
         let mut finished_items = FastSet::default();
         let mut previews = FastSet::default();
         let mut compacting = false;
-        let mut meter = UsageMeter::new(connection.thread.usage_baseline);
+        let mut usage = TurnUsage::new(
+            self.usage,
+            &connection.thread.model,
+            connection.thread.usage_baseline,
+        );
         let mut tick = interval(CONTROL_INTERVAL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -740,8 +746,11 @@ impl Context<'_> {
                         MessageDelta { item_id, delta } if !finished_items.contains(&item_id) => {
                             reply.delta(item_id, &delta);
                         }
-                        MessageCompleted { item_id, text } if finished_items.insert(item_id.clone()) => {
-                            reply.complete_message(item_id, &text);
+                        MessageStarted { item_id, phase } if !finished_items.contains(&item_id) => {
+                            reply.start_message(item_id, phase);
+                        }
+                        MessageCompleted { item_id, text, phase } if finished_items.insert(item_id.clone()) => {
+                            reply.complete_message(item_id, &text, phase);
                         }
                         UserMessageStarted { client_id: Some(client_id), .. }
                             if reply.input_id.is_none() && deferred.is_some_and(|deferred| {
@@ -775,7 +784,9 @@ impl Context<'_> {
                             }
                             compacting = matches!(state, AppServerCompaction::Waiting | AppServerCompaction::Started);
                         }
-                        Usage(usage) => meter.observe(usage),
+                        Usage(update) => {
+                            usage.observe(update, || self.usage_receipt(event.turn));
+                        }
                         Error { message, will_retry: false } => result.error = Some(message),
                         _ => {}
                     }
@@ -831,20 +842,12 @@ impl Context<'_> {
         if let Some(id) = &active {
             connection.seen_turns.insert(id.turn_id.clone());
         }
-        if let Some(id) = active
-            && (terminal.is_some() || meter.observed)
+        if terminal.is_some()
+            && let Some(id) = active
         {
-            self.usage.report(
-                Some(meter.model.as_deref().unwrap_or(&connection.thread.model)),
-                meter.reported,
-                Some(LlmUsageReceipt {
-                    backend: self.backend().as_str(),
-                    thread_id: id.thread_id,
-                    turn_id: id.turn_id,
-                }),
-            );
+            usage.receipt.get_or_insert_with(|| self.usage_receipt(id));
         }
-        connection.thread.usage_baseline = meter.previous;
+        connection.thread.usage_baseline = usage.previous;
         result.completed = terminal
             .is_some_and(|(status, _)| status == AppServerTurnStatus::Completed)
             && result.error.is_none();
@@ -855,26 +858,42 @@ impl Context<'_> {
         }
         Ok(result)
     }
+
+    fn usage_receipt(&self, turn: AppServerTurnId) -> LlmUsageReceipt {
+        LlmUsageReceipt {
+            backend: self.backend().as_str(),
+            thread_id: turn.thread_id,
+            turn_id: turn.turn_id,
+        }
+    }
 }
 
-struct UsageMeter {
+struct TurnUsage<'a> {
+    settlement: &'a UsageSettlement,
+    default_model: &'a str,
     previous: Option<LlmReportedTokens>,
     reported: LlmReportedTokens,
     model: Option<String>,
-    observed: bool,
+    receipt: Option<LlmUsageReceipt>,
 }
 
-impl UsageMeter {
-    fn new(previous: Option<LlmReportedTokens>) -> Self {
+impl<'a> TurnUsage<'a> {
+    fn new(
+        settlement: &'a UsageSettlement,
+        default_model: &'a str,
+        previous: Option<LlmReportedTokens>,
+    ) -> Self {
         Self {
+            settlement,
+            default_model,
             previous,
             reported: LlmReportedTokens::default(),
             model: None,
-            observed: false,
+            receipt: None,
         }
     }
 
-    fn observe(&mut self, usage: AppServerUsage) {
+    fn observe(&mut self, usage: AppServerUsage, receipt: impl FnOnce() -> LlmUsageReceipt) {
         let delta = self
             .previous
             .map_or(usage.last, |previous| usage.delta_since(previous));
@@ -882,22 +901,40 @@ impl UsageMeter {
         if let Some(model) = usage.model {
             self.model = Some(model);
         }
-        if !self.observed {
-            self.observed = true;
+        if self.receipt.is_none() {
             self.reported = delta;
-            return;
+        } else {
+            fn add(total: Option<u64>, delta: Option<u64>) -> Option<u64> {
+                total?.checked_add(delta?)
+            }
+            self.reported = LlmReportedTokens {
+                prompt_tokens: add(self.reported.prompt_tokens, delta.prompt_tokens),
+                completion_tokens: add(self.reported.completion_tokens, delta.completion_tokens),
+                cached_prompt_tokens: add(
+                    self.reported.cached_prompt_tokens,
+                    delta.cached_prompt_tokens,
+                ),
+                reasoning_tokens: add(self.reported.reasoning_tokens, delta.reasoning_tokens),
+            };
         }
-        fn add(total: Option<u64>, delta: Option<u64>) -> Option<u64> {
-            total?.checked_add(delta?)
+        token_usage_store::record_inflight(
+            self.receipt.get_or_insert_with(receipt),
+            self.model.as_deref().unwrap_or(self.default_model),
+            self.reported,
+        );
+    }
+}
+
+impl Drop for TurnUsage<'_> {
+    fn drop(&mut self) {
+        if let Some(receipt) = self.receipt.take() {
+            // Settle observed usage even if a history commit ends the turn early.
+            // The receipt transaction replaces the mirror once it succeeds.
+            self.settlement.report(
+                Some(self.model.as_deref().unwrap_or(self.default_model)),
+                self.reported,
+                Some(receipt),
+            );
         }
-        self.reported = LlmReportedTokens {
-            prompt_tokens: add(self.reported.prompt_tokens, delta.prompt_tokens),
-            completion_tokens: add(self.reported.completion_tokens, delta.completion_tokens),
-            cached_prompt_tokens: add(
-                self.reported.cached_prompt_tokens,
-                delta.cached_prompt_tokens,
-            ),
-            reasoning_tokens: add(self.reported.reasoning_tokens, delta.reasoning_tokens),
-        };
     }
 }

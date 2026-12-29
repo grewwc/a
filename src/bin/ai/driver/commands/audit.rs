@@ -744,6 +744,7 @@ mod tests {
             created_at: None,
             proxy_activity: Vec::new(),
             proxy_activity_offsets: None,
+            proxy_phases: Vec::new(),
             proxy_input_message_id: None,
         }];
         let scope = super::previous_turn_artifact(&records);
@@ -814,6 +815,7 @@ mod tests {
             created_at: None,
             proxy_activity: Vec::new(),
             proxy_activity_offsets: None,
+            proxy_phases: Vec::new(),
             proxy_input_message_id: None,
         };
         let artifact = super::previous_turn_artifact(&[record]);

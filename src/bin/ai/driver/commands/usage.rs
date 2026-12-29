@@ -6,7 +6,12 @@
 //!
 //! Numeric output uses K/M/B suffixes for values of 1,000 or more.
 
-use crate::ai::tools::storage::token_usage_store as store;
+use std::time::Instant;
+
+use crate::ai::tools::{
+    storage::token_usage_store as store,
+    task_tools::{USAGE_SETTLEMENT_TIMEOUT, flush_pending_usage_settlements},
+};
 use store::UsageGroup;
 
 fn write_usage_help(out: &mut Vec<String>) {
@@ -281,23 +286,23 @@ pub fn try_handle_usage_command(input: &str) -> Result<bool, Box<dyn std::error:
     if matches!(arg, "help" | "h") {
         write_usage_help(&mut out);
     } else {
-        out.push(format!(
-            "Token usage  store: {}",
-            store::store_path().display()
-        ));
-        if store::is_enabled() {
-            use crate::ai::tools::task_tools::{USAGE_SETTLEMENT_TIMEOUT, flush_pending_usage_settlements};
-            let deadline = std::time::Instant::now() + USAGE_SETTLEMENT_TIMEOUT;
-            match flush_pending_usage_settlements(deadline, false) {
-                Ok(()) => write_usage(&mut out, arg),
-                Err(error) => out.push(format!("  [TokenUsage] Usage settlement is pending: {error}")),
-            }
-        } else {
-            out.push("  统计已关闭（ai.token_usage.enable=false）。".to_owned());
-        }
+        write_usage_report(&mut out, arg, Instant::now() + USAGE_SETTLEMENT_TIMEOUT);
     }
     super::print_command_output(&out.join("\n"));
     Ok(true)
+}
+
+fn write_usage_report(out: &mut Vec<String>, arg: &str, deadline: Instant) {
+    out.push(format!(
+        "Token usage  store: {}",
+        store::store_path().display()
+    ));
+    if let Err(error) = flush_pending_usage_settlements(deadline, false) {
+        out.push(format!(
+            "  [TokenUsage] Usage settlement is pending: {error}"
+        ));
+    }
+    write_usage(out, arg);
 }
 
 fn write_usage(out: &mut Vec<String>, arg: &str) {
@@ -346,7 +351,7 @@ fn write_usage(out: &mut Vec<String>, arg: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::format_cache_ratio;
+    use super::*;
 
     #[test]
     fn cache_ratio_is_clamped_to_the_input_share() {
@@ -355,5 +360,52 @@ mod tests {
         assert_eq!(format_cache_ratio(50, 200), "25%");
         assert_eq!(format_cache_ratio(200, 100), "100%");
         assert_eq!(format_cache_ratio(2, 3), "67%");
+    }
+
+    #[tokio::test]
+    async fn usage_report_renders_pending_tokens_after_a_local_flush_timeout() {
+        use crate::ai::{request::LlmUsageAccount, tools::task_tools::UsageSettlement};
+        use aios_kernel::{
+            kernel::new_shared_kernel,
+            local::LocalOS,
+            primitives::{LlmReportedTokens, LlmUsageReceipt},
+        };
+        use std::time::Duration;
+
+        let os = new_shared_kernel(LocalOS::new());
+        let account = LlmUsageAccount::capture_for_sync_external(&os).unwrap();
+        let model = "fixture-usage-timeout";
+        let settlement = UsageSettlement::new(account, model.to_owned(), "proxy:codex").unwrap();
+        let receipt = LlmUsageReceipt {
+            backend: "codex",
+            thread_id: "usage-command-timeout".to_owned(),
+            turn_id: "turn".to_owned(),
+        };
+        let tokens = LlmReportedTokens {
+            prompt_tokens: Some(25),
+            completion_tokens: Some(5),
+            cached_prompt_tokens: Some(2),
+            reasoning_tokens: Some(0),
+        };
+        let drain_guard = store::drain_lock();
+        store::record_inflight(&receipt, model, tokens);
+        settlement.report(None, tokens, Some(receipt));
+
+        let mut out = Vec::new();
+        write_usage_report(
+            &mut out,
+            "models all",
+            Instant::now() + Duration::from_millis(30),
+        );
+        drop(drain_guard);
+        flush_pending_usage_settlements(Instant::now() + USAGE_SETTLEMENT_TIMEOUT, false).unwrap();
+        assert!(
+            out.iter()
+                .any(|line| line.contains("Usage settlement is pending"))
+        );
+        assert!(out.iter().any(|line| {
+            line.split_whitespace()
+                .eq([model, "1", "25", "8%", "5", "0", "30"])
+        }));
     }
 }

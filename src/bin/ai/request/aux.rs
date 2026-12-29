@@ -1418,11 +1418,10 @@ impl LlmUsageAccount {
     ) {
         use crate::ai::tools::storage::token_usage_store as store;
 
-        // Claim before configuration or lock work so even a direct receipt
-        // caller is visible to a shutdown timeout snapshot.
-        let claim = attribution.receipt.is_some().then(ReceiptSettlementClaim::new);
-        if attribution.receipt.is_some() && store::is_enabled() {
-            // The claim lives in a pending receipt until its durable commit.
+        if attribution.receipt.is_some() {
+            // Claim before taking locks so shutdown sees the pending receipt
+            // even if the first attempt or a retry stalls.
+            let claim = ReceiptSettlementClaim::new();
             let _drain_guard = store::drain_lock();
             let record = self
                 .os
@@ -1432,7 +1431,7 @@ impl LlmUsageAccount {
             let pending = PendingReceipt {
                 account: self.clone(),
                 record,
-                _claim: claim.expect("receipt branch creates a settlement claim"),
+                _claim: claim,
             };
             if let Err(error) = pending.commit(store::persist_receipted) {
                 eprintln!("[TokenUsage] receipt settlement deferred: {error}");
@@ -1633,8 +1632,7 @@ pub(super) fn settle_kernel_usage(
             guard
                 .llm_usage_drain_since(cursor)
                 .into_iter()
-                // Receipted reports were either committed before they reached
-                // the kernel or accounted with persistence disabled.
+                // Receipted reports were committed before they reached the kernel.
                 .filter(|record| record.attribution.receipt.is_none()),
         );
         pending.ledger_head = guard.llm_usage_head_seq();

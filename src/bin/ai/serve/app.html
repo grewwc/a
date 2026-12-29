@@ -402,6 +402,9 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
    every side separates them from the group border and header. */
 .execution-group > details > .execution-items { padding:16px; }
 .traecli-activity-group { flex-shrink:0; }
+/* Activity rows show complete commands: wrap long tokens instead of clipping them. */
+.msg.asst.command-output { min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; }
+.proxy-message-phase { color:var(--dim); font-size:12px; margin-bottom:4px; }
 .traecli-activity-group > details > .traecli-activity-items { padding:16px; }
 .traecli-activity-group > details > summary:focus-visible { outline:2px solid var(--acc-focus); outline-offset:2px; }
 .turn .tool-activity summary { color:var(--fg); }
@@ -869,6 +872,8 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
   font-size:10px; letter-spacing:.04em; text-transform:uppercase;
 }
 #sidequeuelist .text { min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+#sidequeuelist .side-note-actions { display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }
+#sidequeuelist .side-note-actions button { padding:4px 8px; font-size:inherit; }
 #composer { display:flex; position:relative; gap:8px; padding:10px 12px calc(10px + env(safe-area-inset-bottom)); background:var(--panel); border-top:1px solid var(--line); }
 #send[aria-disabled="true"] { opacity:.5; cursor:default; box-shadow:none; }
 #attachments[hidden] { display:none; }
@@ -1580,7 +1585,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #todaytokens { font-size:11px; }
   header button { min-width:44px; min-height:44px; padding:0 10px; }
   /* Give long paths the full width below the title and its buttons. */
-  #sessbar { display:grid; grid-template-columns:minmax(0,1fr) auto auto auto; row-gap:2px; flex-shrink:0; padding:4px 10px; }
+  #sessbar { display:grid; grid-template-columns:minmax(0,1fr) auto auto auto auto; row-gap:2px; flex-shrink:0; padding:4px 10px; }
   #sesstitle {
     grid-column:1; grid-row:1; min-width:0; white-space:normal; overflow-wrap:anywhere;
     display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2;
@@ -2127,7 +2132,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #changes-resize-corner svg { width:100%; height:100%; fill:none; stroke:currentColor; stroke-width:1.5; stroke-linecap:round; pointer-events:none; }
 }
 @media (max-width:700px) {
-  #changesbtn { grid-column:4; grid-row:1; min-height:44px; min-width:44px; }
+  #changesbtn { grid-column:5; grid-row:1; min-height:44px; min-width:44px; }
   #changesbtn svg { display:none; }
   #changes { bottom:auto; height:100vh; height:var(--app-height, 100dvh); padding:0; place-items:stretch; }
   #changes-panel {
@@ -2183,6 +2188,196 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #changes-sync-status-mobile:not([hidden]) { display:block; }
 }
 </style>
+<style id="git-style">
+#gitbtn {
+  display:inline-flex; align-items:center; justify-content:center; gap:5px; flex:none;
+  min-height:32px; padding:0 10px; border-radius:999px; color:var(--acc-soft); font-size:12px; font-weight:600;
+  background:var(--tint-2); border-color:var(--acc-line-soft, var(--line)); touch-action:manipulation;
+}
+#gitbtn[hidden], #git[hidden], #git [hidden] { display:none; }
+#gitbtn svg, #git svg {
+  width:16px; height:16px; flex:none; fill:none; stroke:currentColor;
+  stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round;
+}
+#git { position:fixed; inset:0; z-index:19; display:grid; place-items:center; padding:24px; }
+#git-scrim { position:absolute; inset:0; background:rgba(0,0,0,.58); }
+#gitpanel {
+  position:relative; display:flex; flex-direction:column; overflow:hidden;
+  width:min(940px,100%); height:min(720px,100%); min-height:0; min-width:0;
+  border:1px solid var(--line); border-radius:22px; background:var(--panel);
+  background-image:linear-gradient(180deg, color-mix(in srgb, var(--acc) 7%, transparent), transparent 150px);
+  box-shadow:var(--shadow-panel); color:var(--fg);
+}
+.git-head { display:flex; align-items:center; gap:12px; flex:none; padding:14px 16px 12px; border-bottom:1px solid var(--line); }
+.git-title-row { display:flex; align-items:center; gap:11px; flex:1; min-width:0; }
+.git-title-icon {
+  display:grid; place-items:center; width:38px; height:38px; flex:none; border-radius:12px;
+  border:1px solid var(--acc-line-soft); background:var(--tint-3); color:var(--acc-soft-2);
+}
+.git-title-icon svg { width:20px; height:20px; }
+.git-heading { display:flex; flex:1; flex-direction:column; gap:3px; min-width:0; }
+#git-title { margin:0; font-size:19px; line-height:1.15; font-weight:650; letter-spacing:-.02em; }
+#git-status { display:flex; flex-wrap:wrap; align-items:center; gap:5px 8px; min-width:0; font-size:12px; color:var(--dim); }
+#git-head-label { display:inline-flex; flex-wrap:wrap; align-items:center; gap:4px; min-width:0; overflow-wrap:anywhere; }
+.git-head-prefix { font-size:9.5px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); }
+.git-head-chip, #git-head-label code {
+  padding:1px 6px; border-radius:6px; border:1px solid var(--line); background:var(--surface-2);
+  color:var(--fg); font-size:11.5px; font-weight:600; overflow-wrap:anywhere;
+}
+.git-head-sep { color:var(--dim); }
+.git-head-muted { color:var(--dim); font-weight:500; }
+#git-dirty-badge { display:inline-flex; align-items:center; gap:5px; padding:1px 8px; border-radius:999px; background:color-mix(in srgb, var(--mark) 18%, transparent); color:var(--mark); font-size:11px; font-weight:600; }
+#git-dirty-badge::before { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; }
+.git-head-actions { display:flex; flex:none; align-items:center; gap:6px; }
+.git-control {
+  display:inline-flex; align-items:center; justify-content:center; gap:6px;
+  min-width:36px; min-height:36px; padding:0 11px; border-radius:11px;
+  background:var(--surface-2); border:1px solid var(--line); color:var(--fg);
+  font:inherit; font-size:13px; font-weight:500; touch-action:manipulation;
+  transition:background .15s ease, border-color .15s ease, color .15s ease;
+}
+.git-control svg { width:15px; height:15px; }
+.git-control.primary { background:var(--acc); border-color:var(--acc-solid); color:var(--on-acc); font-weight:600; }
+.git-control.git-danger { color:var(--err); border-color:color-mix(in srgb, var(--err) 30%, var(--line)); background:transparent; }
+.git-control:disabled { opacity:.45; cursor:default; }
+#git :focus-visible, #gitbtn:focus-visible { outline:2px solid var(--acc-focus); outline-offset:-2px; }
+.git-save { display:flex; flex:none; flex-direction:column; gap:7px; margin:12px 16px 0; padding:11px 12px 12px; border:1px solid var(--line); border-radius:14px; background:color-mix(in srgb, var(--surface-2) 55%, transparent); }
+.git-save-head { display:flex; align-items:baseline; justify-content:space-between; gap:10px; }
+#git-save-label { font-size:12px; font-weight:600; color:var(--fg); }
+.git-save-hint { font-size:11px; color:var(--dim); opacity:.8; }
+.git-save-fields { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.5fr) auto; gap:8px; }
+.git-save-fields input { min-width:0; min-height:38px; padding:0 12px; font-size:13px; background:var(--field); border-radius:10px; }
+#git-save-submit { min-height:38px; padding:0 16px; border-radius:10px; }
+#git .git-save-fields input:focus-visible { outline:none; border-color:var(--acc-focus); box-shadow:0 0 0 2px var(--focus-ring); }
+.git-notice { flex:none; margin:0; padding:9px 16px; border-bottom:1px solid var(--line); border-left:3px solid var(--acc-line, var(--acc)); font-size:12px; line-height:1.45; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--fg); background:var(--tint-2); }
+.git-notice.error { color:var(--err); border-left-color:var(--err); background:color-mix(in srgb, var(--err) 9%, transparent); }
+#git-sections { flex:1; min-height:0; display:grid; grid-template-columns:minmax(220px, 280px) minmax(0,1fr); grid-template-areas:"branches checkpoints"; }
+.git-section { min-height:0; min-width:0; overflow-y:auto; overscroll-behavior:contain; padding:12px 16px 18px; }
+#git-branches-section { grid-area:branches; border-right:1px solid var(--line); background:color-mix(in srgb, var(--surface-2) 60%, var(--panel)); }
+#git-checkpoints-section { grid-area:checkpoints; }
+.git-section-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:0 0 10px; position:sticky; top:-12px; padding:12px 0 8px; background:inherit; z-index:1; }
+#git-branches-section .git-section-head { background:color-mix(in srgb, var(--surface-2) 60%, var(--panel)); }
+#git-checkpoints-section .git-section-head { background:var(--panel); }
+.git-section-head h3 { display:flex; align-items:center; gap:6px; margin:0; font-size:11.5px; font-weight:700; letter-spacing:.07em; text-transform:uppercase; color:var(--dim); }
+.git-count { padding:0 7px; border-radius:999px; border:1px solid var(--line); background:var(--surface-2); color:var(--dim); font-size:10.5px; font-weight:600; letter-spacing:0; }
+.git-small { min-height:30px; padding:0 9px; font-size:11.5px; border-radius:9px; color:var(--acc-soft-2); border-color:var(--acc-line-soft); background:transparent; }
+.git-list { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:8px; }
+.git-item { position:relative; border:1px solid var(--line); border-radius:13px; background:var(--surface); padding:10px 12px; display:flex; flex-direction:column; gap:7px; min-width:0; transition:border-color .15s ease, background .15s ease; }
+.git-item-head { display:flex; flex-wrap:wrap; align-items:center; gap:5px 7px; min-width:0; }
+.git-item-name { font-size:13px; font-weight:650; color:var(--fg); overflow-wrap:anywhere; letter-spacing:-.005em; }
+.git-badge { flex:none; display:inline-flex; align-items:center; padding:0 7px; border-radius:999px; font-size:9.5px; line-height:18px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; border:1px solid var(--line); color:var(--dim); background:var(--surface-2); }
+.git-badge.head { border-color:var(--acc-line, var(--acc)); color:var(--acc-soft-2); background:var(--tint-2); }
+.git-badge.latest { border-color:color-mix(in srgb, var(--mark) 45%, var(--line)); color:var(--mark); background:color-mix(in srgb, var(--mark) 10%, transparent); }
+.git-badge.dangling { border-color:color-mix(in srgb, var(--err) 45%, var(--line)); color:var(--err); background:color-mix(in srgb, var(--err) 9%, transparent); }
+.git-item-message { font-size:12.5px; line-height:1.5; color:var(--fg); white-space:pre-wrap; overflow-wrap:anywhere; }
+.git-item-meta { display:flex; flex-wrap:wrap; align-items:center; gap:3px 12px; font-size:11px; line-height:1.4; color:var(--dim); }
+.git-item-meta span + span { position:relative; }
+.git-item-meta span + span::before { content:"·"; position:absolute; left:-7px; color:var(--line-2); }
+#git-checkpoints .git-checkpoint { padding-left:30px; }
+#git-checkpoints .git-checkpoint::before {
+  content:""; position:absolute; left:12px; top:15px; width:9px; height:9px; border-radius:50%;
+  border:2px solid var(--acc-line, var(--acc)); background:var(--panel); box-sizing:border-box;
+}
+#git-checkpoints .git-checkpoint:not(:last-child)::after {
+  content:""; position:absolute; left:15.5px; top:26px; bottom:-10px; width:2px; border-radius:1px; background:var(--line);
+}
+#git-checkpoints .git-checkpoint.is-head::before { border-color:var(--acc); background:var(--acc); box-shadow:0 0 0 3px var(--tint-2); }
+.git-item-actions { display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin-top:1px; }
+.git-item-actions .git-control { min-height:30px; min-width:0; padding:0 9px; font-size:12px; border-radius:8px; border-color:transparent; background:transparent; color:var(--dim); }
+.git-item-actions .git-control.primary { background:var(--tint-2); border-color:var(--acc-line-soft); color:var(--acc-soft-2); font-weight:600; }
+.git-item-actions .git-control.git-action-danger { color:var(--dim); }
+.git-branch { display:grid; grid-template-columns:minmax(0,1fr) auto; grid-template-areas:"head actions" "meta actions"; align-items:center; gap:2px 8px; padding:8px 10px; border-radius:11px; background:var(--panel); }
+.git-branch .git-item-head { grid-area:head; }
+.git-branch .git-item-meta { grid-area:meta; }
+.git-branch .git-item-actions { grid-area:actions; margin:0; flex-wrap:nowrap; }
+.git-branch .git-item-actions .git-control { min-height:28px; padding:0 7px; font-size:11.5px; }
+.git-branch .git-item-name { font-size:12.5px; }
+.git-branch.current { border-color:var(--acc-line-soft); background:var(--tint-2); }
+.git-empty { display:flex; flex-direction:row; align-items:center; gap:10px; margin:2px 0 0; padding:12px; border:1px dashed var(--line); border-radius:12px; color:var(--dim); font-size:12px; line-height:1.45; text-align:left; background:color-mix(in srgb, var(--surface-2) 40%, transparent); }
+.git-empty-copy { display:flex; flex-direction:column; gap:1px; min-width:0; }
+.git-empty strong { color:var(--fg); font-size:12.5px; font-weight:600; }
+.git-empty p { margin:0; }
+.git-empty-icon { display:grid; place-items:center; width:30px; height:30px; flex:none; border-radius:50%; background:var(--surface-2); color:var(--dim); }
+.git-empty-icon svg { width:16px; height:16px; }
+#git-footer { flex:none; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 16px; border-top:1px solid var(--line); background:color-mix(in srgb, var(--surface-2) 35%, transparent); }
+#git-footer-note { font-size:11px; color:var(--dim); }
+#git-footer .git-control { min-height:32px; padding:0 10px; font-size:11.5px; }
+#git-dialog { position:absolute; inset:0; z-index:2; display:grid; place-items:center; padding:16px; background:rgba(0,0,0,.58); }
+#git-dialog-panel { width:min(100%,440px); max-height:100%; overflow-y:auto; padding:18px; border:1px solid var(--line); border-radius:18px; background:var(--panel); box-shadow:var(--shadow-panel); display:flex; flex-direction:column; gap:12px; }
+.git-dialog-handle { display:none; }
+#git-dialog-title { margin:0; font-size:16px; font-weight:650; letter-spacing:-.01em; }
+#git-dialog-text { margin:0; font-size:13px; line-height:1.5; color:var(--dim); overflow-wrap:anywhere; }
+#git-dialog-field { display:flex; flex-direction:column; gap:9px; }
+#git-dialog-input-label, #git-dialog-select-label { font-size:11px; font-weight:600; letter-spacing:.03em; color:var(--dim); }
+#git-dialog-field input[type="text"], #git-dialog-field select { min-height:40px; padding:0 11px; font-size:14px; background:var(--field); border-radius:10px; }
+#git #git-dialog-field input[type="text"]:focus-visible, #git #git-dialog-field select:focus-visible { outline:none; border-color:var(--acc-focus); box-shadow:0 0 0 2px var(--focus-ring); }
+.git-check { display:flex; flex-direction:row; align-items:center; gap:9px; min-height:34px; font-size:13px !important; font-weight:500; letter-spacing:0 !important; color:var(--fg); }
+.git-check input { width:17px; height:17px; flex:none; accent-color:var(--acc); }
+#git-dialog-error { margin:0; padding:7px 9px; border-radius:8px; background:color-mix(in srgb, var(--err) 10%, transparent); color:var(--err); font-size:12px; line-height:1.4; }
+#git-dialog-actions { display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap; margin-top:2px; }
+#git-dialog-actions .git-control { min-height:40px; padding:0 14px; }
+@media (hover:hover) {
+  .git-control:not(:disabled):hover { background:var(--surface-hover); border-color:var(--line-2); }
+  .git-control.primary:not(:disabled):hover { background:var(--acc); border-color:var(--acc-solid); color:var(--on-acc); }
+  .git-control.git-danger:not(:disabled):hover { background:color-mix(in srgb, var(--err) 12%, transparent); border-color:color-mix(in srgb, var(--err) 50%, var(--line)); }
+  .git-small:not(:disabled):hover { background:var(--tint-2); border-color:var(--acc-line); }
+  .git-item:hover { border-color:var(--line-2); }
+  .git-branch.current:hover { border-color:var(--acc-line); }
+  .git-item-actions .git-control:not(:disabled):hover { background:var(--surface-2); border-color:var(--line); color:var(--fg); }
+  .git-item-actions .git-control.primary:not(:disabled):hover { background:var(--tint-3); border-color:var(--acc-line); color:var(--acc-soft-2); }
+  .git-item-actions .git-control.git-action-danger:not(:disabled):hover { color:var(--err); background:color-mix(in srgb, var(--err) 10%, transparent); border-color:color-mix(in srgb, var(--err) 35%, var(--line)); }
+}
+@media (min-width:701px) {
+  .git-head { padding:14px 16px 12px; }
+  .git-save { padding:11px 16px 12px; }
+  .git-notice { padding:9px 16px; }
+  #git-footer { padding:10px 16px; }
+}
+@media (max-width:700px) {
+  #gitbtn { grid-column:4; grid-row:1; align-self:center; min-height:44px; min-width:44px; padding:0 9px; border-radius:12px; }
+  #gitbtn svg { display:none; }
+  #git { padding:0; place-items:stretch; }
+  #gitpanel {
+    width:100%; height:100%; border:0; border-radius:0; background-image:none;
+    padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .git-head { padding:8px 10px 7px; gap:8px; }
+  .git-title-icon { width:30px; height:30px; border-radius:9px; }
+  .git-title-icon svg { width:16px; height:16px; }
+  #git-title { font-size:17px; }
+  #git-status { font-size:11.5px; }
+  .git-head-actions .git-control { min-height:38px; min-width:38px; padding:0 9px; border-radius:10px; }
+  .git-head-actions .git-btn-label { display:none; }
+  .git-save { margin:8px 10px 0; padding:10px; gap:7px; }
+  .git-save-head { display:none; }
+  .git-save-hint { display:none; }
+  .git-save-fields { grid-template-columns:minmax(0,1fr) auto; grid-template-areas:"name save" "message message"; }
+  #git-save-name { grid-area:name; }
+  #git-save-message { grid-area:message; }
+  #git-save-submit { grid-area:save; min-height:40px; min-width:64px; padding:0 12px; align-self:stretch; }
+  .git-save-fields input { min-height:40px; font-size:16px; }
+  #git-sections { display:flex; flex-direction:column; overflow-y:auto; padding-bottom:4px; }
+  .git-section { overflow:visible; padding:9px 10px 12px; }
+  #git-checkpoints-section { order:1; }
+  #git-branches-section { order:2; border-right:0; border-top:1px solid var(--line); }
+  .git-section-head { position:static; padding:1px 0 6px; margin-bottom:6px; }
+  .git-item { padding:10px 11px; border-radius:12px; }
+  #git-checkpoints .git-checkpoint { padding-left:29px; }
+  .git-item-actions { gap:6px; }
+  .git-item-actions .git-control { min-height:40px; padding:0 12px; font-size:13px; flex:1 1 auto; }
+  .git-branch { padding:9px 10px; }
+  .git-branch .git-item-actions .git-control { flex:none; min-height:36px; padding:0 11px; font-size:12px; }
+  .git-small { min-height:36px; }
+  #git-footer { padding:8px 10px; }
+  #git-footer-note { display:none; }
+  #git-footer .git-control { width:auto; min-height:40px; padding:0 14px; font-size:12.5px; }
+  #git-dialog { align-items:end; padding:0; }
+  #git-dialog-panel { width:100%; max-height:88%; border-radius:22px 22px 0 0; border-bottom:0; padding:10px 14px calc(16px + env(safe-area-inset-bottom)); gap:11px; }
+  .git-dialog-handle { display:block; width:38px; height:4px; margin:0 auto 2px; border-radius:2px; background:var(--line-2); }
+  #git-dialog-actions .git-control { min-height:44px; flex:1 1 auto; }
+  #git-dialog-field input[type="text"], #git-dialog-field select { min-height:44px; font-size:16px; }
+}
+</style>
 </head>
 <body id="serve-app">
 <header>
@@ -2194,6 +2389,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <button id="newbtn" type="button" class="primary" aria-label="New session in Unassigned" title="New session in Unassigned"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
 </header>
 <div id="sessbar" title="sessions"><span id="sesstitle">no session</span><span id="sesscwd" tabindex="0" hidden></span><span id="sessmeta"></span><button id="sessrename" type="button" aria-label="Rename selected session" title="Rename selected session" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button><button id="questionbtn" type="button" aria-label="show my questions" aria-expanded="false" title="show my questions"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg><span id="questioncount" class="count">0</span></button>
+<button id="gitbtn" type="button" aria-haspopup="dialog" aria-controls="gitpanel" aria-expanded="false" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 3.2-3.2 4.6-6 5.5"/></svg>Git</button>
 <button id="changesbtn" type="button" aria-haspopup="dialog" aria-controls="changes-panel" aria-expanded="false" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h5m-2.5-2.5v5M9 17h5"/></svg>Changes</button>
 </div>
 <div id="conn">
@@ -2422,6 +2618,70 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <div id="gitconfirmtext"></div>
 <div id="gitconfirmbtns"><button id="gitcancel" type="button">Cancel</button><button id="gitaccept" type="button" class="primary">Confirm</button></div>
 </section>
+</div>
+<div id="git" hidden>
+<div id="git-scrim" aria-hidden="true"></div>
+<section id="gitpanel" role="dialog" aria-modal="true" aria-labelledby="git-title">
+<div class="git-head">
+<div class="git-title-row">
+<span class="git-title-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 3.2-3.2 4.6-6 5.5"/></svg></span>
+<div class="git-heading">
+<h2 id="git-title">Git checkpoints</h2>
+<div id="git-status"><span id="git-head-label">Loading…</span><span id="git-dirty-badge" hidden>unsaved live changes</span></div>
+</div>
+</div>
+<div class="git-head-actions">
+<button id="git-refresh" type="button" class="git-control" aria-label="Refresh checkpoints" title="Refresh checkpoints"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg><span class="git-btn-label">Refresh</span></button>
+<button id="git-close" type="button" class="git-control" aria-label="Close checkpoints" title="Close checkpoints"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+</div>
+</div>
+<form id="git-save-form" class="git-save">
+<div class="git-save-head"><label id="git-save-label" for="git-save-name">Save checkpoint</label><span class="git-save-hint">Name and message are optional</span></div>
+<div class="git-save-fields">
+<input id="git-save-name" type="text" placeholder="Name (optional)" aria-label="Checkpoint name" autocomplete="off" autocapitalize="none" spellcheck="false">
+<input id="git-save-message" type="text" placeholder="Message (optional)" aria-label="Checkpoint message" autocomplete="off">
+<button id="git-save-submit" type="submit" class="git-control primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Save</span></button>
+</div>
+</form>
+<p id="git-notice" class="git-notice" role="status" hidden></p>
+<div id="git-sections">
+<section id="git-checkpoints-section" class="git-section" aria-labelledby="git-checkpoints-title">
+<div class="git-section-head"><h3 id="git-checkpoints-title">Checkpoints <span id="git-checkpoints-count" class="git-count"></span></h3></div>
+<ul id="git-checkpoints" class="git-list"></ul>
+<div id="git-empty" class="git-empty" hidden>
+<span class="git-empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 3.2-3.2 4.6-6 5.5"/></svg></span>
+<div class="git-empty-copy"><strong>No checkpoints yet</strong><p>Save one above to capture this conversation.</p></div>
+</div>
+</section>
+<section id="git-branches-section" class="git-section" aria-labelledby="git-branches-title">
+<div class="git-section-head"><h3 id="git-branches-title">Branches</h3><button id="git-new-branch" type="button" class="git-control git-small">New branch</button></div>
+<ul id="git-branches" class="git-list"></ul>
+<p id="git-branches-empty" class="git-empty" hidden>No branches yet.</p>
+</section>
+</div>
+<div id="git-footer"><span id="git-footer-note">Checkpoints are saved with this session.</span><button id="git-clear" type="button" class="git-control git-danger">Clear all checkpoints</button></div>
+</section>
+<div id="git-dialog" hidden>
+<div id="git-dialog-scrim"></div>
+<section id="git-dialog-panel" role="dialog" aria-modal="true" aria-labelledby="git-dialog-title">
+<span class="git-dialog-handle" aria-hidden="true"></span>
+<h3 id="git-dialog-title"></h3>
+<p id="git-dialog-text"></p>
+<div id="git-dialog-field">
+<label id="git-dialog-input-label" for="git-dialog-input"></label>
+<input id="git-dialog-input" type="text" autocomplete="off" autocapitalize="none" spellcheck="false">
+<label id="git-dialog-select-label" for="git-dialog-select"></label>
+<select id="git-dialog-select"></select>
+<label id="git-dialog-check" class="git-check"><input id="git-dialog-switch" type="checkbox"><span id="git-dialog-check-text"></span></label>
+</div>
+<p id="git-dialog-error" role="alert" hidden></p>
+<div id="git-dialog-actions">
+<button id="git-dialog-cancel" type="button" class="git-control">Cancel</button>
+<button id="git-dialog-aux" type="button" class="git-control" hidden></button>
+<button id="git-dialog-confirm" type="button" class="git-control primary">Confirm</button>
+</div>
+</section>
+</div>
 </div>
 <div id="viewer"><img id="viewerimg" alt=""></div>
 <div id="changes" hidden>
@@ -2732,6 +2992,7 @@ function setPendingSession(id, cwd) {
     }));
   } catch (_) {}
   if (changed && id === sessionId && typeof syncChangesSession === "function") syncChangesSession();
+  if (changed && id === sessionId && typeof syncGitSession === "function") syncGitSession();
 }
 function clearPendingSession(id) {
   const connection = currentSessionConnection();
@@ -2778,6 +3039,7 @@ function observeSessionPage(items, connection, generation) {
     selectedSessionMetadataConnection = connection;
   }
   if (lifecycleChanged && typeof syncChangesSession === "function") syncChangesSession();
+  if (lifecycleChanged && typeof syncGitSession === "function") syncGitSession();
   return selectedListed;
 }
 function updateSessionMetadata(row, fields, connection) {
@@ -9737,6 +9999,7 @@ function switchSession(nextId, saveCurrent = true) {
   sessionId = nextId;
   if (typeof resetPickConfig === "function") resetPickConfig();
   if (typeof syncChangesSession === "function") syncChangesSession();
+  if (typeof syncGitSession === "function") syncGitSession();
   updateExecutionModel({ kind: "select" });
   ensureTranscriptOwner(nextId);
   if (typeof beginSessionTranscriptScroll === "function") beginSessionTranscriptScroll(nextId);
@@ -9751,9 +10014,9 @@ function switchSession(nextId, saveCurrent = true) {
   remoteTurnPid = "";
   remoteTurnAt = 0;
   syncStopButton();
-  // The queue belongs to the session being left; clear it immediately while
-  // the first poll for the new session is in flight.
+  // Clear the old queue and fetch the selected one even if the session is idle.
   if (typeof renderSideNotes === "function") renderSideNotes([]);
+  if (sessionId && typeof refreshSideNotes === "function") void refreshSideNotes();
   outputFollowSuspended = false;
   jumpingToBottom = false;
   restoreDraft();
@@ -14422,15 +14685,32 @@ function formatTokenCount(value) {
 function updateTodayTokens(usage) {
   const el = $("todaytokens");
   if (!el || el.id !== "todaytokens") return;
-  if (!usage || typeof usage !== "object") { el.hidden = true; return; }
+  if (!usage || typeof usage !== "object") {
+    if (el.title !== "") el.title = "";
+    if (!el.hidden) el.hidden = true;
+    return;
+  }
+  // Rewriting text/title under a hovered badge closes the native tooltip, so
+  // keep the last rendered value until the pointer leaves.
+  if (el.matches?.(":hover") && !el.hidden) return;
   const grouped = (value) => String(Number(value) || 0).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   const total = Number(usage.total_tokens) || 0;
-  el.textContent = formatTokenCount(total);
-  el.title = "今日 token 消耗（" + (usage.day || "") + "）：总计 " + grouped(total)
+  const input = Number(usage.input_tokens) || 0;
+  const cached = Math.min(Number(usage.cached_input_tokens) || 0, input);
+  const cacheKnown = usage.cache_ratio_known === true;
+  const cacheRate = cacheKnown && input > 0 ? ((cached / input) * 100).toFixed(2) : null;
+  const nextText = formatTokenCount(total) + (cacheRate === null ? "" : " · " + cacheRate + "%");
+  const cacheLabel = cacheRate === null
+    ? (cacheKnown ? "-" : "未知")
+    : cacheRate + "%（缓存 " + grouped(cached) + " / 输入 " + grouped(input) + "）";
+  const nextTitle = "今日 token 消耗（" + (usage.day || "") + "）：总计 " + grouped(total)
+    + " · 缓存命中率 " + cacheLabel
     + " · 输入 " + grouped(usage.input_tokens) + " · 输出 " + grouped(usage.output_tokens)
     + " · 推理 " + grouped(usage.reasoning_tokens) + " · 调用 " + grouped(usage.calls) + " 次"
     + (usage.incomplete ? "（部分计数字段未上报）" : "");
-  el.hidden = false;
+  if (el.textContent !== nextText) el.textContent = nextText;
+  if (el.title !== nextTitle) el.title = nextTitle;
+  if (el.hidden) el.hidden = false;
 }
 let todayTokensPromise = null, todayTokensAt = 0;
 // Refresh the header badge from GET /usage/today. The minimum interval
@@ -14457,6 +14737,7 @@ function refreshTodayTokens(minIntervalMs = 0) {
 // fork marker, and (when history was loaded) message count.
 function renderSessionBar() {
   syncSessionCreationControls();
+  if (typeof syncGitSession === "function") syncGitSession();
   const s = sessionListItem(sessionId);
   const connection = currentSessionConnection();
   if ($("sessrename")) $("sessrename").disabled = !s;
@@ -17218,7 +17499,8 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
     const proxyInputId = message.proxy_input_message_id ?? (proxyActivity.length && msgs[i - 1]?.role === "user"
       && canonicalIndexAt(i - 1) === historyIndex - 1
       ? msgs[i - 1].message_id : null);
-    const proxySegments = proxyReplySegments(message.content, proxyActivity, message.proxy_activity_offsets);
+    const proxySegments = proxyReplySegments(message.content, proxyActivity,
+      message.proxy_activity_offsets, message.proxy_phases);
     const hasSkillRef = message.role === "user" && Array.isArray(message.content)
       && message.content.some((part) => part?.type === "reference" && part.kind === "skill");
     if (!text && !reasoning && !proxyActivity.length && !hasSkillRef
@@ -17245,7 +17527,7 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
       turnElapsedMs: turnStartedMs !== null && answerMs !== null && answerMs >= turnStartedMs
         ? answerMs - turnStartedMs : null,
       key: JSON.stringify([historyIndex, ...identity, ...(message.tool_call_id ? [roundIndex] : []),
-        ...(proxyInputId != null || proxySegments ? [proxyInputId, message.proxy_activity_offsets] : []),
+        ...(proxyInputId != null || proxySegments ? [proxyInputId, message.proxy_activity_offsets, message.proxy_phases] : []),
         ...(message.created_at != null || message.timestamp != null
         ? [{ created_at: message.created_at, timestamp: message.timestamp }] : [])]),
       identity: JSON.stringify(identity),
@@ -17325,7 +17607,7 @@ function renderHistoryRow(row, parent) {
       // before it must not keep the composer in stop mode after a reload.
       if (!Array.isArray(m.tool_calls) || m.tool_calls.length === 0) group.dataset.taskReset = "true";
       parent.appendChild(group);
-      if (snapshot.proxyActivity?.length) {
+      if (snapshot.proxyActivity?.length || snapshot.proxySegments) {
         const { lastAnswer } = renderStoredProxyActivity(group, null, snapshot.proxyActivity,
           sessionId, executionBase(), m.message_id, snapshot.proxySegments);
         if (lastAnswer) {
@@ -17815,6 +18097,9 @@ async function loadHistory(prefetched, canCommit = () => true) {
     return;
   }
   const state = historyLoadState(forSession), loadKey = state.key;
+  if (prefetched?.refreshWindow) state.refreshWindow = true;
+  // Keep the canonical reread pending across retries and superseding loads.
+  const refreshWindow = state.refreshWindow && !reconcilePending;
   if (!reconcilePending) {
     stopHistoryRetry(state);
     state.loading = loadId;
@@ -17832,7 +18117,7 @@ async function loadHistory(prefetched, canCommit = () => true) {
     let userInputs;
     // The transcript owns its fetched window, including any older pages.
     const pager = $("msgs");
-    const mounted = prefetched?.appendOnly && historySession === forSession ? pager._histSnapshot : null;
+    const mounted = (prefetched?.appendOnly || refreshWindow) && historySession === forSession ? pager._histSnapshot : null;
     const mountedTotal = canonicalHistoryTotal;
     const path = "/sessions/" + forSession + "/history";
     const defaultLimit = typeof isPhoneLayout === "function" && isPhoneLayout()
@@ -17843,6 +18128,7 @@ async function loadHistory(prefetched, canCommit = () => true) {
       && before.role === after.role && before.created_at === after.created_at && before.timestamp === after.timestamp
       && (before.tool_call_id ?? "") === (after.tool_call_id ?? "")
       && (before.reasoning_content ?? "") === (after.reasoning_content ?? "")
+      && JSON.stringify(before.proxy_phases) === JSON.stringify(after.proxy_phases)
       && JSON.stringify(before.content) === JSON.stringify(after.content);
     const overlapsMounted = () => {
       const added = addedRows();
@@ -17868,7 +18154,7 @@ async function loadHistory(prefetched, canCommit = () => true) {
       return snapshot;
     };
     try {
-      if (Array.isArray(prefetched?.messages)) {
+      if (Array.isArray(prefetched?.messages) && !refreshWindow) {
         msgs = prefetched.messages;
         histTotal = prefetched.histTotal;
         precedingPrompt = prefetched.precedingPrompt ?? null;
@@ -17876,16 +18162,21 @@ async function loadHistory(prefetched, canCommit = () => true) {
       } else {
         // Desktop keeps its full reading window so the prompt rail and transcript
         // cover as many messages as before; only the phone stays on the light tail.
-        const want = prefetched?.appendOnly && mounted?.length ? HISTORY_POLL_TAIL_LIMIT
+        const want = mounted?.length ? HISTORY_POLL_TAIL_LIMIT
           : !prefetched?.appendOnly && pager._histWinSession === forSession
             ? Math.max(defaultLimit, pager._histWin || 0)
             : defaultLimit;
-        ({ messages: msgs, histTotal, precedingPrompt, userInputs } = await readWindow(prefetched?.showAll ? null : want));
+        const fullWindow = refreshWindow && mounted?.length === mountedTotal && mountedTotal > defaultLimit;
+        ({ messages: msgs, histTotal, precedingPrompt, userInputs } = await readWindow(prefetched?.showAll || fullWindow ? null : want));
       }
       if (current() && mounted?.length && histTotal != null) {
         const added = addedRows();
         let want = msgs.length;
-        if (added < 0) {
+        if (refreshWindow) {
+          // A Delivered note can occupy a reserved ID inside the mounted prefix.
+          // Re-read from its old canonical boundary, including any count growth.
+          want = Math.min(histTotal, Math.max(defaultLimit, mounted.length + added));
+        } else if (added < 0) {
           // Refill the previous window from canonical rows if the rewind probe is short.
           want = Math.min(histTotal, mounted.length, HISTORY_DESKTOP_TAIL_LIMIT);
         } else if (added >= msgs.length && added < HISTORY_DESKTOP_TAIL_LIMIT) {
@@ -17897,6 +18188,10 @@ async function loadHistory(prefetched, canCommit = () => true) {
         }
         if (want > msgs.length) {
           ({ messages: msgs, histTotal, precedingPrompt, userInputs } = await readWindow(want));
+        }
+        if (refreshWindow && current() && histTotal != null && mounted.length + addedRows() > msgs.length) {
+          // The tail cap or writes during the fetch can leave a gap at the old boundary.
+          ({ messages: msgs, histTotal, precedingPrompt, userInputs } = await readWindow(null));
         }
       }
     } catch (e) {
@@ -17910,7 +18205,9 @@ async function loadHistory(prefetched, canCommit = () => true) {
     if (!current()) return;
     let keepRows = 0;
     const rewound = histTotal != null && histTotal < mountedTotal;
-    if (mounted?.length && !rewound) {
+    if (refreshWindow && mounted?.length && histTotal != null) {
+      if (!prefetched?.showAll) keepRows = Math.max(0, lastMsgCount + addedRows());
+    } else if (mounted?.length && !rewound) {
       if (overlapsMounted()) {
         const added = addedRows(), prefix = mounted.length + added - msgs.length;
         if (prefix > 0) msgs = mounted.slice(0, prefix).concat(msgs);
@@ -18233,6 +18530,7 @@ async function loadHistory(prefetched, canCommit = () => true) {
         if (state.failure?.row) state.failure.row.remove();
         state.key = staleKey;
         state.failure = null;
+        state.refreshWindow = false;
       }
     } catch (e) {
       console.error("history render failed for session " + forSession, e);
@@ -19053,6 +19351,8 @@ async function completeBoot(refresh) {
     if (!current()) return;
     if (!listed && !sessionId) { scheduleInfoRetry(); return; }
     retryPickConfig();
+  } else if (typeof refreshSideNotes === "function") {
+    void refreshSideNotes();
   }
   const sid = sessionId, epoch = runEpoch;
   const history = historyLoadStates.get(sid)?.failure ? retryHistory()
@@ -19220,7 +19520,7 @@ function ensureConfirmPoll() {
   if (confirmPollTimer !== null) return;
   confirmPollTimer = setInterval(async () => {
     if (document.visibilityState !== "visible") return;
-    if (typeof refreshTodayTokens === "function") void refreshTodayTokens(15000);
+    if (typeof refreshTodayTokens === "function") void refreshTodayTokens(5000);
     // Idle pages have no stream to discover a turn from another tab or terminal.
     const sid = sessionId, epoch = runEpoch;
     if (confirmPollBusy()) resetConfirmPollBackoff();
@@ -20260,7 +20560,8 @@ function proxyActivityStatus(text, backend) {
   // Codex app-server reports fileChange items as "file change: <path>"; they
   // belong to the same activity run as commands and tools.
   if (activity.startsWith("command: ") || activity === "command started" || activity.startsWith("tool ")
-    || activity === "file change" || activity.startsWith("file change: ")) {
+    || activity === "file change" || activity.startsWith("file change: ")
+    || activity === "web search" || activity.startsWith("web search: ")) {
     return failed ? "failed" : "started";
   }
   return "";
@@ -20309,20 +20610,37 @@ function appendCommandOutput(parent, before, text, storedKey = null, source = nu
   return group;
 }
 
-function proxyReplySegments(text, steps, offsets) {
-  if (typeof text !== "string" || !steps.length || !Array.isArray(offsets) || offsets.length !== steps.length) return null;
-  const segments = [];
-  let start = 0;
-  for (const offset of offsets) {
-    if (!Number.isSafeInteger(offset) || offset < start || offset > text.length) return null;
+function proxyReplySegments(text, steps, offsets, phases) {
+  if (typeof text !== "string") return null;
+  const validOffset = (offset, minimum) => {
+    if (!Number.isSafeInteger(offset) || offset < minimum || offset > text.length) return false;
     // Offsets index UTF-16 code units. A split must leave both halves of a surrogate pair together.
     const before = text.charCodeAt(offset - 1), after = text.charCodeAt(offset);
-    if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) return null;
+    return !(before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff);
+  };
+  const hasOffsets = Array.isArray(offsets) && offsets.length === steps.length
+    && offsets.every((offset, index) => validOffset(offset, offsets[index - 1] ?? 0));
+  const hasPhases = Array.isArray(phases) && phases.length > 0 && phases.every((span, index) =>
+    proxyPhaseLabel(span?.phase) && validOffset(span.start, phases[index - 1]?.end ?? 0)
+      && span.start < span.end && validOffset(span.end, span.start));
+  if (!(steps.length && hasOffsets) && !hasPhases) return null;
+  const segments = [];
+  let start = 0;
+  for (const offset of hasOffsets ? offsets : steps.map(() => 0)) {
     segments.push(text.slice(start, offset));
     start = offset;
   }
   segments.push(text.slice(start));
-  return segments;
+  return { text: segments, phases: hasPhases ? phases : [] };
+}
+
+function proxyPhaseLabel(phase) {
+  switch (phase) {
+    case "commentary": return "进度";
+    case "partial_answer": return "阶段答复";
+    case "final_answer": return "最终答复";
+    default: return "";
+  }
 }
 
 function proxyActivityFoldKeys(steps, sid, base, messageId, segments) {
@@ -20331,7 +20649,7 @@ function proxyActivityFoldKeys(steps, sid, base, messageId, segments) {
     const key = "traecli-activity:" + JSON.stringify([base, sid, messageId, index]);
     const backend = proxyActivityBackend(step, true);
     const group = proxyActivityStatus(step, backend) ? backend : "";
-    if (!group || group !== previous || segments?.[index].trim()) {
+    if (!group || group !== previous || segments?.text[index].trim()) {
       groupKey = key;
     } else if (foldOpenState.delete(key)) {
       // Failed items used to split disclosures. Move the saved preference to
@@ -20350,16 +20668,42 @@ function renderStoredProxyActivity(parent, before, steps, sid, base, messageId, 
   const keys = proxyActivityFoldKeys(steps, sid, base, messageId, segments);
   const rows = new Set();
   let lastAnswer = null;
-  const addSegment = (text) => {
+  const phases = segments?.phases || [];
+  let phaseIndex = 0, offset = 0;
+  let labeledSpan = null;
+  const addText = (text, span = null) => {
     if (!text?.trim()) return;
     lastAnswer = addMsgMd(text, parent);
+    if (span) lastAnswer.dataset.proxyPhase = span.phase;
+    if (span && span !== labeledSpan) {
+      const label = document.createElement("div");
+      label.className = "proxy-message-phase";
+      label.textContent = proxyPhaseLabel(span.phase);
+      lastAnswer.insertBefore(label, lastAnswer.firstChild || null);
+      labeledSpan = span;
+    }
     parent.insertBefore(lastAnswer, before);
   };
+  const addSegment = (text) => {
+    if (!text) return;
+    const end = offset + text.length;
+    let cursor = offset;
+    for (; phaseIndex < phases.length && phases[phaseIndex].start < end; phaseIndex++) {
+      const span = phases[phaseIndex];
+      const from = Math.max(span.start, cursor), to = Math.min(span.end, end);
+      addText(text.slice(cursor - offset, from - offset));
+      addText(text.slice(from - offset, to - offset), span);
+      cursor = to;
+      if (to < span.end) break;
+    }
+    addText(text.slice(cursor - offset));
+    offset = end;
+  };
   for (const [index, text] of steps.entries()) {
-    addSegment(segments?.[index]);
+    addSegment(segments?.text[index]);
     rows.add(appendCommandOutput(parent, before, text, keys[index], { proxy_activity_index: index }));
   }
-  addSegment(segments?.at(-1));
+  addSegment(segments?.text.at(-1));
   return { rows, lastAnswer };
 }
 
@@ -20406,9 +20750,10 @@ function commitProxyActivity(parent, before, source, sid, base, { lifted, alread
   const inHistory = source?.proxy_activity_in_history === true;
   const hasActivity = steps.length > 0 || inHistory;
   if (!Number.isSafeInteger(id) || id <= 0) return null;
-  if (!hasActivity && (!Number.isSafeInteger(inputId) || inputId <= 0)) return null;
-  const segments = proxyReplySegments(source.text, steps, source.proxy_activity_offsets);
-  if (alreadyStored && hasActivity) return segments ? { interleaved: true } : null;
+  const segments = proxyReplySegments(source.text, steps, source.proxy_activity_offsets, source.proxy_phases);
+  const hasPhases = !!segments?.phases.length;
+  if (!hasActivity && !hasPhases && (!Number.isSafeInteger(inputId) || inputId <= 0)) return null;
+  if (alreadyStored && (hasActivity || hasPhases)) return segments ? { interleaved: true } : null;
   const slots = new Map();
   for (const slot of parent.children) {
     const row = slot._replayProxyOutput || slot;
@@ -20425,7 +20770,8 @@ function commitProxyActivity(parent, before, source, sid, base, { lifted, alread
     marker._proxyPreview = message;
     for (const row of slots.keys()) row._proxyActivityReplyId = id;
     marker._proxyActivityReplyId = id;
-    return { interleaved: false };
+    if (!hasPhases) return { interleaved: false };
+    slots.clear();
   }
   const removeSlots = () => {
     for (const [row, slot] of slots) {
@@ -20434,13 +20780,13 @@ function commitProxyActivity(parent, before, source, sid, base, { lifted, alread
       lifted?.delete(row);
     }
   };
-  if (!hasActivity) {
+  if (!hasActivity && !hasPhases) {
     // A scoped reply can confirm that all its previews belong to a later input.
     removeSlots();
     return null;
   }
   const complete = rememberProxyActivityFolds(slots.keys(), steps, sid, base, id, segments, !segments || matchesStream);
-  if (segments && (!matchesStream || !complete)) {
+  if (segments && (hasPhases || !matchesStream || !complete)) {
     const reply = document.createElement("div");
     reply.className = "turn";
     reply.dataset.taskReset = "true";
@@ -21306,6 +21652,27 @@ async function sendSideNote() {
 let sideNotesSeq = 0;
 let displayedSideNotes = null;
 const proxySideNoteReplies = new Map();
+const sideNoteResolutionRequests = new Set();
+
+async function resolvePendingSideNote(sid, base, deliveryId, resolution, controls) {
+  const selected = () => sid === sessionId && base === executionBase();
+  const key = JSON.stringify([base, sid, deliveryId]);
+  if (!selected() || sideNoteResolutionRequests.has(key)) return;
+  sideNoteResolutionRequests.add(key);
+  for (const button of controls.children) button.disabled = true;
+  try {
+    await api("/sessions/" + sid + "/side-notes/" + encodeURIComponent(deliveryId) + "/resolve", {
+      method: "POST", timeoutMs: NETWORK_READ_TIMEOUT_MS, body: JSON.stringify({ resolution }),
+    });
+    if (selected() && resolution === "delivered") void loadHistory({ refreshWindow: true });
+  } catch (error) {
+    if (selected()) note("处理 side note 失败：" + error.message);
+  } finally {
+    sideNoteResolutionRequests.delete(key);
+    for (const button of controls.children) button.disabled = false;
+    if (selected()) void refreshSideNotes();
+  }
+}
 
 function showProxySideNoteReply(sid, base, deliveryId) {
   const key = JSON.stringify([base, sid]);
@@ -21375,6 +21742,20 @@ function renderSideNotes(notes) {
     if (item.from === "user" && typeof item.ts === "number" && item.ts > 0) {
       text.dataset.role = "user";
       setMessageTimestamp(text, { created_at: item.ts });
+    }
+    if (item.delivery_resolvable && typeof item.delivery_id === "string") {
+      const actions = document.createElement("span");
+      actions.className = "side-note-actions";
+      const busy = sideNoteResolutionRequests.has(JSON.stringify([base, sid, item.delivery_id]));
+      for (const [resolution, label] of [["delivered", "标记已送达"], ["discarded", "丢弃"]]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.disabled = busy;
+        button.onclick = () => resolvePendingSideNote(sid, base, item.delivery_id, resolution, actions);
+        actions.appendChild(button);
+      }
+      text.appendChild(actions);
     }
     li.appendChild(from);
     li.appendChild(text);
@@ -21546,10 +21927,16 @@ function requestSessionMetadataRefresh(id = "", retry = false) {
   });
 }
 function handleSessionMetadataEvent(kind, payload) {
-  if (kind !== "session_title") return;
-  let id;
-  try { id = JSON.parse(payload).session_id; } catch (_) { return; }
-  if (sessionMetadataEventRelevant(id)) requestSessionMetadataRefresh(id);
+  if (kind !== "session_title" && kind !== "side_note_resolved") return;
+  let data;
+  try { data = JSON.parse(payload); } catch (_) { return; }
+  const id = data?.session_id;
+  if (kind === "session_title") {
+    if (sessionMetadataEventRelevant(id)) requestSessionMetadataRefresh(id);
+  } else if (id && id === sessionId) {
+    void refreshSideNotes();
+    if (data.history_changed === true) void loadHistory({ refreshWindow: true });
+  }
 }
 function stopSessionMetadataStream() {
   ++sessionMetadataEpoch;
@@ -21563,20 +21950,26 @@ function restartSessionMetadataStream(refresh = false) {
 }
 async function runSessionMetadataStream(epoch, connection, refresh) {
   const controller = new AbortController();
+  const current = () => epoch === sessionMetadataEpoch && connection === currentSessionConnection();
   sessionMetadataAbort = controller;
   let terminal = false;
   try {
     const response = await api("/session-metadata/events", { signal: controller.signal, cache: "no-store" });
-    if (epoch !== sessionMetadataEpoch || connection !== currentSessionConnection()) return;
+    if (!current()) return;
     // There is no replay cursor. Compensate after every established stream,
     // including boot: the initial /sessions snapshot may predate subscription.
     requestSessionMetadataRefresh();
     const reader = response.body?.getReader?.();
     if (!reader) return;
+    if (refresh && sessionId) {
+      // A delivery resolved during disconnection changes both the queue and history.
+      void refreshSideNotes();
+      void loadHistory({ refreshWindow: true });
+    }
     const framer = createSseFramer();
-    while (epoch === sessionMetadataEpoch && connection === currentSessionConnection()) {
+    while (current()) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done || !current()) break;
       framer.push(value);
       for (let block; (block = framer.next()) !== null;) {
         const { kind, payload } = parseBlock(block);
@@ -21779,6 +22172,626 @@ async function runGitCommand(text) {
   return true;
 }
 // END composer git command
+
+// BEGIN git checkpoints panel
+// A visual surface for the session `/git` checkpoint commands. The server
+// returns structured checkpoint state so the panel can present names,
+// messages, branches and HEAD without parsing command output; mutations still
+// run the same CLI commands the composer uses.
+let gitView = null, gitButton = null, gitOpenSeq = 0, gitHistoryPending = "";
+
+function gitPanelAvailable() {
+  return !!sessionId && sessionId !== pendingNew;
+}
+function currentGitView(view) {
+  return !!view && gitView === view && view.sid === sessionId
+    && view.connection === currentSessionConnection();
+}
+function gitHistoryDepth(key, state = history.state) {
+  return state && state.git && state.git.key === key ? state.git.depth : 0;
+}
+function pushGitHistory(key, depth) {
+  try { history.pushState({ ...history.state, git: { key, depth } }, ""); } catch (_) {}
+}
+function rewindGitHistory(key, depth) {
+  if (!depth || gitHistoryPending) return;
+  try { history.go(-depth); gitHistoryPending = key; } catch (_) {}
+}
+function gitPopState(event) {
+  const pending = gitHistoryPending, view = gitView;
+  gitHistoryPending = "";
+  if (!view) {
+    if (pending) rewindGitHistory(pending, gitHistoryDepth(pending, event.state));
+    return;
+  }
+  const depth = gitHistoryDepth(view.key, event.state);
+  if (!depth) closeGitPanel(true);
+  else if (depth === 1 && !$("git-dialog").hidden) closeGitDialog(true, true);
+  else if (depth === 2 && $("git-dialog").hidden) rewindGitHistory(view.key, 1);
+}
+function gitHeadText(state) {
+  const head = state && state.head;
+  if (!head) return (state && state.statusLabel) || "";
+  if (head.detached) return head.target ? "detached @ " + head.target : "no checkpoint yet";
+  return (head.branch || "main") + " @ " + (head.target || "no checkpoint yet");
+}
+function gitStateFromResponse(data) {
+  const statusLabel = typeof data.checkpoint_status === "string" ? data.checkpoint_status : "";
+  const fallbackHead = gitHeadFromStatusLabel(statusLabel);
+  const structuredHead = data.head && typeof data.head === "object" ? data.head : null;
+  const head = structuredHead && (structuredHead.branch || structuredHead.target || !fallbackHead)
+    ? structuredHead : (fallbackHead || structuredHead);
+  const checkpointItems = Array.isArray(data.checkpoint_items)
+    && (data.checkpoint_items.length > 0 || !(data.checkpoints || []).length)
+    ? data.checkpoint_items
+    : (data.checkpoints || []).map((name) => ({ name }));
+  const headBranch = head && !head.detached ? head.branch : null;
+  const branchItems = Array.isArray(data.branch_items)
+    && (data.branch_items.length > 0 || !(data.branches || []).length)
+    ? data.branch_items
+    : (data.branches || []).map((name) => ({
+      name, target: null, is_dangling: false, is_current: headBranch === name,
+      can_delete: headBranch !== name && name !== "main",
+    }));
+  return {
+    checkpointItems, branchItems, head,
+    statusLabel,
+    liveDirty: data.live_dirty === true,
+  };
+}
+function gitHeadFromStatusLabel(statusLabel) {
+  const text = String(statusLabel || "");
+  const at = text.indexOf("@");
+  if (at < 0) return null;
+  const branch = text.slice(0, at).trim();
+  const target = text.slice(at + 1).trim();
+  const resolved = target && target !== "-" ? target : null;
+  if (branch === "det") return { branch: null, target: resolved, detached: true };
+  return { branch: branch || "main", target: resolved, detached: false };
+}
+function gitOutputIsError(output) {
+  const first = String(output || "").trim().split("\n")[0] || "";
+  if (/^(?:Failed|Cannot|Invalid|Usage|Unknown|Refusing)\b/.test(first)) return true;
+  // Command helpers print several user-facing failures without that prefix.
+  return /\b(?:not found|does not exist)\b/.test(first)
+    || /^No previous\b/.test(first)
+    || /^No checkpoints yet\b/.test(first)
+    || /^Already on unborn\b/.test(first);
+}
+function gitFormatTime(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (number) => String(number).padStart(2, "0");
+  return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate())
+    + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
+}
+function gitFormatBytes(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) return value + " B";
+  if (value < 1024 * 1024) {
+    const kb = value / 1024;
+    return (kb >= 10 || Number.isInteger(kb) ? Math.round(kb) : kb.toFixed(1)) + " KB";
+  }
+  return (value / (1024 * 1024)).toFixed(1) + " MB";
+}
+function gitAutoName(prefix) {
+  const date = new Date(), pad = (number) => String(number).padStart(2, "0");
+  return prefix + "-" + date.getFullYear() + pad(date.getMonth() + 1) + pad(date.getDate())
+    + "-" + pad(date.getHours()) + pad(date.getMinutes()) + pad(date.getSeconds());
+}
+function gitQuote(value) {
+  return '"' + String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+function gitNode(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+function gitActionButton(action, label, className, handler, disabled) {
+  const button = gitNode("button", className || "git-control", label);
+  button.type = "button";
+  button.dataset.action = action;
+  button.disabled = disabled === true;
+  button.onclick = handler;
+  return button;
+}
+function setGitNotice(view, message, isError) {
+  view.notice = message || "";
+  view.noticeError = isError === true;
+  renderGitPanel();
+}
+function applyGitState(view, data) {
+  view.state = gitStateFromResponse(data);
+  view.loaded = true;
+  view.error = "";
+  view.loading = false;
+}
+function syncGitSession() {
+  const button = gitButton || $("gitbtn");
+  if (!button) return;
+  button.hidden = !gitPanelAvailable();
+  const view = gitView;
+  if (view && (!gitPanelAvailable() || view.sid !== sessionId
+      || view.connection !== currentSessionConnection())) closeGitPanel();
+}
+function openGitPanel() {
+  if (!gitPanelAvailable() || gitView || gitHistoryPending) return;
+  gitView = {
+    key: Date.now() + ":" + (++gitOpenSeq),
+    sid: sessionId, connection: currentSessionConnection(),
+    state: null, loaded: false, loading: true, busy: false,
+    notice: "", noticeError: false, error: "", dialog: null,
+  };
+  $("git").hidden = false;
+  $("gitbtn").setAttribute("aria-expanded", "true");
+  $("git-save-name").value = "";
+  $("git-save-message").value = "";
+  closeGitDialog(true, false);
+  renderGitPanel();
+  $("git-close").focus({ preventScroll: true });
+  pushGitHistory(gitView.key, 1);
+  return loadGitState(gitView);
+}
+function closeGitPanel(fromHistory = false) {
+  const view = gitView;
+  if (!view) return;
+  closeGitDialog(true, false);
+  gitView = null;
+  $("git").hidden = true;
+  $("git-dialog").hidden = true;
+  const button = $("gitbtn");
+  if (button) {
+    button.setAttribute("aria-expanded", "false");
+    if (!button.hidden) button.focus({ preventScroll: true });
+  }
+  if (!fromHistory) rewindGitHistory(view.key, gitHistoryDepth(view.key));
+}
+async function loadGitState(view = gitView) {
+  if (!currentGitView(view)) return;
+  view.loading = true;
+  view.error = "";
+  renderGitPanel();
+  try {
+    const data = await (await api("/sessions/" + encodeURIComponent(view.sid) + "/checkpoints",
+      { timeoutMs: 15000 })).json();
+    if (!currentGitView(view)) return;
+    applyGitState(view, data);
+  } catch (e) {
+    if (!currentGitView(view)) return;
+    view.loading = false;
+    view.error = e.status === 404
+      ? "This session has no history yet. Send your first message to use checkpoints."
+      : "Checkpoints failed: " + e.message;
+  }
+  renderGitPanel();
+}
+function renderGitHead(state) {
+  const label = $("git-head-label");
+  label.textContent = "";
+  if (!state) {
+    label.textContent = "Loading…";
+    return;
+  }
+  const head = state.head;
+  if (head) {
+    label.appendChild(gitNode("span", "git-head-prefix", "HEAD"));
+    if (!head.detached && head.branch) {
+      label.appendChild(gitNode("code", "git-head-chip", head.branch));
+      label.appendChild(gitNode("span", "git-head-sep", "@"));
+      label.appendChild(gitNode("code", "git-head-chip" + (head.target ? "" : " git-head-muted"),
+        head.target || "no checkpoint"));
+    } else if (head.target) {
+      label.appendChild(gitNode("span", "git-head-chip git-head-detached", "detached"));
+      label.appendChild(gitNode("span", "git-head-sep", "@"));
+      label.appendChild(gitNode("code", "git-head-chip", head.target));
+    } else {
+      label.appendChild(gitNode("span", "git-head-muted", "no checkpoint yet"));
+    }
+  } else if (state.statusLabel) {
+    label.appendChild(gitNode("span", "git-head-prefix", "HEAD"));
+    label.appendChild(gitNode("code", "git-head-chip", state.statusLabel));
+  } else {
+    label.appendChild(gitNode("span", "git-head-prefix", "HEAD"));
+    label.appendChild(gitNode("span", "git-head-muted", "no checkpoint yet"));
+  }
+}
+function gitCheckpointRow(view, item, index, state) {
+  const busy = view.busy === true;
+  const isHead = !!(state.head && state.head.target === item.name);
+  const li = gitNode("li", "git-item git-checkpoint" + (isHead ? " is-head" : ""));
+  li.dataset.checkpoint = item.name;
+  const head = gitNode("div", "git-item-head");
+  head.appendChild(gitNode("code", "git-item-name", item.name));
+  if (isHead) head.appendChild(gitNode("span", "git-badge head", "HEAD"));
+  if (index === 0) head.appendChild(gitNode("span", "git-badge latest", "latest"));
+  li.appendChild(head);
+  if (item.message) li.appendChild(gitNode("div", "git-item-message", item.message));
+  const meta = gitNode("div", "git-item-meta");
+  let metaCount = 0;
+  const time = gitFormatTime(item.modified_at);
+  if (time) { meta.appendChild(gitNode("span", "", time)); metaCount++; }
+  if (item.size_bytes !== undefined && item.size_bytes !== null) {
+    meta.appendChild(gitNode("span", "", gitFormatBytes(item.size_bytes)));
+    metaCount++;
+  }
+  if (item.parent) { meta.appendChild(gitNode("span", "", "from " + item.parent)); metaCount++; }
+  if (metaCount) li.appendChild(meta);
+  const actions = gitNode("div", "git-item-actions");
+  actions.appendChild(gitActionButton("checkout", "Checkout", "git-control primary",
+    () => (!view.busy ? checkoutGitTarget("checkout", item.name) : undefined), busy));
+  actions.appendChild(gitActionButton("branch", "Branch", "git-control",
+    () => (!view.busy ? openGitBranchDialog(item.name, true) : undefined), busy));
+  actions.appendChild(gitActionButton("delete", "Delete", "git-control git-action-danger",
+    () => (!view.busy ? gitDeleteCheckpoint(item.name) : undefined), busy));
+  li.appendChild(actions);
+  return li;
+}
+function gitBranchRow(view, branch) {
+  const busy = view.busy === true;
+  const li = gitNode("li", "git-item git-branch" + (branch.is_current ? " current" : ""));
+  li.dataset.branch = branch.name;
+  const head = gitNode("div", "git-item-head");
+  head.appendChild(gitNode("code", "git-item-name", branch.name));
+  if (branch.is_current) head.appendChild(gitNode("span", "git-badge head", "current"));
+  if (branch.is_dangling) head.appendChild(gitNode("span", "git-badge dangling", "missing"));
+  li.appendChild(head);
+  const meta = gitNode("div", "git-item-meta");
+  meta.appendChild(gitNode("span", "", branch.target ? "at " + branch.target : "no checkpoint yet"));
+  li.appendChild(meta);
+  const actions = gitNode("div", "git-item-actions");
+  if (!branch.is_current) {
+    actions.appendChild(gitActionButton("switch", "Switch", "git-control",
+      () => (!view.busy ? checkoutGitTarget("switch", branch.name) : undefined), busy));
+  }
+  const canDelete = branch.can_delete === undefined ? !branch.is_current : branch.can_delete === true;
+  if (canDelete) {
+    actions.appendChild(gitActionButton("delete", "Delete", "git-control git-action-danger",
+      () => (!view.busy ? gitDeleteBranch(branch.name) : undefined), busy));
+  }
+  if (actions.children.length) li.appendChild(actions);
+  return li;
+}
+function renderGitPanel() {
+  const view = gitView;
+  if (!view) return;
+  const state = view.state;
+  const busy = view.busy === true;
+  const loading = view.loading === true || (!state && !view.error);
+  if (!state && view.error) $("git-head-label").textContent = "Unavailable";
+  else renderGitHead(state);
+  $("git-dirty-badge").hidden = !(state && state.liveDirty === true);
+  const notice = $("git-notice");
+  notice.textContent = view.error || view.notice || "";
+  if (view.error || view.noticeError) notice.classList.add("error");
+  else notice.classList.remove("error");
+  notice.hidden = !notice.textContent;
+  $("git-refresh").disabled = busy || loading;
+  $("git-save-submit").disabled = busy || loading || !state;
+  $("git-new-branch").disabled = busy || loading || !state;
+  const checkpointList = $("git-checkpoints");
+  checkpointList.textContent = "";
+  const checkpoints = state ? state.checkpointItems : [];
+  $("git-checkpoints-count").textContent = state ? String(checkpoints.length) : "";
+  $("git-empty").hidden = !(state && checkpoints.length === 0);
+  for (const [index, item] of checkpoints.entries()) {
+    checkpointList.appendChild(gitCheckpointRow(view, item, index, state));
+  }
+  const branchList = $("git-branches");
+  branchList.textContent = "";
+  const branches = state ? state.branchItems : [];
+  $("git-branches-empty").hidden = !(state && branches.length === 0);
+  for (const branch of branches) branchList.appendChild(gitBranchRow(view, branch));
+  $("git-clear").disabled = busy || loading || !state || checkpoints.length === 0;
+  $("git-footer").hidden = !(state && checkpoints.length > 0);
+}
+function gitDialogError(message) {
+  const error = $("git-dialog-error");
+  error.textContent = message || "";
+  error.hidden = !message;
+  return false;
+}
+function closeGitDialog(fromHistory = false, restoreFocus = true) {
+  const dialog = $("git-dialog");
+  if (!dialog || dialog.hidden) return;
+  dialog.hidden = true;
+  $("git-dialog-cancel").onclick = $("git-dialog-confirm").onclick = $("git-dialog-aux").onclick = null;
+  $("git-dialog-scrim").onclick = $("git-dialog-panel").onkeydown = null;
+  const view = gitView;
+  if (view) {
+    view.dialog = null;
+    const depth = gitHistoryDepth(view.key);
+    if (!fromHistory && depth > 1) rewindGitHistory(view.key, depth - 1);
+  }
+  if (restoreFocus) $("git-close").focus({ preventScroll: true });
+}
+function openGitDialog(config) {
+  if (gitHistoryPending) return;
+  const dialog = $("git-dialog");
+  $("git-dialog-title").textContent = config.title || "";
+  $("git-dialog-text").textContent = config.text || "";
+  const inputLabel = $("git-dialog-input-label"), input = $("git-dialog-input");
+  inputLabel.hidden = !config.input;
+  input.hidden = !config.input;
+  if (config.input) {
+    inputLabel.textContent = config.input.label || "";
+    input.placeholder = config.input.placeholder || "";
+    input.value = config.input.value || "";
+  }
+  const selectLabel = $("git-dialog-select-label"), select = $("git-dialog-select");
+  selectLabel.hidden = !config.select;
+  select.hidden = !config.select;
+  select.textContent = "";
+  if (config.select) {
+    selectLabel.textContent = config.select.label || "";
+    for (const option of config.select.options || []) {
+      const item = document.createElement("option");
+      item.value = option.value;
+      item.textContent = option.label;
+      select.appendChild(item);
+    }
+    select.value = config.select.value || "";
+  }
+  const check = $("git-dialog-check"), checkInput = $("git-dialog-switch");
+  check.hidden = !config.checkbox;
+  if (config.checkbox) {
+    $("git-dialog-check-text").textContent = config.checkbox.label || "";
+    checkInput.checked = config.checkbox.checked === true;
+  }
+  const aux = $("git-dialog-aux");
+  aux.hidden = !config.auxLabel;
+  aux.textContent = config.auxLabel || "";
+  aux.className = "git-control" + (config.auxDanger ? " git-danger" : "");
+  aux.onclick = () => (config.onAux ? config.onAux() : undefined);
+  const confirm = $("git-dialog-confirm");
+  confirm.textContent = config.confirmLabel || "Confirm";
+  confirm.className = "git-control" + (config.confirmDanger ? " git-danger" : " primary");
+  confirm.onclick = () => (config.onConfirm ? config.onConfirm() : undefined);
+  const error = $("git-dialog-error");
+  error.textContent = "";
+  error.hidden = true;
+  $("git-dialog-cancel").onclick = () => closeGitDialog(false, true);
+  $("git-dialog-scrim").onclick = () => closeGitDialog(false, true);
+  $("git-dialog-panel").onkeydown = (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeGitDialog(false, true);
+    } else if (event.key === "Tab") {
+      event.stopPropagation();
+      gitCycleTabStops($("git-dialog-panel"), event);
+    } else if (event.key === "Enter" && event.target === input) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (config.onConfirm) config.onConfirm();
+    }
+  };
+  if (gitView) gitView.dialog = config;
+  if (dialog.hidden && gitView && !gitHistoryPending && gitHistoryDepth(gitView.key) === 1) {
+    pushGitHistory(gitView.key, 2);
+  }
+  dialog.hidden = false;
+  if (config.input) input.focus({ preventScroll: true });
+  else confirm.focus({ preventScroll: true });
+}
+function gitCommandSwitchesHistory(command) {
+  return /^\/git\s+(?:checkout|co|switch)\b/.test(String(command || ""));
+}
+function refreshGitTranscript() {
+  if (typeof loadHistory === "function") Promise.resolve(loadHistory()).catch(() => {});
+  if (typeof loadSessions === "function") void loadSessions();
+}
+async function postGitCommand(view, command, confirmed) {
+  return (await api("/sessions/" + encodeURIComponent(view.sid) + "/checkpoints", {
+    method: "POST",
+    body: JSON.stringify({ command, confirmed }),
+    timeoutMs: 15000,
+  })).json();
+}
+async function gitRun(view, command) {
+  if (!currentGitView(view) || view.busy) return null;
+  view.busy = true;
+  view.notice = "";
+  view.noticeError = false;
+  renderGitPanel();
+  try {
+    const data = await postGitCommand(view, command, false);
+    if (!currentGitView(view)) return null;
+    applyGitState(view, data);
+    const failed = gitOutputIsError(data.output);
+    view.notice = data.output || "";
+    view.noticeError = failed;
+    if (!failed && gitCommandSwitchesHistory(command)) refreshGitTranscript();
+    return data;
+  } catch (e) {
+    if (currentGitView(view)) setGitNotice(view, "Git failed: " + e.message, true);
+    return null;
+  } finally {
+    if (gitView === view) {
+      view.busy = false;
+      renderGitPanel();
+    }
+  }
+}
+async function gitConfirmingCommand(view, command) {
+  if (!currentGitView(view) || view.busy) return null;
+  view.busy = true;
+  view.notice = "";
+  view.noticeError = false;
+  renderGitPanel();
+  try {
+    let data = await postGitCommand(view, command, false);
+    if (!currentGitView(view)) return null;
+    if (data.confirmation != null) {
+      if (data.output) {
+        view.notice = data.output;
+        renderGitPanel();
+      }
+      const confirmed = await askGitConfirmation(data.confirmation);
+      if (!currentGitView(view)) return null;
+      if (!confirmed) {
+        view.notice = "Canceled: nothing was changed.";
+        view.noticeError = false;
+        return null;
+      }
+      data = await postGitCommand(view, command, true);
+      if (!currentGitView(view)) return null;
+    }
+    applyGitState(view, data);
+    const failed = gitOutputIsError(data.output);
+    view.notice = data.output || "";
+    view.noticeError = failed;
+    if (!failed && gitCommandSwitchesHistory(command)) refreshGitTranscript();
+    return data;
+  } catch (e) {
+    if (currentGitView(view)) setGitNotice(view, "Git failed: " + e.message, true);
+    return null;
+  } finally {
+    if (gitView === view) {
+      view.busy = false;
+      renderGitPanel();
+    }
+  }
+}
+function submitGitSave(event) {
+  if (event && event.preventDefault) event.preventDefault();
+  const view = gitView;
+  if (!currentGitView(view) || view.busy) return;
+  const name = $("git-save-name").value.trim();
+  const message = $("git-save-message").value.trim();
+  let command = "/git save";
+  if (name) command += " " + gitQuote(name);
+  if (message) command += " -m " + gitQuote(message);
+  return gitRun(view, command).then((data) => {
+    if (data && !gitOutputIsError(data.output)) {
+      $("git-save-name").value = "";
+      $("git-save-message").value = "";
+    }
+  });
+}
+function openGitDirtyDialog(view, verb, target) {
+  if (!currentGitView(view)) return;
+  openGitDialog({
+    title: "Un-checkpointed changes",
+    text: "Live history has changes that are not in a checkpoint. Save them before switching to \"" + target + "\", or discard them.",
+    input: { label: "Checkpoint name", placeholder: "Name for the saved checkpoint",
+      value: gitAutoName("before-switch") },
+    confirmLabel: "Save & switch",
+    auxLabel: "Discard & switch",
+    onConfirm: () => {
+      const name = $("git-dialog-input").value.trim();
+      if (!name) return gitDialogError("Enter a checkpoint name.");
+      if (name === target) {
+        return gitDialogError("Pick a checkpoint name different from the checkout target.");
+      }
+      closeGitDialog(false, false);
+      return gitRun(view, "/git " + verb + " --save " + gitQuote(name) + " " + gitQuote(target));
+    },
+    onAux: () => {
+      closeGitDialog(false, false);
+      return gitConfirmingCommand(view, "/git " + verb + " --discard " + gitQuote(target));
+    },
+  });
+}
+function checkoutGitTarget(verb, target) {
+  const view = gitView;
+  if (!currentGitView(view) || view.busy) return;
+  if (view.state && view.state.liveDirty === true) {
+    openGitDirtyDialog(view, verb, target);
+    return;
+  }
+  return gitRun(view, "/git " + verb + " " + gitQuote(target)).then((data) => {
+    if (data && currentGitView(view) && /un-checkpointed changes/.test(data.output || "")) {
+      openGitDirtyDialog(view, verb, target);
+    }
+  });
+}
+function openGitBranchDialog(start, fromCheckpoint) {
+  const view = gitView;
+  if (!currentGitView(view) || view.busy || !view.state) return;
+  const state = view.state;
+  const options = [{ value: "", label: "Current HEAD (" + gitHeadText(state) + ")" }];
+  for (const item of state.checkpointItems) options.push({ value: item.name, label: item.name });
+  openGitDialog({
+    title: "New branch",
+    text: fromCheckpoint
+      ? "Create a branch starting at checkpoint \"" + start + "\"."
+      : "Create a branch from a checkpoint or the current HEAD.",
+    input: { label: "Branch name", placeholder: "for example feature-x", value: "" },
+    select: { label: "Start from", options, value: start || "" },
+    checkbox: { label: "Switch to new branch", checked: true },
+    confirmLabel: "Create branch",
+    onConfirm: () => {
+      const name = $("git-dialog-input").value.trim();
+      if (!name) return gitDialogError("Enter a branch name.");
+      if (name.charAt(0) === "-") return gitDialogError("Branch name cannot start with '-'.");
+      const startValue = $("git-dialog-select").value;
+      const suffix = startValue ? " " + gitQuote(startValue) : "";
+      const command = $("git-dialog-switch").checked === true
+        ? "/git checkout -b " + gitQuote(name) + suffix
+        : "/git branch " + gitQuote(name) + suffix;
+      closeGitDialog(false, false);
+      return gitRun(view, command);
+    },
+  });
+}
+async function gitDeleteCheckpoint(name) {
+  const view = gitView;
+  if (!currentGitView(view) || view.busy) return;
+  const confirmed = await askGitConfirmation("Delete checkpoint \"" + name + "\"? This cannot be undone.");
+  if (!confirmed || !currentGitView(view) || view.busy) return;
+  return gitRun(view, "/git delete " + gitQuote(name));
+}
+async function gitDeleteBranch(name) {
+  const view = gitView;
+  if (!currentGitView(view) || view.busy) return;
+  const confirmed = await askGitConfirmation("Delete branch \"" + name + "\"? Checkpoints are kept.");
+  if (!confirmed || !currentGitView(view) || view.busy) return;
+  return gitRun(view, "/git branch -d " + gitQuote(name));
+}
+function gitClearAll() {
+  const view = gitView;
+  if (!currentGitView(view) || view.busy) return;
+  return gitConfirmingCommand(view, "/git clear");
+}
+function gitCycleTabStops(panel, event) {
+  const stops = [...panel.querySelectorAll('button, input, select, textarea, [tabindex="0"]')]
+    .filter((node) => !node.disabled && !node.closest("[hidden]"));
+  if (!stops.length) return;
+  const index = stops.indexOf(document.activeElement);
+  event.preventDefault();
+  stops[index < 0 ? (event.shiftKey ? stops.length - 1 : 0)
+    : (index + (event.shiftKey ? -1 : 1) + stops.length) % stops.length].focus();
+}
+function wireGit() {
+  gitButton = $("gitbtn");
+  if (!gitButton) return;
+  gitButton.onclick = (event) => { event.stopPropagation(); return openGitPanel(); };
+  $("git-close").onclick = $("git-scrim").onclick = () => closeGitPanel();
+  $("git-refresh").onclick = () => {
+    const view = gitView;
+    if (view && !view.busy) return loadGitState(view);
+  };
+  $("git-save-form").onsubmit = submitGitSave;
+  $("git-new-branch").onclick = () => openGitBranchDialog("", false);
+  $("git-clear").onclick = gitClearAll;
+  $("gitpanel").onkeydown = (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeGitPanel();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    gitCycleTabStops($("gitpanel"), event);
+  };
+  window.addEventListener("popstate", gitPopState);
+  syncGitSession();
+}
+// END git checkpoints panel
 
 // BEGIN composer plugin command
 // `/plugin` manages the daemon's plugin store. Sent as a turn it would run in
@@ -22979,6 +23992,7 @@ function wire() {
   $("questionbtn").onclick = (event) => { event.stopPropagation(); openQuestionPanel(); };
   $("questionclose").onclick = closeQuestionPanel;
   wireChanges();
+  if (typeof wireGit === "function") wireGit();
   window.addEventListener("resize", () => {
     updateJumpButton();
     updateQuestionButton();

@@ -94,16 +94,21 @@ pub(in crate::ai) use sqlite::{
 };
 #[allow(unused_imports)]
 pub(in crate::ai) use sqlite::{
-    read_all_messages_sqlite, read_all_messages_sqlite_read_only, read_stored_messages_tail_sqlite,
+    message_count_sqlite_read_only, read_all_messages_sqlite,
+    read_all_messages_sqlite_read_only, read_stored_messages_tail_sqlite,
 };
 pub(in crate::ai) use sqlite::{
     append_proxy_input_sqlite as append_proxy_input, append_proxy_reply_sqlite as append_proxy_reply,
-    begin_proxy_delivery_attempt, clear_proxy_delivery_attempt, commit_proxy_steer, read_proxy_delivery_attempt,
-    read_proxy_delivery_reply, save_proxy_delivery_reply, settle_proxy_delivery_reply,
-    read_rewind_ledger_messages_sqlite, with_rewind_user_messages_sqlite,
+    begin_proxy_delivery_attempt, clear_missing_serve_proxy_thread, clear_proxy_delivery_attempt,
+    commit_proxy_steer, proxy_side_note_is_settled, read_proxy_delivery_attempt,
+    read_proxy_delivery_reply,
+    read_rewind_ledger_messages_sqlite, save_proxy_delivery_reply, settle_proxy_delivery_reply,
+    with_rewind_user_messages_sqlite,
 };
 #[cfg(feature = "serve")]
 pub(in crate::ai) use sqlite::{read_proxy_delivery_prefix_id, read_stored_messages_by_ids_sqlite};
+#[cfg(any(feature = "serve", test))]
+pub(in crate::ai) use sqlite::{read_proxy_delivery_resolution, resolve_proxy_delivery_attempt};
 
 /// Prepare an independent history file for a sub-agent. First dispatch forks
 /// the parent history on demand; resume only reuses the existing child file
@@ -362,18 +367,18 @@ pub(in crate::ai) use task_evidence::{
     task_evidence_exists,
 };
 #[cfg(any(feature = "serve", test))]
-pub(in crate::ai) use types::proxy_input_images;
+pub(in crate::ai) use types::{ProxySideNoteResolution, proxy_input_images};
 #[allow(unused_imports)]
 pub(in crate::ai) use types::{
     CODE_INSPECTION_MEMORY_PREFIX, COLON, CURRENT_USER_INPUT_CLOSE, CURRENT_USER_INPUT_OPEN,
-    MAX_HISTORY_TURNS, Message, NEWLINE, ProxyDeliveryAttempt, ProxyInputImage, ProxyReplyMetadata,
-    SkillActivationEvent, StoredMessage,
-    ToolExecutionOutcome, attach_request_reminder, clear_runtime_message_metadata,
-    escape_embedded_message_markers, escape_projected_source_markers, has_runtime_message_metadata,
-    is_code_inspection_memory_text, is_proxy_transcript_message, is_query_memory_index_note,
-    is_request_checkpoint_marker, is_retired_change_set_metadata,
-    is_runtime_derived_assistant_message, is_runtime_synthetic_user_message, is_side_note_message,
-    is_user_input_message, last_real_user_index, prepend_request_reminder, proxy_side_note_author,
+    MAX_HISTORY_TURNS, Message, NEWLINE, ProxyDeliveryAttempt, ProxyInputImage, ProxyMessagePhase,
+    ProxyPhaseSpan, ProxyReplyMetadata, SkillActivationEvent, StoredMessage, ToolExecutionOutcome,
+    attach_request_reminder, clear_runtime_message_metadata, escape_embedded_message_markers,
+    escape_projected_source_markers, has_runtime_message_metadata, is_code_inspection_memory_text,
+    is_proxy_transcript_message, is_query_memory_index_note, is_request_checkpoint_marker,
+    is_retired_change_set_metadata, is_runtime_derived_assistant_message,
+    is_runtime_synthetic_user_message, is_side_note_message, is_user_input_message,
+    last_real_user_index, prepend_request_reminder, proxy_side_note_author,
     proxy_side_note_delivery_message, proxy_side_note_message, proxy_transcript_message,
     redact_inline_image_data, request_error_detail, request_error_message, request_reminder,
     rewrite_request_reminder, rewrite_scheduler_notice_reminder, runtime_derived_assistant_message,
