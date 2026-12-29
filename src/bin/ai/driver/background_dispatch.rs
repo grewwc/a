@@ -19,7 +19,7 @@ use crate::ai::{
 
 use super::agent_routing::{activate_primary_agent, ensure_runtime_manifests_loaded};
 use super::process_context::{
-    build_background_process_question, finalize_turn_quota, has_event_wakeup, is_quiet_wait_wakeup,
+    build_background_process_question, finalize_turn_quota, is_quiet_wait_wakeup,
     process_history_path, resolve_background_subagent_context,
 };
 use super::runtime_ctx;
@@ -2773,7 +2773,6 @@ fn prepare_background_task(
     let kernel_mailbox = mailbox_messages.as_slice();
     let scheduler_wake = (!kernel_mailbox.is_empty()).then(|| runtime_ctx::SchedulerWake {
         original_question: build_background_process_question(pid, &proc.goal, decoded_prompt, &[]),
-        event_wake: has_event_wakeup(kernel_mailbox),
         quiet_wait: is_quiet_wait_wakeup(kernel_mailbox),
         ..Default::default()
     });

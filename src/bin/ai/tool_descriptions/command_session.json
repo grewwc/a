@@ -16,6 +16,7 @@
       },
       "session_id": {
         "type": "string",
+        "pattern": "\\S",
         "description": "Required ID returned by `execute_command` for a running process or one with buffered output left to read."
       },
       "write_stdin": {
@@ -33,7 +34,10 @@
     "required": [
       "action",
       "session_id"
-    ]
+    ],
+    "if": {"properties": {"action": {"const": "write"}}},
+    "then": {"required": ["write_stdin"], "properties": {"write_stdin": {"minLength": 1}}},
+    "else": {"properties": {"write_stdin": {"maxLength": 0}}}
   },
   "groups": [
     "builtin",

@@ -1393,14 +1393,13 @@ pub(in crate::ai::driver) async fn run_turn(
     one_shot_mode: bool,
     should_quit: bool,
 ) -> Result<TurnOutcome, Box<dyn std::error::Error>> {
-    run_turn_with_forced_followup(
+    run_turn_with_origin(
         app,
         mcp_client,
         skill_manifests,
         history_count,
         question,
-        None,
-        false,
+        TurnQuestionOrigin::User,
         attachments_text,
         reply_selectors,
         next_model,
@@ -1434,14 +1433,13 @@ pub(in crate::ai::driver) async fn run_turn(
         "elapsed_ms": __agent_hang_elapsed_ms,
     }
 )]
-pub(in crate::ai::driver) async fn run_turn_with_forced_followup(
+pub(in crate::ai::driver) async fn run_turn_with_origin(
     app: &mut App,
     mcp_client: &SharedMcpClient,
     skill_manifests: &[crate::ai::skills::SkillManifest],
     history_count: usize,
     mut question: String,
-    forced_user_request: Option<String>,
-    pending_side_note_turn: bool,
+    mut question_origin: TurnQuestionOrigin,
     attachments_text: String,
     reply_selectors: Vec<history::reply_reference::ReplySelector>,
     next_model: String,
@@ -1472,14 +1470,15 @@ pub(in crate::ai::driver) async fn run_turn_with_forced_followup(
     if resume_turn {
         // Resume replays the original input and its assets from history.
         app.attached_image_files.clear();
+        question_origin = TurnQuestionOrigin::SchedulerResume;
     }
-    let allow_commands = !resume_turn
+    let allow_commands = matches!(question_origin, TurnQuestionOrigin::User)
         && crate::ai::driver::commands::command_routing_allowed(&reply_selectors)
         && crate::ai::driver::runtime_ctx::current_subagent_depth() == 0;
     if !reply_selectors.is_empty() {
         // Reference validation precedes auxiliary model calls as well.
-        if !one_shot_mode {
-            super::maybe_generate_session_title_for_input(app, &question).await;
+        if !one_shot_mode && let Some(user_input) = question_origin.user_input(&question) {
+            super::maybe_generate_session_title_for_input(app, user_input).await;
         }
         if precomputed_ocr.is_none()
             && !app.attached_image_files.is_empty()
@@ -1527,15 +1526,6 @@ pub(in crate::ai::driver) async fn run_turn_with_forced_followup(
         String::new()
     };
     let result = crate::ai::driver::commands::audit::AUDIT_SCOPE_CONTEXT.scope(audit_scope, async {
-        let mut question_origin = if resume_turn {
-            TurnQuestionOrigin::SchedulerResume
-        } else if let Some(user_request) = forced_user_request {
-            TurnQuestionOrigin::ForcedFollowup { user_request }
-        } else if pending_side_note_turn {
-            TurnQuestionOrigin::PendingSideNote
-        } else {
-            TurnQuestionOrigin::User
-        };
         // Default audits retain the single foreground runner; only --deep enters planning.
         let (self_generated_audit, pending_audit) =
             if allow_commands {
@@ -3988,19 +3978,7 @@ async fn run_turn_body_round(
                             }
                         }
                     }
-                    if !new_tools.is_empty() {
-                        if let Some(ctx) = app.agent_context.as_mut() {
-                            for tool in new_tools {
-                                if !ctx
-                                    .tools
-                                    .iter()
-                                    .any(|t| t.function.name == tool.function.name)
-                                {
-                                    ctx.tools.push(tool);
-                                }
-                            }
-                        }
-                    }
+                    skill_turn.mount_enabled_tools(app, new_tools);
                 }
                 TurnLoopStep::Break => {
                     if was_final_response {

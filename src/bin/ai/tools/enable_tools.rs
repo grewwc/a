@@ -553,6 +553,23 @@ fn tool_is_registered(name: &str) -> bool {
         .any(|reg| reg.spec.name == name)
 }
 
+/// One catalog row stays bounded even when an MCP server supplies a long description.
+fn discovery_summary(description: &str) -> String {
+    const LIMIT: usize = 80;
+    let prefix: String = description.trim().chars().take(LIMIT + 1).collect();
+    let (mut sentence, terminator) = crate::ai::history::extract_first_sentence(&prefix);
+    if let Some(mark) = terminator.filter(|c| !c.is_whitespace()) {
+        sentence.push(mark);
+    }
+    if sentence.chars().count() > LIMIT {
+        let end = sentence.char_indices().nth(LIMIT - 1).unwrap().0;
+        sentence.truncate(end);
+        sentence.truncate(sentence.trim_end().len());
+        sentence.push('…');
+    }
+    sentence
+}
+
 fn execute_enable_tools(args: &Value) -> Result<String, String> {
     let operation = args["operation"]
         .as_str()
@@ -570,11 +587,7 @@ fn execute_enable_tools(args: &Value) -> Result<String, String> {
             let defer_lifecycle =
                 task_lifecycle_schemas_deferred(optimizations.auto_mount_lifecycle_tools());
             for (name, desc) in available {
-                let short = if desc.chars().count() > 80 {
-                    desc.chars().take(80).collect::<String>()
-                } else {
-                    desc.to_string()
-                };
+                let short = discovery_summary(&desc);
                 let loading = if super::registry::common::tool_has_lazy_group_schema(
                     &name,
                     optimizations.lazy_group_schemas(),
@@ -1203,11 +1216,23 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner());
         reset_state_for_tests();
         set_active_tool_names(vec!["enable_tools".to_string()]);
-        set_available_mcp_tools(vec![tool("mcp_example_docs_get_text_by_url")]);
+        let mut mcp = tool("mcp_example_docs_get_text_by_url");
+        mcp.function.description = "界".repeat(120);
+        set_available_mcp_tools(vec![mcp]);
 
         let output = execute_enable_tools(&json!({"operation": "list"})).unwrap();
-
-        assert!(output.contains("mcp_example_docs_get_text_by_url"));
+        assert!(output.contains(&format!(
+            "mcp_example_docs_get_text_by_url: {}…",
+            "界".repeat(79)
+        )));
+        assert!(output.contains("task_status: Collect ready task results immediately and show running tasks without blocking."));
+        assert_eq!(
+            discovery_summary("Read file.rs. More detail."),
+            "Read file.rs."
+        );
+        assert_eq!(discovery_summary("读文件。更多细节。"), "读文件。");
+        assert_eq!(discovery_summary("First line\nOther lines"), "First line");
+        assert_eq!(discovery_summary(&"a".repeat(80)), "a".repeat(80));
     }
 
     #[test]

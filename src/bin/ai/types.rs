@@ -214,18 +214,6 @@ impl ForcedQuestion {
         }
     }
 
-    /// Returns the executable question and, for generated followups, the real
-    /// submitted command that must precede it in canonical history.
-    pub(super) fn into_turn_parts(self) -> (String, Option<String>) {
-        match self {
-            Self::User(question) => (question, None),
-            Self::GeneratedFollowup {
-                prompt,
-                user_request,
-            } => (prompt, Some(user_request)),
-        }
-    }
-
     pub(super) fn user_request(&self) -> Option<&str> {
         match self {
             Self::User(_) => None,

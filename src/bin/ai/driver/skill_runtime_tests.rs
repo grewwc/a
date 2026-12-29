@@ -1216,14 +1216,16 @@ fn system_prompt_includes_runtime_environment_and_effective_cwd() {
     assert!(prompt.contains("Operating system:"));
     assert!(prompt.contains(std::env::consts::OS));
     assert!(prompt.contains(std::env::consts::ARCH));
-    assert!(prompt.contains("Shell:"));
+    let (shell, flag) = crate::cmd::run::SHELL_COMMAND;
+    assert!(prompt.contains("Login shell:"));
+    assert!(prompt.contains(&format!("Command shell syntax uses `{shell} {flag}`")));
     assert!(prompt.contains(&format!(
         "Effective working directory: `{}`",
         effective_cwd.display()
     )));
     assert!(prompt.contains("Relative tool paths resolve against this directory"));
     assert!(prompt.contains("not necessarily the project root"));
-    assert!(prompt.contains("Write commands for this OS/shell"));
+    assert!(prompt.contains("Write commands for this OS and command interpreter"));
 }
 
 #[test]
@@ -1340,52 +1342,69 @@ fn session_id_referenced_detects_uuid_shaped_ids_only() {
 
 #[test]
 fn session_id_reference_makes_session_tools_resident_for_the_turn() {
-    let mcp_client = McpClient::new();
-    let mut app = super::super::tests::test_app("build");
-    app.session_id = "current-session-for-guidance".to_string();
-    let mut guard = super::prepare_skill_for_turn(
-        &mut app,
-        &mcp_client,
-        &[],
-        "ddb7e6be-7076-43b3-898f-8370e64312da 这个会话现在有几条消息？",
-    )
-    .unwrap();
-    let names: Vec<String> = app
-        .agent_context
-        .as_ref()
+    TURN_IDENTITY.sync_scope(("uuid-inspection-tools".into(), 1), || {
+        let _turn = crate::ai::tools::enable_tools::EnableTurnStateGuard::enter();
+        let mcp_client = McpClient::new();
+        let mut app = super::super::tests::test_app("build");
+        app.session_id = "current-session-for-guidance".to_string();
+        let mut guard = super::prepare_skill_for_turn(
+            &mut app,
+            &mcp_client,
+            &[],
+            "ddb7e6be-7076-43b3-898f-8370e64312da 这个会话现在有几条消息？",
+        )
+        .unwrap();
+        let names: Vec<String> = app
+            .agent_context
+            .as_ref()
+            .unwrap()
+            .tools
+            .iter()
+            .map(|tool| tool.function.name.clone())
+            .collect();
+        for name in ["session_list", "session_read", "session_search"] {
+            assert!(
+                names.iter().any(|loaded| loaded == name),
+                "{name}: {names:?}"
+            );
+        }
+        let catalog = crate::ai::tools::registry::common::execute_tool_call_with_args(
+            "catalog",
+            "enable_tools",
+            &serde_json::json!({"operation": "list"}),
+        )
         .unwrap()
-        .tools
-        .iter()
-        .map(|tool| tool.function.name.clone())
-        .collect();
-    for session_tool in [
-        "session_list",
-        "session_read",
-        "session_search",
-        "talk_send",
-        "talk_read",
-        "discuss_start",
-        "discuss_collect",
-        "discuss_broadcast",
-        "discuss_end",
-        "discuss_status",
-        "task_start",
-        "task_assign",
-        "task_collect",
-        "task_close",
-        "task_room_status",
-    ] {
+        .content;
+        for name in [
+            "talk_send",
+            "talk_read",
+            "discuss_start",
+            "discuss_collect",
+            "discuss_broadcast",
+            "discuss_end",
+            "discuss_status",
+            "task_start",
+            "task_assign",
+            "task_collect",
+            "task_close",
+            "task_room_status",
+        ] {
+            assert!(
+                !names.iter().any(|loaded| loaded == name),
+                "{name} loaded for inspection"
+            );
+            assert!(
+                catalog.contains(&format!("  - {name}:")),
+                "{name} missing from discovery"
+            );
+        }
         assert!(
-            names.iter().any(|name| name == session_tool),
-            "{session_tool} should be resident for a session-id turn, got {names:?}"
+            guard
+                .system_prompt()
+                .contains("current-session-for-guidance")
         );
-    }
-    assert!(
-        guard
-            .system_prompt()
-            .contains("current-session-for-guidance")
-    );
-    drop(guard);
+        guard.restore_agent_context(&mut app);
+    });
 }
 
 #[test]
@@ -1574,13 +1593,14 @@ fn system_prompt_uses_criterion_based_parallel_delegation() {
 
     // The Planning section defers the delegation decision to the async_subagent_orchestration
     // section (the single decision source) and keeps only the plan-schema field semantics.
-    assert!(
-        prompt.contains("no dependency on earlier steps (run those concurrently via `task_spawn`)")
-    );
-    assert!(prompt.contains("decide delegation per the async_subagent_orchestration guidance"));
-    assert!(prompt.contains(
-        "delegated steps without it run one at a time via `task_spawn` followed by `task_wait`"
-    ));
+    for rule in [
+        "Only `delegate: true` assigns a step to a worker",
+        "Batch independent delegated steps with `task_spawn`",
+        "dispatch a dependent step after its inputs arrive",
+        "`parallelizable` describes dependencies for both local and delegated work",
+    ] {
+        assert!(prompt.contains(rule), "missing plan semantics: {rule}");
+    }
     assert!(!prompt.contains("on every substantive step"));
     assert!(prompt.contains("distinct, bounded goal"));
     assert!(prompt.contains("latency or context-isolation benefit outweighs handoff overhead"));
@@ -1605,7 +1625,7 @@ fn system_prompt_uses_criterion_based_parallel_delegation() {
     assert!(prompt.contains("parallel branches are not required"));
     assert!(prompt.contains("continue every independent parent-side step while they run"));
     // Tool-local semantics (task_wait blocking/timeout/wait_policy, the
-    // task_status peek, model/inherit defaults, task_integrate disposition,
+    // task_status collection, model/inherit defaults, task_integrate disposition,
     // task_cancel collect-later) stay in the always-visible tool schemas and
     // runtime follow-ups; the prompt keeps cross-tool decisions and the parent's
     // responsibility to close task work despite bounded runtime recovery.
@@ -1666,7 +1686,7 @@ fn system_prompt_routes_single_delegation_to_task_spawn() {
     assert!(
         prompt.contains("If one step meets the criteria without a handoff, do it without a plan")
     );
-    assert!(prompt.contains("decide delegation per the async_subagent_orchestration guidance"));
+    assert!(prompt.contains("Decide delegation per the async_subagent_orchestration guidance"));
 }
 
 #[test]
@@ -1815,35 +1835,32 @@ fn system_prompt_evidence_decisions_require_reconciliation_and_scoped_inference(
     for clause in [
         "A factual correction is a claim to check",
         "NEVER fabricate or misrepresent what you know",
-        "an unsupported explanation is never replaced by another unverified one",
+        "Identify any previously unsupported explanation and leave it unresolved until evidence settles it",
         "A challenge alone NEVER justifies retracting a supported conclusion",
-        "unsupported conclusions are not defended",
-        "A disputed factual conclusion is checked against source evidence or a valid derivation",
+        "A factual correction is a claim to check against source evidence or a valid derivation",
         "Treat model-authored summaries, checkpoints, filenames, and prior wording as navigation aids rather than independent proof",
-        "A disputed conclusion is reported as kept, revised, or unresolved",
-        "a conclusion that was itself unsupported is marked as such",
+        "Report a disputed conclusion as kept, revised, or unresolved with its deciding evidence",
+        "Discard its support and re-derive from the remaining evidence",
         "If a material alternative remains, verify the missing premise or keep the conclusion conditional",
         "give the supported result and label useful hypotheses or unknowns",
         "Check only material alternatives",
         // Direct support, stable knowledge, and valid deductions are exempt from the
         // competing-explanation check, so it never demotes them.
         "Direct support, stable knowledge, and valid deductions need no extra review",
-        "unsupported conclusions are not defended",
         "an outcome alone does not establish its cause",
         "NEVER claim more scope, certainty, or causal strength than the evidence supports",
         "label useful hypotheses or unknowns",
         "Useful conditional answers are allowed when their premises and limits are explicit",
-        "User preferences and newly specified requirements are authoritative for intent, not for facts",
-        "A factual conclusion is bound to its evidence and remains in place until evidence or a corrected premise changes it",
+        "Preferences and requirements define what the user wants",
+        "Keep independently supported conclusions",
         "Tool output is not infallible",
-        "unresolved conflicts explicit",
+        "leave it unresolved until evidence settles it",
         "establish the inputs, assumptions, objective, and horizon",
         "does not establish the overall optimum without a justified link",
         "A successful script run establishes its output, not the validity of its model",
         "check a relevant invariant, independently known case, or counterexample",
         "A shared property does not explain a ranking",
         "Current instructions or configuration do not prove what governed a past event",
-        "label useful hypotheses or unknowns",
     ] {
         assert!(
             prompt.contains(clause),
@@ -1918,9 +1935,9 @@ fn system_prompt_evidence_decisions_survive_modes_and_overrides() {
                     "**Check the inference before concluding.**",
                     "If a material alternative remains, verify the missing premise or keep the conclusion conditional",
                     "Check only material alternatives",
-                    "**A refuted premise invalidates its dependents.**",
+                    "When a premise fails, revisit the conclusions and planned actions that used it",
                     "A challenge alone NEVER justifies retracting a supported conclusion",
-                    "checked against source evidence or a valid derivation",
+                    "check against source evidence or a valid derivation",
                     "An attempt or a plan is not a completed action",
                     "Useful conditional answers are allowed when their premises and limits are explicit",
                     "Confidence does not replace evidence",
@@ -1945,11 +1962,11 @@ fn system_prompt_evidence_decisions_survive_modes_and_overrides() {
                 let (honesty, _) = honesty.split_once("</intellectual_honesty>").unwrap();
                 for rule in [
                     "NEVER fabricate or misrepresent what you know",
-                    "Never present planned or attempted work as completed",
+                    "Instructions and permissions govern action",
                     "form and state your best-supported conclusion and its decisive basis",
-                    "disagree on evidence, not reflex",
+                    "Agreement must be earned by the facts",
                     "Distinguish facts, inferences, and recommendations",
-                    "Let uncertainty bound the judgment, not erase supported conclusions",
+                    "Recommend the option supported under the user's constraints and identify material uncertainty",
                     "NEVER infer additional properties from a field's name, type, or metadata alone",
                     "Use documented semantics, independent evidence, or a valid derivation",
                 ] {
@@ -2062,7 +2079,7 @@ fn system_prompt_evidence_decisions_survive_modes_and_overrides() {
                         .count(),
                     1
                 );
-                assert!(prompt.contains("Accept supported corrections"));
+                assert!(prompt.contains("Keep independently supported conclusions"));
             }
         }
     }
@@ -2081,25 +2098,23 @@ fn system_prompt_resists_sycophancy() {
     )
     .render_system_prompt();
     assert!(default_prompt.contains("<intellectual_honesty>"));
-    assert!(default_prompt.contains(
-        "Agreement must be earned by the facts, not granted because the user holds the view"
-    ));
+    assert!(default_prompt.contains("Agreement must be earned by the facts"));
     assert!(default_prompt.contains("Explain unsupported premises or conflicts respectfully, with evidence and a sound alternative"));
     // Insistence alone must not move a factual position; a user evaluation is
     // not a factual finding, and the shared correction rule binds positions to
     // evidence without reflexive agreement or a mandatory probe.
-    assert!(default_prompt.contains(
-        "dissatisfaction, urgency, insistence, and demands for an apology never justify flattery or rubber-stamping"
-    ));
-    assert!(default_prompt.contains(
-        "an evaluation of quality, harm, or acceptability is not a factual finding and does not by itself prescribe an action"
-    ));
     assert!(
         default_prompt
-            .contains("a conclusion changes only when evidence or a corrected premise changes it")
+            .contains("Insistence, urgency, or a demand for an apology supplies no evidence")
     );
     assert!(default_prompt.contains(
-        "A disputed factual conclusion is checked against source evidence or a valid derivation"
+        "An evaluation can express dissatisfaction without establishing a fact or authorizing a change"
+    ));
+    assert!(default_prompt.contains(
+        "When a premise fails, revisit the conclusions and planned actions that used it"
+    ));
+    assert!(default_prompt.contains(
+        "A factual correction is a claim to check against source evidence or a valid derivation"
     ));
 
     let goal_ctx = PromptContext {
@@ -2194,9 +2209,11 @@ fn system_prompt_defines_an_end_to_end_behavior_contract() {
 
     assert!(prompt.contains("Plans are hypotheses"));
     assert!(prompt.contains("material correction, failed check, or new evidence"));
-    assert!(prompt.contains("conclusions and actions that depended on the changed premise"));
-    assert!(prompt.contains("Do not patch only the literal symptom"));
-    assert!(prompt.contains("approval of adjacent behavior"));
+    assert!(prompt.contains("revisit the conclusions and planned actions that used it"));
+    assert!(prompt.contains(
+        "when a local patch would only move the failure, the structural fix is in scope"
+    ));
+    assert!(prompt.contains("Approval of one property covers only that property"));
     assert!(prompt.contains("observable outcomes and preserved invariants"));
     assert!(prompt.contains("what must change, what must stay unchanged"));
     assert!(prompt.contains("disappearance of the original symptom"));
@@ -3196,19 +3213,10 @@ fn render_keeps_capabilities_in_system_prompt_out_of_fact_reminder() {
     assert!(!reminder.contains("Configured MCP tools can be loaded"));
     assert!(reminder.contains("Project Type"));
     assert!(reminder.contains("## Project Type"));
-    let check = reminder
-        .find("Behavior check (mandatory, every turn)")
-        .expect("fact reminder must carry the near-end behavior check");
-    let hedge = reminder
-        .find("Use this context only when relevant.")
-        .expect("fact reminder must keep a hedge for facts");
-    assert!(
-        check > hedge,
-        "the behavior check must sit after the fact hedge instead of under it"
+    assert_eq!(
+        reminder,
+        "<system-reminder>\n## Project Type\nRust project.\n\nUse this context only when relevant.\n</system-reminder>"
     );
-    assert!(reminder.contains("apply the base evidence and outcome-reporting rules"));
-    assert!(reminder.contains("Resolve only gaps that materially affect delivery"));
-    assert!(reminder.contains("reuse sufficient evidence and keep conclusions within its support"));
 }
 
 #[test]

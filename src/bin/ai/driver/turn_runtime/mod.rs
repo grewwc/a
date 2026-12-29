@@ -19,7 +19,7 @@ mod turn_signals;
 mod types;
 
 pub(super) use finalize::SUBAGENT_PARENT_AGENT_TEAM_MODE;
-pub(super) use orchestrator::{run_turn, run_turn_with_forced_followup};
+pub(super) use orchestrator::{run_turn, run_turn_with_origin};
 // `/history last` replay (driver/input.rs, serve/chat.rs) paints the stored
 // body through the same display-only post-processing as the live turn path
 // (finalize.rs).
@@ -28,7 +28,7 @@ pub(in crate::ai) use output_postprocess::postprocess_terminal_text;
 #[cfg(test)]
 use persistence::persist_pending_turn_messages;
 pub(crate) use prepare::QuestionShape;
-pub(super) use prepare::assemble_effective_question;
+pub(super) use prepare::{TurnQuestionOrigin, assemble_effective_question};
 pub(in crate::ai) use tool_result::is_evidence_gated_audit_agent;
 pub(in crate::ai) use tool_result::stale_patch_targets_from_messages;
 #[cfg(test)]

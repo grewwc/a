@@ -1,6 +1,6 @@
 {
   "name": "enable_tools",
-  "description": "List or activate tools not loaded by default. 'list' shows unloaded tools plus group shortcuts; 'enable' takes tool names or a group name, expanding to that group's members ('builtin' is only an enable-ability flag and never expands). Enabled tools become available in subsequent calls — knowledge, skills, MCP servers, and the lazy subagent orchestration family. Tools enabled by name or through a group shortcut are dropped again after 4 consecutive turns without a call.",
+  "description": "List unloaded tools or enable names and group shortcuts for the next request. 'builtin' never expands. Explicit enables age out after four consecutive unused turns. Independently pinned tools and required task lifecycle tools can stay loaded.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -22,7 +22,9 @@
     },
     "required": [
       "operation"
-    ]
+    ],
+    "if": {"properties": {"operation": {"const": "enable"}}},
+    "then": {"required": ["tools"], "properties": {"tools": {"minItems": 1}}}
   },
   "groups": [
     "builtin",

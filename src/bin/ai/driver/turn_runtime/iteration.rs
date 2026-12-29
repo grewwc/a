@@ -772,12 +772,9 @@ pub(super) fn refresh_skill_turn_for_iteration(
             }
         }
     }
-    // When nothing changed, reuse the existing guard (skip the full rebuild): no pending action, skill set
-    // untouched, and the scoped project instructions required by preflight plus those for files touched this turn are all in place. A rebuild costs more
-    // than re-rendering: it re-pulls the MCP toolset, re-reads the SQLite activation history, and swaps out ctx.tools wholesale, so
-    // the upstream prompt cache invalidates repeatedly across a long turn. If an observed target added a file carrying instructions
-    // that are not yet in the current prompt, the rebuild path still runs to pick them up.
-    if actions.is_empty() && current_names == prev_skills {
+    // Reuse the guard while its skills, tool schemas and scoped instructions
+    // still match the next request. A rebuild reloads MCP and activation history.
+    if actions.is_empty() && !skill_turn.tools_changed {
         let project_targets = project_instruction_target_paths(messages);
         if !skill_runtime::scoped_project_instructions_missing(
             skill_turn.system_prompt(),
@@ -2654,6 +2651,92 @@ mod tests {
             source_path: None,
             resource_path: None,
         }
+    }
+
+    #[test]
+    fn enabling_tools_mid_turn_refreshes_schemas_catalogs_and_guidance_together() {
+        use crate::ai::tools::{enable_tools, registry::common::execute_tool_call_with_args};
+        use crate::ai::types::{FunctionDefinition, ToolDefinition};
+        use serde_json::json;
+
+        let identity = ("mid-turn-tool-refresh".to_string(), 1);
+        crate::ai::driver::runtime_ctx::TURN_IDENTITY.sync_scope(identity, || {
+            let _turn = enable_tools::EnableTurnStateGuard::enter();
+            let mut app = crate::ai::driver::tests::test_app("build");
+            let mcp_tool = ToolDefinition {
+                tool_type: "function".into(),
+                function: FunctionDefinition {
+                    name: "mcp_example_lookup".into(),
+                    description: "Look up a value.".into(),
+                    parameters: json!({"type": "object", "properties": {}}),
+                },
+            };
+            let mcp =
+                crate::ai::mcp::McpClient::with_cached_tool_definitions_for_test(vec![mcp_tool]);
+            let question = "inspect a value";
+            let mut guard = crate::ai::driver::skill_runtime::prepare_skill_for_turn(
+                &mut app,
+                &mcp,
+                &[],
+                question,
+            )
+            .unwrap();
+            guard.push_labeled_section(
+                crate::ai::driver::skill_runtime::ContextKind::Behavior,
+                "turn_review",
+                "Review the value.",
+            );
+            let before = guard.system_prompt().to_string();
+            assert!(before.contains("`mcp_example_lookup`"));
+            assert!(!before.contains("<async_subagent_orchestration>"));
+            let mut messages = [Message {
+                role: "system".into(),
+                content: json!(before),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }];
+            let args = json!({"operation":"enable", "tools":["task_spawn","mcp_example_lookup"]});
+            execute_tool_call_with_args("enable", "enable_tools", &args).unwrap();
+            let mut schemas = enable_tools::drain_pending_enable();
+            let mcp_names = enable_tools::drain_pending_mcp_names();
+            schemas.extend(
+                mcp.get_all_tools()
+                    .into_iter()
+                    .filter(|tool| mcp_names.contains(&tool.function.name)),
+            );
+            guard.mount_enabled_tools(&mut app, schemas.clone());
+            assert!(guard.tools_changed);
+            assert!(super::refresh_skill_turn_for_iteration(
+                &mut app,
+                &mcp,
+                &[],
+                question,
+                2,
+                &mut guard,
+                &[],
+                &mut messages
+            ));
+            let after = guard.system_prompt().to_string();
+            assert_eq!(messages[0].content.as_str(), Some(after.as_str()));
+            assert!(after.contains("<async_subagent_orchestration>"));
+            assert!(!after.contains("`mcp_example_lookup`"));
+            assert!(after.contains("<turn_review>"));
+            let list =
+                execute_tool_call_with_args("list", "enable_tools", &json!({"operation":"list"}))
+                    .unwrap()
+                    .content;
+            for name in ["task_spawn", "mcp_example_lookup"] {
+                let tools = &app.agent_context.as_ref().unwrap().tools;
+                assert_eq!(tools.iter().filter(|t| t.function.name == name).count(), 1);
+                assert!(!list.contains(&format!("  - {name}:")));
+            }
+            guard.mount_enabled_tools(&mut app, schemas);
+            assert!(!guard.tools_changed);
+            guard.restore_agent_context(&mut app);
+            assert!(app.agent_context.unwrap().tools.is_empty());
+            enable_tools::clear_explicitly_enabled_tools("mid-turn-tool-refresh");
+        });
     }
 
     #[test]

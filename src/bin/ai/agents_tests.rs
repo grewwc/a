@@ -260,36 +260,20 @@ fn builtin_build_agent_prompt_preserves_end_to_end_behavior_tracing() {
         .expect("build agent should be registered");
     let agent = parse_agent_front_matter(content).unwrap();
 
-    assert!(
-        agent
-            .prompt
-            .contains("agreement is earned by evidence, not insistence")
-    );
-    assert!(agent.prompt.contains("Trace behavior before editing"));
-    assert!(
-        agent
-            .prompt
-            .contains("transformations, branches, retries, and consumers")
-    );
-    assert!(
-        agent
-            .prompt
-            .contains("do not infer a value's meaning or completeness")
-    );
-    assert!(
-        agent
-            .prompt
-            .contains("Prove behavior, not just compilation")
-    );
-    // Analysis-only answers carry the same grounding duty as code changes,
-    // without demoting stable knowledge to inference.
-    assert!(agent.prompt.contains("Ground analysis answers too"));
-    assert!(agent.prompt.contains("or mark it as inference"));
-    assert!(
-        agent
-            .prompt
-            .contains("stable general knowledge and stated derivations need no such tie")
-    );
+    for behavior in [
+        "Trace behavior before editing",
+        "transformations, branches, retries, and consumers",
+        "trace a representative edge case",
+        "focused test when inspection cannot settle the outcome",
+        "<context_checkpoint>",
+        "re-verify consequential claims against source",
+    ] {
+        assert!(agent.prompt.contains(behavior), "{behavior}");
+    }
+    // The standard builder supplies agreement and evidence rules for this role.
+    assert!(!agent.pure);
+    assert!(!agent.prompt.contains("Agreement"));
+    assert!(!agent.prompt.contains("Ground analysis answers too"));
 }
 
 #[test]

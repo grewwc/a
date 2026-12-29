@@ -1,30 +1,31 @@
 {
   "name": "show_changes",
-  "description": "Summarize recorded session mutations or use `mode=history` for a paged timeline. `changed_files` counts mutation groups; `changed_paths` also lists Git inventory paths when enabled. Time, sequence, turn, and task filters apply only to mutation records. Git inventory describes the current workspace, not evidence within a time window. Command checks cover the recorded command scope, not semantic correctness; use `verification_details` for provenance and evidence locators.",
+  "description": "Inspect recorded session mutations and optional current Git inventory. Time, sequence, turn and task filters apply to mutation records only. Verification describes recorded commands and their scope.",
+  "first_use_guidance": "changed_files counts mutation groups. changed_paths may also include current Git inventory. History pages use history_page.next_after_seq. Check pages describe the current snapshot; verify revision and observation IDs if it changes between pages. An oversized next check reports next_check_bytes. Increase the byte budget to include it. Summary text is capped at 14000 characters, Git fallback at 32768 diff bytes.",
   "parameters": {
     "type": "object",
     "properties": {
       "path": {
         "type": "string",
-        "description": "Optional entry-level substring filter over recorded mutation paths. It also filters the summary, patch, changed_files, and Git inventory."
+        "description": "Substring filter on recorded paths and Git inventory."
       },
       "since_seq": {
         "type": "integer",
         "minimum": 0,
-        "description": "Inclusive lower bound on mutation seq (the persistent mutation version). Combine with until_seq for a closed range."
+        "description": "Minimum mutation sequence, inclusive."
       },
       "until_seq": {
         "type": "integer",
         "minimum": 0,
-        "description": "Inclusive upper bound on mutation seq."
+        "description": "Maximum mutation sequence, inclusive."
       },
       "since": {
         "type": "string",
-        "description": "Inclusive lower time bound for recorded mutations: RFC3339, YYYY-MM-DD (UTC midnight), or a relative duration ago such as 30m, 2h, 1d, or 1w."
+        "description": "Inclusive start time: RFC3339, UTC date, or duration ago such as 30m, 2h, 1d or 1w."
       },
       "until": {
         "type": "string",
-        "description": "Inclusive upper time bound for recorded mutations, using the same forms as `since`."
+        "description": "Inclusive end time in the same forms as since."
       },
       "turn_id": {
         "type": "integer",
@@ -41,57 +42,57 @@
           "summary",
           "history"
         ],
-        "description": "`summary` (default) renders the net windowed change summary; `history` returns a per-mutation timeline with seq, timestamp, provenance, per-file version, and diff."
+        "description": "summary (default): net changes. history: paginated mutation records with provenance and diffs."
       },
       "after_seq": {
         "type": "integer",
         "minimum": 0,
-        "description": "History cursor: return mutations whose seq is greater than this value. Use history_page.next_after_seq for the next page."
+        "description": "History cursor, exclusive. Pass history_page.next_after_seq to continue."
       },
       "history_limit": {
         "type": "integer",
         "minimum": 1,
         "maximum": 100,
-        "description": "Maximum history entries per page (default 20; values are clamped to 1..=100)."
+        "description": "History entries per page (default 20)."
       },
       "history_diff_lines": {
         "type": "integer",
         "minimum": 0,
         "maximum": 100,
-        "description": "Maximum diff lines per history entry (default 20; 0 omits diffs; values are clamped to 0..=100)."
+        "description": "Diff lines per entry (default 20, 0 omits)."
       },
       "include_git": {
         "type": "boolean",
-        "description": "When true (default), include Git inventory. The Git diff fallback is used only when the session mutation log is empty. Time/seq/turn/task filters suppress it; a path-only filter still applies to the Git inventory and fallback by substring. With a time/seq filter, Git paths are marked by coverage.git_scope and are not time-filtered."
+        "description": "Include current Git inventory (default true). Git diff fallback needs an empty mutation log and no time/seq/turn/task filters."
       },
       "limit_snippet": {
         "type": "integer",
         "minimum": 0,
         "maximum": 4000,
-        "description": "Maximum characters of the rendered text, in units of 80 characters (default 120 means 9600 characters; 0 disables this truncation, but the summary is still capped at 14,000 characters and the Git fallback at 32,768 diff bytes)."
+        "description": "Output limit in units of 80 characters (default 120). Zero disables this limit; overall output caps still apply."
       },
       "verification_details": {
         "type": "boolean",
-        "description": "Include whole latest command observations with revision coverage, status, origin/poll call IDs and evidence locators (default false). checks_page reports shown/total counts and the next page."
+        "description": "Include latest command checks, revision coverage and evidence locators (default false)."
       },
       "verification_offset": {
         "type": "integer",
         "minimum": 0,
-        "description": "Start at this latest-check index when verification_details is true (default 0). Pagination uses the current committed snapshot; verify revision and observation IDs if commands or mutations run between pages."
+        "description": "First check index (default 0). Use checks_page for continuation."
       },
       "verification_limit": {
         "type": "integer",
         "minimum": 0,
-        "description": "Maximum whole verification checks per page (default 8; 0 disables the count cap)."
+        "description": "Maximum checks per page (default 8, 0 unlimited)."
       },
       "verification_max_bytes": {
         "type": "integer",
         "minimum": 0,
-        "description": "Maximum pretty-printed verification.checks array bytes per page (default 8192; 0 disables the byte cap). Nonzero budgets are normalized to fit the empty array. An oversized next observation is omitted whole, with next_check_bytes and a hint to lift this cap."
+        "description": "Check-array byte cap (default 8192, 0 unlimited). Only whole checks are returned."
       },
       "verification_full": {
         "type": "boolean",
-        "description": "Return all latest verification checks from the current committed snapshot, enabling details and ignoring offset/count/byte caps (default false)."
+        "description": "Return all latest checks in the current snapshot, ignoring pagination limits."
       }
     },
     "required": []

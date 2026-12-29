@@ -470,7 +470,6 @@ pub(crate) struct DecisionLogTarget {
 #[derive(Default)]
 pub(super) struct SchedulerWake {
     pub(super) original_question: String,
-    pub(super) event_wake: bool,
     pub(super) results_delivered: bool,
     pub(super) quiet_wait: bool,
     pub(super) interrupted: std::cell::Cell<bool>,

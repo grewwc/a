@@ -17,9 +17,11 @@ use crate::ai::{
 use super::types::{PersistableContextProjection, TurnPreparation};
 
 /// Origin of a new turn question or a generated continuation.
-pub(super) enum TurnQuestionOrigin {
+pub(in crate::ai::driver) enum TurnQuestionOrigin {
     User,
     PendingSideNote,
+    PeerTalk,
+    GoalContinuation,
     SchedulerResume,
     AuditFollowup {
         /// Direct audits have not prepared the original user command yet.
@@ -28,6 +30,41 @@ pub(super) enum TurnQuestionOrigin {
     ForcedFollowup {
         user_request: String,
     },
+}
+
+impl TurnQuestionOrigin {
+    pub(in crate::ai::driver) fn from_forced(
+        question: crate::ai::types::ForcedQuestion,
+    ) -> (String, Self) {
+        match question {
+            crate::ai::types::ForcedQuestion::User(text) => (text, Self::User),
+            crate::ai::types::ForcedQuestion::GeneratedFollowup {
+                prompt,
+                user_request,
+            } => (prompt, Self::ForcedFollowup { user_request }),
+        }
+    }
+
+    pub(in crate::ai::driver) fn user_input<'a>(&'a self, question: &'a str) -> Option<&'a str> {
+        match self {
+            Self::User => Some(question),
+            _ => original_user_request(self),
+        }
+    }
+
+    /// Only a user submission can fill the waiting state entered by a bare /goal.
+    pub(in crate::ai::driver) fn apply_waiting_goal(
+        &mut self,
+        goal: &mut Option<String>,
+        question: &mut String,
+    ) {
+        if matches!(self, Self::User) && goal.as_ref().is_some_and(String::is_empty) {
+            let prompt = crate::ai::driver::commands::goal::build_goal_prompt(question);
+            let user_request = std::mem::replace(question, prompt);
+            *goal = Some(user_request.clone());
+            *self = Self::ForcedFollowup { user_request };
+        }
+    }
 }
 
 fn original_user_request(origin: &TurnQuestionOrigin) -> Option<&str> {
@@ -49,11 +86,12 @@ fn user_turn_message(content: Value, origin: &TurnQuestionOrigin) -> Message {
             tool_call_id: None,
             reasoning_content: None,
         },
-        TurnQuestionOrigin::PendingSideNote => runtime_synthetic_user_message(content),
         TurnQuestionOrigin::SchedulerResume => Message::scheduler_notice(content),
-        TurnQuestionOrigin::AuditFollowup { .. } | TurnQuestionOrigin::ForcedFollowup { .. } => {
-            runtime_synthetic_user_message(content)
-        }
+        TurnQuestionOrigin::PendingSideNote
+        | TurnQuestionOrigin::PeerTalk
+        | TurnQuestionOrigin::GoalContinuation
+        | TurnQuestionOrigin::AuditFollowup { .. }
+        | TurnQuestionOrigin::ForcedFollowup { .. } => runtime_synthetic_user_message(content),
     }
 }
 
@@ -1580,6 +1618,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_goal_and_automatic_turns_preserve_the_real_user_envelope() {
+        use crate::ai::history::{
+            append_history_messages, is_runtime_synthetic_user_message, last_real_user_index,
+        };
+        let _lock = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("goal-origin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = crate::ai::driver::tests::test_app("build");
+        app.config.history_file = dir.join("history.sqlite");
+        app.session_history_file = app.config.history_file.clone();
+        app.config.history_max_chars = 1_000_000;
+        app.session_id = "goal-origin".into();
+        app.observers.clear();
+        app.cli.background = true;
+        let model = app.current_model.clone();
+        let mcp = std::sync::Arc::new(std::sync::Mutex::new(crate::ai::mcp::McpClient::new()));
+        let submitted = "Check both lists\nincluding the empty list.";
+        let mut canonical = Vec::new();
+        let mut waiting_goal = Some(String::new());
+        for (turn, (mut origin, mut question)) in [
+            (TurnQuestionOrigin::User, submitted.to_string()),
+            (
+                TurnQuestionOrigin::PeerTalk,
+                "[talk from=peer room=-] Both lists are ready.".into(),
+            ),
+            (
+                TurnQuestionOrigin::GoalContinuation,
+                crate::ai::driver::commands::goal::build_goal_continuation_prompt(submitted),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if turn == 0 {
+                origin.apply_waiting_goal(&mut waiting_goal, &mut question);
+                assert_eq!(waiting_goal.as_deref(), Some(submitted));
+                assert_eq!(origin.user_input(&question), Some(submitted));
+                app.goal_mode.clone_from(&waiting_goal);
+            } else {
+                let mut pending = Some(String::new());
+                let original = question.clone();
+                origin.apply_waiting_goal(&mut pending, &mut question);
+                assert_eq!(pending.as_deref(), Some(""));
+                assert_eq!(question, original);
+                assert_eq!(origin.user_input(&question), None);
+            }
+            let prepared = super::prepare_turn(
+                &mut app,
+                &mcp,
+                &[],
+                0,
+                turn + 1,
+                &question,
+                &origin,
+                "",
+                &[],
+                &model,
+                None,
+            )
+            .await
+            .unwrap();
+            let generated = prepared.turn_messages.last().unwrap();
+            assert!(is_runtime_synthetic_user_message(generated));
+            assert!(generated.content.as_str().unwrap().contains(&question));
+            canonical.extend_from_slice(&prepared.turn_messages);
+            assert_eq!(last_real_user_index(&canonical), Some(0));
+            assert_eq!(canonical[0].content.as_str(), Some(submitted));
+            let projected =
+                crate::ai::request::normalize_messages_for_request_for_test(&prepared.messages);
+            let users: Vec<_> = projected
+                .iter()
+                .filter(|m| m.role == "user")
+                .filter_map(|m| m.content.as_str())
+                .collect();
+            let envelopes: Vec<_> = users
+                .iter()
+                .filter(|t| t.contains("<current_user_input>"))
+                .collect();
+            assert_eq!(envelopes.len(), 1, "turn {turn}: {users:?}");
+            assert!(envelopes[0].contains(&format!(
+                "<current_user_input>\n{submitted}\n</current_user_input>"
+            )));
+            assert!(
+                users
+                    .iter()
+                    .any(|t| t.contains(&question) && !t.contains("<current_user_input>"))
+            );
+            append_history_messages(&app.session_history_file, &prepared.turn_messages).unwrap();
+            prepared.skill_turn.restore_agent_context(&mut app);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn forced_followup_real_command_owns_attachments_and_request_reminder() {
         let _guard = crate::ai::test_support::ENV_LOCK
             .lock()
@@ -2460,19 +2594,21 @@ mod tests {
     #[test]
     fn integrated_critic_prompt_keeps_simple_answer_check_lightweight() {
         let prompt = include_str!("prompts/integrated_critic_revise.md");
-        assert!(prompt.contains("within this response, not in a separate review round"));
+        assert!(prompt.contains("Revise within this response"));
         assert!(prompt.contains("For simple answers or direct deductions"));
-        assert!(prompt.contains("no extra investigation solely for this check"));
-        assert!(prompt.contains("narrowing or removing the claim, or stating the unknown"));
-        assert!(prompt.contains("never present this self-review as independent verification"));
+        assert!(prompt.contains("answer without an extra check or confirmation question"));
+        assert!(prompt.contains("Narrow or remove unsupported claims, or state the unknown"));
+        assert!(prompt.contains("Never present this self-review as independent verification"));
     }
 
     #[test]
     fn integrated_critic_reuses_base_evidence_and_outcome_contract() {
         let prompt = include_str!("prompts/integrated_critic_revise.md");
         let base = include_str!("../system_prompts/correctness_guardrails.md");
-        assert!(prompt.contains("Apply the base evidence and outcome-reporting rules"));
-        assert!(prompt.contains("do not introduce additional acceptance criteria"));
+        assert!(
+            prompt
+                .contains("review factual support, safety, regressions, and the requested outcome")
+        );
         assert!(prompt.contains("Investigate further only if a newly identified gap materially affects delivery or safety"));
         assert!(base.contains("Make each consequential claim auditable where it stands"));
         assert!(base.contains("name the basis it rests on"));
@@ -2500,20 +2636,17 @@ mod tests {
             )
         );
         for rule in [
-            "Reconcile corrections and conflicts",
-            "A refuted premise invalidates its dependents",
+            "When a premise fails, revisit the conclusions and planned actions that used it",
+            "Keep independently supported conclusions",
+            "Report a disputed conclusion as kept, revised, or unresolved",
         ] {
+            assert!(base.contains(rule));
             assert!(
-                prompt.contains(&format!("`{rule}`")),
-                "integrated critic no longer references: {rule}"
-            );
-            assert!(
-                base.contains(&format!("**{rule}.**")),
-                "integrated critic references missing guardrail rule: {rule}"
+                !prompt.contains(rule),
+                "the base prompt owns this rule: {rule}"
             );
         }
-        // Simple, already-determined answers must not turn into a confirmation loop.
-        assert!(prompt.contains("no confirmation question when the answer is already determined"));
+        assert!(prompt.contains("without an extra check or confirmation question"));
     }
 
     #[test]

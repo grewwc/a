@@ -8102,7 +8102,7 @@ test("the today-token badge refreshes from the lightweight usage endpoint", asyn
   h.elapse(60000); // The harness clock starts near zero; clear the initial throttle window.
   await h.c.refreshTodayTokens(60000);
   assert.equal(reads, 1);
-  assert.equal(badge.textContent, "2.6M · 95.00%");
+  assert.equal(badge.textContent, "2.60M · 95.00%");
   assert.equal(h.reads("/usage/today")[0].cache, "no-store");
   await h.c.refreshTodayTokens(60000);
   assert.equal(reads, 1, "the throttle coalesces refresh ticks");
@@ -8113,7 +8113,19 @@ test("the today-token badge refreshes from the lightweight usage endpoint", asyn
   assert.equal(reads, 3, "an explicit refresh bypasses the throttle");
   h.route("/usage/today", () => Promise.reject(new Error("offline")));
   await h.c.refreshTodayTokens();
-  assert.equal(badge.textContent, "2.6M · 95.00%", "a failed read keeps the last shown total");
+  assert.equal(badge.textContent, "2.60M · 95.00%", "a failed read keeps the last shown total");
+  h.c.abortEvents();
+});
+
+test("compact token totals keep M units with two decimals and grouped thousands", () => {
+  const h = weakNetworkHarness();
+  assert.equal(h.c.formatTokenCount(0), "0");
+  assert.equal(h.c.formatTokenCount(1545), "1.5K");
+  assert.equal(h.c.formatTokenCount(999_999), "1.00M");
+  assert.equal(h.c.formatTokenCount(2_600_000), "2.60M");
+  assert.equal(h.c.formatTokenCount(737_200_000), "737.20M");
+  assert.equal(h.c.formatTokenCount(1_004_819_805), "1,004.82M");
+  assert.equal(h.c.formatTokenCount(12_345_678_900), "12,345.68M");
   h.c.abortEvents();
 });
 

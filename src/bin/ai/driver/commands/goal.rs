@@ -2,8 +2,7 @@ use colored::Colorize;
 
 use crate::ai::types::{App, ForcedQuestion};
 
-/// Builds the initial goal-mode prompt: wraps the user's goal into an explicit
-/// user message with instructions to keep executing.
+/// Builds the runtime followup accompanying the user's original goal.
 pub(crate) fn build_goal_prompt(goal: &str) -> String {
     format!(include_str!("prompts/goal_mode_initial.md"), goal = goal)
 }
@@ -14,15 +13,8 @@ pub(crate) fn build_goal_continuation_prompt(goal: &str) -> String {
     format!(include_str!("prompts/goal_continuation.md"), goal = goal)
 }
 
-/// End-of-turn decision for goal mode when no continuation was triggered this turn.
-///
-/// At the start of each `run_loop` iteration, if a goal is set and the previous
-/// turn called tools, a continuation prompt is injected to keep going (this
-/// function is not reached). Otherwise this function decides: no tool calls in
-/// the previous turn means either the agent delivered its final result (goal
-/// achieved) or the turn was interrupted by Ctrl+C. Both set `had_tool_calls`
-/// to false, but their meaning is opposite: an interruption is not an
-/// achievement, so goal mode must be preserved.
+/// An uninterrupted idle turn ends automatic continuation after completion or a
+/// blocker. An interrupted turn keeps the goal for the next user input.
 pub(crate) fn should_exit_goal_on_idle(
     goal_active: bool,
     one_shot_mode: bool,
@@ -252,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_goal_exits_only_on_natural_completion() {
+    fn idle_goal_exits_without_distinguishing_completion_from_a_blocker() {
         // An active interactive goal may exit when the turn was not interrupted.
         assert!(should_exit_goal_on_idle(true, false, false));
         // Interrupted by Ctrl+C -> keep goal mode; do not report a false completion.

@@ -758,7 +758,7 @@ mod manifest_tool_name_tests {
         ),
         (
             "task_status",
-            r##"{"type":"function","function":{"name":"task_status","description":"Show status of all asynchronously spawned tasks: full task_id, agent, model, current state (queued/ready/running/waiting/sleeping/stopped/terminated/completed/blocked/failed/timeout/cancelled), and each task's latest live progress/checkpoint snapshot, without blocking. `queued` = not started yet; it starts automatically in a later tool round of the same turn, subject to the per-round start limit. Phase `starting` = dispatched, no progress yet. Finished tasks' output is included inline and collected immediately, so you can use the result and integrate its full task_id without calling task_wait or task_audit.","parameters":{"type":"object","properties":{}}}}"##,
+            r##"{"type":"function","function":{"name":"task_status","description":"Collect ready task results immediately and show running tasks without blocking. Returns full task IDs, states, and latest progress. Queued tasks start in a later tool round of this turn under the per-round limit. Starting means dispatched with no progress yet. Use the inline results and integrate their IDs directly.","parameters":{"type":"object","properties":{}}}}"##,
         ),
         (
             "manage_team",

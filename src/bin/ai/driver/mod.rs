@@ -326,9 +326,7 @@ fn take_queued_talk_input(app: &mut App, auto_talk: bool) -> Option<String> {
     }
     print::print_tool_note_line(
         "talk",
-        &format!(
-            "model output ended before delivery; sending {count} pending talk message(s) as the next user input"
-        ),
+        &format!("delivering {count} pending peer message(s) in the next turn"),
     );
     Some(text)
 }
@@ -913,7 +911,6 @@ async fn run_foreground_resume(
                                 );
                                 let wake = runtime_ctx::SchedulerWake {
                                     original_question: proc.goal,
-                                    event_wake,
                                     results_delivered,
                                     quiet_wait,
                                     interrupted: std::cell::Cell::new(interrupted),
@@ -1238,7 +1235,7 @@ async fn run_loop(
 
         let history_count;
         let mut question;
-        let mut question_from_pending_side_note = false;
+        let mut question_origin = turn_runtime::TurnQuestionOrigin::User;
         let attachments_text;
         let mut reply_selectors = Vec::new();
         let mut reply_draft = None;
@@ -1385,7 +1382,7 @@ async fn run_loop(
             let has_pending_side_note =
                 !pending_side_note_input.is_empty() || !pending_side_notes.image_files.is_empty();
 
-            // ── Pending talk mail → next user input ──
+            // ── Pending talk mail → next foreground turn ──
             // Same delivery guarantee as side-notes, but only when no side-note
             // took the turn: the side-note branch wins and talk stays queued for
             // the following iteration-top drain. Draining here is lazy so mail is
@@ -1420,7 +1417,7 @@ async fn run_loop(
                 crate::ai::driver::print::print_tool_note_line(
                     "side-note",
                     &format!(
-                        "model output ended before delivery; sending {} pending side-note(s) as the next user input: {preview}",
+                        "delivering {} pending side-note(s) in the next turn: {preview}",
                         pending_side_note_count
                     ),
                 );
@@ -1435,7 +1432,7 @@ async fn run_loop(
                     let _ = notifier.send(());
                 }
                 question = pending_side_note_input;
-                question_from_pending_side_note = true;
+                question_origin = turn_runtime::TurnQuestionOrigin::PendingSideNote;
                 app.attached_image_files = pending_side_notes.image_files;
                 attachments_text = String::new();
                 history_count = 0;
@@ -1449,19 +1446,17 @@ async fn run_loop(
                     let _ = notifier.send(());
                 }
                 question = pending_talk_input;
+                question_origin = turn_runtime::TurnQuestionOrigin::PeerTalk;
                 attachments_text = String::new();
                 history_count = 0;
             } else if let Some(cont) = goal_continuation {
                 question = cont;
+                question_origin = turn_runtime::TurnQuestionOrigin::GoalContinuation;
                 attachments_text = String::new();
                 history_count = 0;
             } else {
-                // Goal active but no tool calls in the last turn:
-                // - if interrupted by Ctrl+C (last_turn_interrupted), keep goal mode
-                //   and silently fall back to waiting for user input, without falsely
-                //   reporting "Goal achieved";
-                // - otherwise treat the goal as reached, print the notice, and exit
-                //   goal mode.
+                // An idle turn can mean completion or a blocker. The final response
+                // explains which; the scheduler only knows that continuation ended.
                 let goal_active =
                     !defer_queues && app.goal_mode.as_ref().is_some_and(|g| !g.is_empty());
                 if commands::goal::should_exit_goal_on_idle(
@@ -1470,10 +1465,7 @@ async fn run_loop(
                     app.last_turn_interrupted,
                 ) {
                     use colored::Colorize;
-                    println!(
-                        "{} Goal achieved. Exiting goal mode.",
-                        "[goal]".green().bold()
-                    );
+                    println!("{} Exiting goal mode.", "[goal]".green().bold());
                     app.goal_mode = None;
                 }
 
@@ -1519,11 +1511,6 @@ async fn run_loop(
             }
         }
 
-        // Generated command followups retain the exact submitted command for
-        // title generation and canonical persistence; trailing questions stay
-        // ordinary real user input.
-        let mut forced_user_request = None;
-
         // ── Local-command fast path ──
         // Dispatch commands that do not depend on skill/agent manifests first
         // (/usage, /help, /model, ...). When matched and no forced_question is
@@ -1531,10 +1518,11 @@ async fn run_loop(
         // scan for read-only commands.
         // Commands like /goal that inject a forced_question and continue the
         // conversation still need the manifests loaded.
-        let allow_commands = commands::command_routing_allowed(&reply_selectors);
+        let allow_commands = matches!(question_origin, turn_runtime::TurnQuestionOrigin::User)
+            && commands::command_routing_allowed(&reply_selectors);
         if allow_commands && try_handle_local_command(app, &question)? {
             if let Some(forced) = app.forced_question.take() {
-                (question, forced_user_request) = forced.into_turn_parts();
+                (question, question_origin) = turn_runtime::TurnQuestionOrigin::from_forced(forced);
             } else {
                 if handle_post_command(app, &mut should_quit) {
                     return Ok(());
@@ -1595,7 +1583,7 @@ async fn run_loop(
             // For /skills <name> <rest>, the parsed rest replaces the question and the
             // conversation continues.
             if let Some(forced) = app.forced_question.take() {
-                (question, forced_user_request) = forced.into_turn_parts();
+                (question, question_origin) = turn_runtime::TurnQuestionOrigin::from_forced(forced);
             } else {
                 if handle_post_command(app, &mut should_quit) {
                     return Ok(());
@@ -1611,29 +1599,20 @@ async fn run_loop(
             continue;
         }
 
-        if !one_shot_mode && reply_selectors.is_empty() {
+        if !one_shot_mode
+            && reply_selectors.is_empty()
+            && let Some(user_input) = question_origin.user_input(&question)
+        {
             // The title depends only on the input the user already submitted, so it
             // should not wait for the first model response. Dispatch the background
             // generation task here immediately, before MCP init, image preprocessing,
             // and the main request; once written to the store, the prompt update
             // channel notifies the frontend, and later request headers read the latest
             // title directly.
-            turn_runtime::maybe_generate_session_title_for_input(
-                app,
-                forced_user_request.as_deref().unwrap_or(&question),
-            )
-            .await;
+            turn_runtime::maybe_generate_session_title_for_input(app, user_input).await;
         }
 
-        // ── Goal mode wait state ──
-        // After the user types `/goal`, the next non-slash message becomes the goal
-        // content. It is wrapped into a goal prompt sent to the LLM while goal_mode is
-        // updated.
-        if app.goal_mode.as_ref().map_or(false, |g| g.is_empty()) {
-            let goal_text = question.clone();
-            app.goal_mode = Some(goal_text.clone());
-            question = commands::goal::build_goal_prompt(&goal_text);
-        }
+        question_origin.apply_waiting_goal(&mut app.goal_mode, &mut question);
 
         if note_search::note_search_interactive_mode(&app.cli) {
             match note_search::handle_note_search_interactive_turn(
@@ -1770,14 +1749,13 @@ async fn run_loop(
                 runtime_ctx::PERSONA_MEMORY_PATH.scope(
                     persona_memory_path,
                     TASK_PID.scope(fg_pid, async {
-                        let outcome = turn_runtime::run_turn_with_forced_followup(
+                        let outcome = turn_runtime::run_turn_with_origin(
                             app,
                             mcp_client,
                             &*skill_manifests,
                             history_count,
                             question,
-                            forced_user_request,
-                            question_from_pending_side_note,
+                            question_origin,
                             attachments_text,
                             reply_selectors,
                             next_model,
@@ -1883,7 +1861,7 @@ async fn run_loop(
             }
         };
         app.session_history_file = original_history_file;
-        // Cooperative yields such as task_wait / tool_wait make this turn's run_turn
+        // Cooperative yields such as task_wait make this turn's run_turn
         // return `Continue`, with the foreground process parked in Waiting until a
         // background subagent writes back results and wakes it. In one-shot mode
         // `should_quit` is always true; exiting here would kill the process the moment

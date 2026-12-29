@@ -6,7 +6,7 @@ Runtime-wide contracts for `src/bin/ai/**`.
 
 ## Session inspection & sessionid debugging
 
-Sessions are the persistence unit; IDs are opaque names, not necessarily UUIDs, and layout is independent of cwd. Inspect read-only via `session` tools (`session_list` / `session_read` / `session_search`, loaded with `enable_tools`), exact runtime-listed archive/overflow paths, or read-only shell reads over the store. `execute_command` therefore reaches another session's `.assets` files and database; mutating commands stay under the writable-root policy, and `/sessions` owns lifecycle. `history.sessions/` at repo root is gitignored test data, not the store. Capability-first: a session-id question starts with `session` tools; use shell reads when they lack the data. A top-level turn referencing a UUID-shaped session id auto-loads `session` tools (`session_id_referenced` in `driver/skill_runtime.rs`); vaguer references get guidance only. Session guidance follows the driver's prompt-residency contract.
+Session IDs are opaque and independent of cwd. Inspect history through `session_list`, `session_read`, and `session_search`; follow exact runtime-returned evidence locators for full content. Never edit session storage directly. The user controls lifecycle through `/sessions`; authorized collaboration tools own mailbox delivery and creation of member sessions. A top-level UUID reference preloads only the three inspection tools (`session_id_referenced` in `driver/skill_runtime.rs`). Other references get guidance only. Session guidance follows the driver's prompt-residency contract. `history.sessions/` at repo root is gitignored test data.
 
 ## Runtime-wide invariants
 

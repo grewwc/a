@@ -154,9 +154,7 @@ impl SystemPromptBuilder {
                 out.push_str(&format!("{}\n\n", content.trim()));
             }
         }
-        out.push_str(
-            "Use this context only when relevant.\n\nBehavior check (mandatory, every turn): apply the base evidence and outcome-reporting rules. Resolve only gaps that materially affect delivery; otherwise reuse sufficient evidence and keep conclusions within its support.\n</system-reminder>",
-        );
+        out.push_str("Use this context only when relevant.\n</system-reminder>");
         Some(out)
     }
 }
@@ -217,6 +215,8 @@ fn runtime_environment_prompt() -> String {
         os = os,
         arch = arch,
         shell = shell,
+        command_shell = crate::cmd::run::SHELL_COMMAND.0,
+        command_flag = crate::cmd::run::SHELL_COMMAND.1,
         effective_cwd = effective_cwd,
         additional_write_roots = additional_write_roots,
     )
@@ -227,6 +227,8 @@ pub(super) struct SkillTurnGuard {
     restore_agent_context: Option<(Vec<ToolDef>, usize)>,
     builder: SystemPromptBuilder,
     cached_system_prompt: Option<String>,
+    /// Newly mounted schemas must refresh capability-dependent instructions before dispatch.
+    pub(super) tools_changed: bool,
     cached_context_reminder: Option<Option<String>>,
     /// Currently active skill list (ordered; multiple skills are peers with no ranking).
     matched_skill_names: Vec<String>,
@@ -252,6 +254,21 @@ pub(super) struct SkillTurnGuard {
 const SCOPED_PROJECT_INSTRUCTIONS_LABEL: &str = "target_scoped_project_instructions";
 
 impl SkillTurnGuard {
+    pub(super) fn mount_enabled_tools(&mut self, app: &mut App, tools: Vec<ToolDef>) {
+        if let Some(ctx) = app.agent_context.as_mut() {
+            for tool in tools {
+                if !ctx
+                    .tools
+                    .iter()
+                    .any(|loaded| loaded.function.name == tool.function.name)
+                {
+                    ctx.tools.push(tool);
+                    self.tools_changed = true;
+                }
+            }
+        }
+    }
+
     pub(super) fn system_prompt(&mut self) -> &str {
         if self.cached_system_prompt.is_none() {
             self.cached_system_prompt = Some(self.builder.render_system_prompt());
@@ -1296,17 +1313,8 @@ fn push_project_context(builder: &mut SystemPromptBuilder) {
     push_project_type_context(builder);
 }
 
-/// Session context: grounds the model in its current session id and steers
-/// session inspection through the standard `session` tools (`session_list`
-/// to discover ids, `session_read` / `session_search` for content; loaded
-/// via `enable_tools` when not visible). The model is read-only: no writing,
-/// modifying, or deleting session data. The raw storage layout (sessions
-/// root, `<id>.sqlite`, assets dirs) is deliberately not advertised so the
-/// model cannot bypass the tools with direct sqlite or filesystem reads;
-/// `session_search` surfaces asset paths at runtime. Injected when the request
-/// looks session-related (`session_issue_likely`), references a concrete session
-/// id (`session_id_referenced`), or prior session guidance is already resident.
-/// Otherwise the opaque id is omitted because it has no actionable meaning.
+/// Resident session guidance names the inspection tools and explains how
+/// to retrieve an exact evidence locator without exposing the storage layout.
 fn session_context_prompt(session_id: &str) -> String {
     format!(
         include_str!("system_prompts/session_context.md"),
@@ -1725,7 +1733,7 @@ fn build_system_prompt(
         if has_tool(available_tools, "plan") && has_tool(available_tools, "task_spawn") {
             // The convergence section owns when to plan; this section only connects
             // plan fields to the async delegation guidance and plan-time footer.
-            lines.push("When planning, decide delegation per the async_subagent_orchestration guidance below. `parallelizable: true` means no dependency on earlier steps (run those concurrently via `task_spawn`); delegated steps without it run one at a time via `task_spawn` followed by `task_wait`.".to_string());
+            lines.push("Decide delegation per the async_subagent_orchestration guidance. Only `delegate: true` assigns a step to a worker. Batch independent delegated steps with `task_spawn`; dispatch a dependent step after its inputs arrive. `parallelizable` describes dependencies for both local and delegated work.".to_string());
         }
         if has_tool(available_tools, "spawn_process") {
             lines.push(
@@ -1846,19 +1854,15 @@ fn build_system_prompt(
     b
 }
 
-/// Pure mode renders the pure agent's authored baseline plus two runtime
-/// blocks: the environment and the shared current-user-input contract. The
-/// baseline already owns identity, non-fabrication, tool-evidence, safety, and
-/// response style, so re-adding those blocks here would duplicate contracts.
-/// The environment (per-process fact) and the contract (the request projection
-/// applies the envelope to pure turns too, so the model must know how to read
-/// it) cannot live in a static agent prompt.
+/// Pure agents supply their own role and workflow. Safety, interpreter facts,
+/// and the request envelope come from the same sources as in standard mode.
 fn build_pure_system_prompt(agent: &AgentManifest) -> SystemPromptBuilder {
     let mut b = SystemPromptBuilder::new();
-    // Behavior, not Identity: the authored block is a whole behaviour contract
-    // (identity, honesty, tool evidence, safety, style), and rendering it into
-    // the identity group would leave that group carrying more than identity.
     b.push(ContextKind::Behavior, agent.build_system_prompt());
+    b.push(
+        ContextKind::Behavior,
+        include_str!("system_prompts/safety_redlines.md"),
+    );
     b.push_labeled(
         ContextKind::Behavior,
         "execution_environment",
@@ -1927,45 +1931,18 @@ fn build_skill_turn_guard(
             "request_user_input".to_string(),
         ]));
     }
-    // UUID-shaped references load session inspection and mailbox tools for
-    // top-level turns with a nonempty tool set, avoiding an extra discovery step.
-    // Subagents retain lazy routing; keyword matching below still controls
-    // guidance for vaguer session/history references.
+    // A UUID may refer to history. Keep collaboration tools on demand.
     if crate::ai::driver::runtime_ctx::current_subagent_depth() == 0
         && !pure_mode
         && !builtin_tools.is_empty()
         && session_id_referenced(question)
     {
-        // Only append tools that are not already resident (a skill manifest may
-        // have declared the session group).
-        let known: Box<SkipSet<String>> = builtin_tools
-            .iter()
-            .map(|tool| tool.function.name.clone())
+        let missing: Vec<String> = ["session_list", "session_read", "session_search"]
+            .into_iter()
+            .filter(|name| !builtin_tools.iter().any(|tool| tool.function.name == *name))
+            .map(str::to_owned)
             .collect();
-        let missing: Vec<String> = [
-            "session_list",
-            "session_read",
-            "session_search",
-            "talk_send",
-            "talk_read",
-            "discuss_start",
-            "discuss_collect",
-            "discuss_broadcast",
-            "discuss_end",
-            "discuss_status",
-            "task_start",
-            "task_assign",
-            "task_collect",
-            "task_close",
-            "task_room_status",
-        ]
-        .iter()
-        .filter(|name| !known.contains_str(*name))
-        .map(|s| s.to_string())
-        .collect();
-        if !missing.is_empty() {
-            builtin_tools.extend(crate::ai::tools::get_tool_definitions_by_names(&missing));
-        }
+        builtin_tools.extend(crate::ai::tools::get_tool_definitions_by_names(&missing));
     }
     // Deterministic skill-authoring routing: `save_skill` and the rest of the
     // `skills` group are lazy, while `write_file` is resident and the skills
@@ -2009,17 +1986,15 @@ fn build_skill_turn_guard(
     };
     let mut builder =
         prompt_builder_for_turn(active_agent.as_ref(), skills, &available_tools, &ctx);
-    let (event_wake, quiet_wait, results_delivered, interrupted) =
-        super::runtime_ctx::SCHEDULER_WAKE
-            .try_with(|wake| {
-                (
-                    wake.event_wake,
-                    wake.quiet_wait,
-                    wake.results_delivered,
-                    wake.interrupted.get(),
-                )
-            })
-            .unwrap_or_default();
+    let (quiet_wait, results_delivered, interrupted) = super::runtime_ctx::SCHEDULER_WAKE
+        .try_with(|wake| {
+            (
+                wake.quiet_wait,
+                wake.results_delivered,
+                wake.interrupted.get(),
+            )
+        })
+        .unwrap_or_default();
     let quiet_task_wait_resume = quiet_wait && crate::ai::tools::task_tools::is_agent_team_mode();
     if !pure_mode && super::runtime_ctx::is_resume_turn() && !quiet_task_wait_resume && !interrupted
     {
@@ -2029,22 +2004,6 @@ fn build_skill_turn_guard(
             })
         {
             builder.push_labeled(ContextKind::Behavior, "scheduler_wakeup", guidance);
-        }
-        if event_wake {
-            let tool_collection = ["tool_status", "tool_wait"]
-                .into_iter()
-                .filter(|name| has_tool(&available_tools, name))
-                .map(|name| format!("`{name}`"))
-                .collect::<Vec<_>>();
-            if !tool_collection.is_empty() {
-                builder.push(
-                    ContextKind::Behavior,
-                    format!(
-                        "If the scheduler events came from async tool work, use {} to collect results.",
-                        tool_collection.join(" or "),
-                    ),
-                );
-            }
         }
     }
     // Everything appended below steers a full agent: tool catalogs, project and
@@ -2478,7 +2437,7 @@ mod pure_prompt_tests {
             "You are a general-purpose AI assistant",
             "<honesty>",
             "<tool_evidence>",
-            "<safety>",
+            "<safety_redlines>",
             "<execution_environment>",
             "<current_user_input_contract>",
         ] {
@@ -2507,13 +2466,25 @@ mod pure_prompt_tests {
             "<temporary_files>",
             "<interactive_skill_handoff>",
             "<intellectual_honesty>",
-            "<safety_redlines>",
+            "<safety>",
             "<trust_boundary>",
         ] {
             assert!(
                 !prompt.contains(dropped),
                 "pure mode must drop {dropped}:\n{prompt}"
             );
+        }
+    }
+
+    #[test]
+    fn standard_and_authored_pure_profiles_share_one_safety_policy() {
+        let agents = crate::ai::agents::load_all_agents();
+        let safety = include_str!("system_prompts/safety_redlines.md").trim();
+        for name in [None, Some("build"), Some("pure"), Some("commit")] {
+            let agent = name.map(|name| agents.iter().find(|agent| agent.name == name).unwrap());
+            let prompt = render_turn(agent, &[], &tools(FULL_TOOL_SET), &PromptContext::default());
+            assert_eq!(prompt.matches(safety).count(), 1, "{name:?}");
+            assert!(!prompt.contains("<safety>"), "{name:?}");
         }
     }
 
@@ -2714,7 +2685,7 @@ mod pure_prompt_tests {
     #[test]
     fn default_profile_prompt_bytes_are_unchanged() {
         // Update this golden value only for deliberate prompt changes.
-        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 2_160_585_609_056_352_450;
+        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 11_184_500_890_830_226_074;
         let prompt = render_turn(None, &[], &tools(FULL_TOOL_SET), &PromptContext::default());
         assert_eq!(
             stable_hash(without_environment_block(&prompt).as_bytes()),

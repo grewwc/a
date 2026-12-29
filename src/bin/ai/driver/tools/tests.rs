@@ -1780,6 +1780,91 @@ fn execute_command_session_control_is_split_into_command_session() {
 }
 
 #[test]
+fn schema_gate_validates_conditional_inputs_and_bridge_placeholders() {
+    let mcp = McpClient::new();
+    let check = |name, args: serde_json::Value, valid| {
+        let call = tool_call_with_args(name, &args.to_string());
+        let result = super::prepare_tool_call(&mcp, &call, None);
+        assert_eq!(result.is_ok(), valid, "{name} {args}: {:?}", result.err());
+    };
+    for (args, valid) in [
+        (json!({}), false),
+        (json!({"patch": "  "}), false),
+        (json!({"patch": "patch text", "patch_file": "p"}), false),
+        (json!({"patch": "patch text"}), true),
+        (json!({"patch": "patch text", "patch_file": ""}), true),
+        (json!({"patch": "patch text", "patch_file": null}), true),
+        (json!({"patch": "  ", "patch_file": "p"}), true),
+        (json!({"patch": null, "patch_file": "p"}), true),
+    ] {
+        check("apply_patch", args, valid);
+    }
+    for (action, stdin, valid) in [
+        ("write", json!(null), false),
+        ("write", json!(""), false),
+        ("write", json!(" "), true),
+        ("poll", json!(""), true),
+        ("poll", json!(" "), false),
+        ("close", json!(null), true),
+        ("close", json!("x"), false),
+    ] {
+        check(
+            "command_session",
+            json!({"action": action, "session_id": "cmd-1", "write_stdin": stdin}),
+            valid,
+        );
+    }
+    check(
+        "command_session",
+        json!({"action": "poll", "session_id": "  "}),
+        false,
+    );
+    check("enable_tools", json!({"operation": "list"}), true);
+    check("enable_tools", json!({"operation": "enable"}), false);
+    check(
+        "enable_tools",
+        json!({"operation": "enable", "tools": []}),
+        false,
+    );
+    check(
+        "enable_tools",
+        json!({"operation": "enable", "tools": ["talk_send"]}),
+        true,
+    );
+    check("plan", json!({"steps": []}), false);
+    check(
+        "plan",
+        json!({"steps": [{"action": "Inspect input"}]}),
+        true,
+    );
+    let single = json!({"step": 1, "status": "done"});
+    check("plan_update", single.clone(), true);
+    check("plan_update", json!({"updates": [single.clone()]}), true);
+    check(
+        "plan_update",
+        json!({"updates": [single], "note": "mixed"}),
+        false,
+    );
+    check("plan_update", json!({"step": 1}), false);
+    for (name, goal, members, count) in [
+        ("discuss_start", "topic", "members", "member_count"),
+        ("task_start", "goal", "workers", "worker_count"),
+    ] {
+        check(name, json!({goal: "work"}), false);
+        check(name, json!({goal: "work", members: []}), false);
+        check(name, json!({goal: "work", members: [" "]}), false);
+        check(name, json!({goal: "work", members: ["peer"]}), true);
+        check(name, json!({goal: "work", count: 1}), true);
+        check(
+            name,
+            json!({goal: "work", members: ["peer"], count: 1}),
+            false,
+        );
+        check(name, json!({goal: "work", members: [], count: 1}), true);
+    }
+}
+
+#[test]
 fn schema_gate_rejects_negative_read_window_before_dispatch() {
     let mcp = McpClient::new();
     // Negative integers pass `type: integer`, but the service reads them via

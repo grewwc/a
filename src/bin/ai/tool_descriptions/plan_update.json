@@ -34,13 +34,12 @@
         "items": { "$ref": "#/$defs/update" }
       }
     },
-    "oneOf": [
-      { "required": ["step", "status"], "not": { "required": ["updates"] } },
-      { "required": ["updates"], "not": { "anyOf": [
-        { "required": ["step"] }, { "required": ["status"] },
-        { "required": ["note"] }, { "required": ["verification"] }
-      ] } }
-    ],
+    "if": {"required": ["updates"]},
+    "then": {"not": {"anyOf": [
+      {"required": ["step"]}, {"required": ["status"]},
+      {"required": ["note"]}, {"required": ["verification"]}
+    ]}},
+    "else": {"required": ["step", "status"]},
     "$defs": {
       "verification": {
         "type": "object",

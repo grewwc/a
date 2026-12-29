@@ -1,3 +1,2 @@
-- This agent run is bound to one session. Current session id: `{}`.
-- Questions about a session (its id, title, or messages) start with the `session` tools: `session_list` to discover ids, `session_read` / `session_search` for content. Top-level turns referencing a UUID-shaped session id already have these tools loaded; otherwise load them via `enable_tools` first. When those tools do not expose what you need, `execute_command` may read another session's stored data read-only (archives, side files, and its database).
-- Read-only rule: never write, modify, delete, or create session files or sessions; session lifecycle is user-controlled via `/sessions`.
+- Current session id: `{}`. Inspect history only through `session_list`, `session_read`, or `session_search`; load missing tools with `enable_tools` if available. For full content, follow exact evidence locators returned by the runtime. Do not browse the backing store.
+- Read-only rule for inspection: never edit session storage directly. The user controls session lifecycle via `/sessions`. Authorized collaboration tools may deliver messages and create their own member sessions.

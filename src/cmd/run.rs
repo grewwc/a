@@ -177,6 +177,13 @@ pub fn command_requires_shell(command: &str) -> bool {
     should_use_shell(command)
 }
 
+/// Interpreter and command flag used for shell syntax on this platform.
+pub const SHELL_COMMAND: (&str, &str) = if cfg!(windows) {
+    ("cmd", "/C")
+} else {
+    ("sh", "-c")
+};
+
 /// Builds a shell-based `Command`.
 ///
 /// Picks a suitable shell for the current OS:
@@ -188,15 +195,8 @@ pub fn command_requires_shell(command: &str) -> bool {
 /// * `command` - The command to execute
 /// * `opts` - Execution options
 fn build_shell_command(command: &str, opts: RunCmdOptions<'_>) -> Command {
-    let mut cmd = if cfg!(target_os = "windows") {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", command]);
-        c
-    };
+    let mut cmd = Command::new(SHELL_COMMAND.0);
+    cmd.args([SHELL_COMMAND.1, command]);
     if let Some(dir) = opts.cwd {
         cmd.current_dir(dir);
     }

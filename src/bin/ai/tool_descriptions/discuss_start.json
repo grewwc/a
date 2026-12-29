@@ -1,17 +1,17 @@
 {
   "name": "discuss_start",
-  "description": "Open a multi-session discussion room as host: send the round-1 brief to each member session's talk inbox and report who is live vs inactive. Returns the room name for discuss_collect/broadcast/end and discuss_status. Pass exactly one of members (existing session ids) or member_count (auto-spawned sessions owned by this room); counts are integers.",
+  "description": "Send the opening brief to existing members or start new member sessions. Returns the room name and who is live or inactive. Pass either nonempty members or member_count.",
   "parameters": {
     "type": "object",
     "properties": {
       "topic": {
         "type": "string",
+        "pattern": "\\S",
         "description": "The question to argue (e.g. 'tabs vs spaces')."
       },
       "members": {
         "type": "array",
-        "items": { "type": "string" },
-        "minItems": 1,
+        "items": { "type": "string", "pattern": "\\S" },
         "maxItems": 8,
         "description": "1-8 existing member session ids from session_list; must exist and cannot include the host. Either this or member_count."
       },
@@ -43,7 +43,10 @@
     },
     "required": [
       "topic"
-    ]
+    ],
+    "if": {"required": ["member_count"]},
+    "then": {"properties": {"members": {"maxItems": 0}}},
+    "else": {"required": ["members"], "properties": {"members": {"minItems": 1}}}
   },
   "groups": [
     "builtin",
