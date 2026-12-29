@@ -1,20 +1,26 @@
 {
-  "key": "subq-savant-1.4-free",
-  "aliases": ["hy4-flash-free", "hy4-flash-free-opencode"],
-  "name": "subq-savant-1.4-free",
+  "key": "beam-contributor",
+  "aliases": [
+    "beam",
+    "hy4-flash-free",
+    "hy4-flash-free-opencode",
+    "subq-savant-1.4-free",
+    "subq-savant-1.4-free-opencode"
+  ],
+  "name": "beam-contributor",
   "adapter": "opencode",
-  "request_protocol": "responses",
-  "quality_tier": "standard",
-  "is_vl": true,
+  "quality_tier": "basic",
+  "is_vl": false,
   "search_enabled": false,
   "tools_default_enabled": true,
   "enable_thinking": true,
   "default_reasoning_effort": "max",
-  "supported_reasoning_efforts": ["low", "high", "max"],
-  "reasoning_encrypted_replay": true,
+  "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+  "reasoning_effort_wire": "top_level",
+  "reasoning_content_replay": true,
   "subagent_priority": 80,
-  "context_window_tokens": 4194304,
-  "max_output_tokens": 1048576,
-  "endpoint": "https://opencode.ai/inference/go/openai/v1/responses",
-  "_comment": "OpenCode Go model (https://opencode.ai/docs/console/go): SubQ Savant 1.4 Free (id subq-savant-1.4-free), free for a limited time. No training on prompts/completions, but requests are retained and may be reviewed to detect misuse (Not ZDR). Per models.dev: 4M-token context, 4M output limit, reasoning effort low/high/max, tool calling, image/PDF input. The response cap is declared as 1M; the registry permits a cap up to the context window. SubQ's native API is Responses; keep this entry on /v1/responses so replayed tool-call items are not routed through the gateway's Chat Completions translation."
+  "context_window_tokens": 1048576,
+  "max_output_tokens": 131072,
+  "endpoint": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+  "_comment": "OpenCode Go model (https://opencode.ai/v2/docs/console/go): Beam Contributor (id beam-contributor, canonical reflection/beam-1.0-501b-a23b), free under contributor terms: Reflection may use prompts and outputs to improve its models. Per models.dev: 1M-token context, 128K output limit, reasoning effort low/medium/high/xhigh/max, tool calling, interleaved reasoning_content, text-only input (not VL)."
 }
