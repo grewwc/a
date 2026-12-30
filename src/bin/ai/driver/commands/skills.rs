@@ -450,8 +450,14 @@ fn resolve_implicit_selection<'m>(
 /// Resolve only task-bearing skill shorthand for the proxy, without changing
 /// native pending selections or session defaults.
 pub(in crate::ai::driver) fn proxy_task_skills(input: &str) -> Option<Vec<SkillManifest>> {
+    proxy_task(input).map(|(skills, _)| skills)
+}
+
+/// Keep the native shorthand's question alongside its selected skills so
+/// proxy routing and title generation agree on whether the input is a task.
+pub(in crate::ai::driver) fn proxy_task(input: &str) -> Option<(Vec<SkillManifest>, String)> {
     let tokens = proxy_skill_task_tokens(input)?;
-    resolve_proxy_task_skills(&tokens, &crate::ai::skills::load_all_skills())
+    resolve_proxy_task(&tokens, &crate::ai::skills::load_all_skills())
 }
 
 fn proxy_skill_task_tokens(input: &str) -> Option<Vec<&str>> {
@@ -484,20 +490,22 @@ fn proxy_skill_task_tokens(input: &str) -> Option<Vec<&str>> {
     Some(std::iter::once(action).chain(words).collect())
 }
 
-fn resolve_proxy_task_skills(
+fn resolve_proxy_task(
     tokens: &[&str],
     manifests: &[SkillManifest],
-) -> Option<Vec<SkillManifest>> {
+) -> Option<(Vec<SkillManifest>, String)> {
     let (names, question) = resolve_implicit_selection(tokens, manifests);
-    if names.is_empty() || question.is_none() {
+    let question = question?;
+    if names.is_empty() || question.trim().is_empty() {
         return None;
     }
-    Some(
+    Some((
         names
             .iter()
             .filter_map(|name| manifests.iter().find(|skill| &skill.name == name).cloned())
             .collect(),
-    )
+        question,
+    ))
 }
 
 /// Parse one input line as an embedded `/skills` selection for combined
@@ -556,7 +564,7 @@ pub(crate) fn parse_embedded_skills_line(line: &str) -> Option<Vec<String>> {
 mod tests {
     use super::{
         SkillManifest, SkillPinChanges, current_skill_lines, pin_skill_names,
-        proxy_skill_task_tokens, resolve_implicit_selection, resolve_proxy_task_skills,
+        proxy_skill_task_tokens, resolve_implicit_selection, resolve_proxy_task,
         split_pin_trailing_question, try_handle_skills_command, unpin_skill_names,
     };
     use crate::ai::types::{ForcedSkillSource, PendingSkillContinuation, SkillBiasMemory};
@@ -600,14 +608,17 @@ mod tests {
 
     #[test]
     fn proxy_skills_task_selection_preserves_order_and_aliases() {
-        for input in [
-            "/skills bytedcli CODE-REVIEW bytedcli  review\n  this MR",
-            " :skills bytedcli code-review\n检查改动 ",
-            "/skill bytedcli code-review检查改动",
-            ":skill bytedcli code-review review",
+        for (input, expected_question) in [
+            (
+                "/skills bytedcli CODE-REVIEW bytedcli  review\n  this MR",
+                "review this MR",
+            ),
+            (" :skills bytedcli code-review\n检查改动 ", "检查改动"),
+            ("/skill bytedcli code-review检查改动", "检查改动"),
+            (":skill bytedcli code-review review", "review"),
         ] {
             let tokens = proxy_skill_task_tokens(input).unwrap();
-            let selected = resolve_proxy_task_skills(&tokens, &manifests()).unwrap();
+            let (selected, question) = resolve_proxy_task(&tokens, &manifests()).unwrap();
             assert_eq!(
                 selected
                     .iter()
@@ -616,6 +627,7 @@ mod tests {
                 ["bytedcli", "code-review"],
                 "{input}",
             );
+            assert_eq!(question, expected_question, "{input}");
         }
     }
 
@@ -647,7 +659,7 @@ mod tests {
         ] {
             let tokens = proxy_skill_task_tokens(input).unwrap();
             assert!(
-                resolve_proxy_task_skills(&tokens, &manifests()).is_none(),
+                resolve_proxy_task(&tokens, &manifests()).is_none(),
                 "{input}"
             );
         }

@@ -60,10 +60,20 @@ pub(in crate::ai) fn is_command(input: &str) -> bool {
 }
 
 pub(in crate::ai) fn should_relay(input: &str) -> bool {
-    !input.trim().is_empty()
-        && !is_command(input)
-        && (!commands::is_proxy_local_command(input)
-            || commands::skills::proxy_task_skills(input).is_some())
+    classify_relay(input).0
+}
+
+/// Return the relay decision and, for skill shorthand tasks, the question
+/// that can seed a title without treating the original command as prose.
+pub(in crate::ai) fn classify_relay(input: &str) -> (bool, Option<String>) {
+    if input.trim().is_empty() || is_command(input) {
+        return (false, None);
+    }
+    if !commands::is_proxy_local_command(input) {
+        return (true, None);
+    }
+    commands::skills::proxy_task(input)
+        .map_or((false, None), |(_, question)| (true, Some(question)))
 }
 
 fn notice(message: &str) {

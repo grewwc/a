@@ -182,16 +182,20 @@ fn prepare_child_input(
 ) -> Result<(String, SessionTitleSeed), String> {
     // Resolve once in the session cwd so image capture and skill prefixes use
     // the same route, without changing the daemon's process-wide directory.
-    let relay = context.proxy_active
-        && super::driver::runtime_ctx::SUBAGENT_CWD.sync_scope(context.cwd.clone(), || {
-            super::driver::proxy::should_relay(&prompt)
-        });
+    let (relay, skill_question) = if context.proxy_active {
+        super::driver::runtime_ctx::SUBAGENT_CWD.sync_scope(context.cwd.clone(), || {
+            super::driver::proxy::classify_relay(&prompt)
+        })
+    } else {
+        (false, None)
+    };
     prepare_child_images(assets_dir, images, overrides, relay)?;
     Ok(prepare_child_prompt(
         prompt,
         overrides,
         context.proxy_active,
         relay,
+        skill_question.as_deref(),
         title_seed,
     ))
 }
@@ -202,6 +206,7 @@ fn prepare_child_prompt(
     overrides: &mut TurnOverrides,
     proxy_active: bool,
     relay: bool,
+    skill_question: Option<&str>,
     title_seed: SessionTitleSeed,
 ) -> (String, SessionTitleSeed) {
     use super::{
@@ -216,14 +221,15 @@ fn prepare_child_prompt(
     if proxy::is_command(&prompt) {
         return (prompt, SessionTitleSeed::Disabled);
     }
-    let title_seed = if proxy_active && is_command_only_user_text(&prompt) {
-        SessionTitleSeed::Disabled
-    } else {
-        title_seed
-    };
+    let title_seed =
+        if proxy_active && skill_question.is_none() && is_command_only_user_text(&prompt) {
+            SessionTitleSeed::Disabled
+        } else {
+            title_seed
+        };
     if relay {
         let question = match &title_seed {
-            SessionTitleSeed::Legacy(_) => prompt.as_str(),
+            SessionTitleSeed::Legacy(_) => skill_question.unwrap_or(prompt.as_str()),
             SessionTitleSeed::Explicit(question) => question,
             SessionTitleSeed::Disabled => return (prompt, SessionTitleSeed::Disabled),
         };

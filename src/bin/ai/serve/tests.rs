@@ -9021,7 +9021,7 @@ fn proxy_skills_serve_tasks_preserve_argv_without_native_prefix() {
                 warnings: Vec::new(),
                 proxy_active: active,
             };
-            let (prepared, _) = super::prepare_child_input(
+            let (prepared, seed) = super::prepare_child_input(
                 prompt.to_owned(),
                 Vec::new(),
                 &mut overrides,
@@ -9032,6 +9032,12 @@ fn proxy_skills_serve_tasks_preserve_argv_without_native_prefix() {
             .unwrap();
             let native = !(active && task);
             assert_eq!(overrides.native_skill_prefix, native, "{active}: {prompt}");
+            let expected_seed = if active && !task {
+                SessionTitleSeed::Disabled
+            } else {
+                SessionTitleSeed::Explicit("Review".into())
+            };
+            assert_eq!(seed, expected_seed, "{active}: {prompt}");
             let expected = if native {
                 format!("@skills:code {prompt}")
             } else {
@@ -9046,6 +9052,73 @@ fn proxy_skills_serve_tasks_preserve_argv_without_native_prefix() {
                     name == background::SERVE_NATIVE_SKILL_PREFIX_ENV && value.is_some()
                 }),
                 native
+            );
+        }
+    }
+}
+
+#[test]
+fn proxy_skills_titles_use_task_body_and_preserve_explicit_policy() {
+    let _env = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let context = super::write_roots::TurnWriteContext {
+        cwd: std::env::current_dir().unwrap(),
+        warnings: Vec::new(),
+        proxy_active: true,
+    };
+    for (prompt, question) in [
+        ("/skills code\n仔细 review 这个 MR", "仔细 review 这个 MR"),
+        (
+            ":skills code generate_svg code  review\nthis MR",
+            "review this MR",
+        ),
+        ("/skill code检查这个MR", "检查这个MR"),
+        (
+            ":skill code [[image:shot.png]]\n检查[[image:other.png]]这个MR",
+            "检查 这个MR",
+        ),
+        ("/skills code [[image:shot.png]]", ""),
+    ] {
+        for (submitted, expected) in [
+            (None, SessionTitleSeed::from_optional(Some(question), None)),
+            (
+                Some("Explicit review topic"),
+                SessionTitleSeed::Explicit("Explicit review topic".into()),
+            ),
+            (Some(""), SessionTitleSeed::Disabled),
+        ] {
+            let request: TurnReq = serde_json::from_value(serde_json::json!({
+                "prompt": prompt,
+                "title_seed": submitted,
+            }))
+            .unwrap();
+            let mut overrides = TurnOverrides {
+                skills: vec!["generate_svg".into()],
+                ..Default::default()
+            };
+            let (prepared, seed) = super::prepare_child_input(
+                prompt.to_owned(),
+                Vec::new(),
+                &mut overrides,
+                &context,
+                &std::env::temp_dir(),
+                super::turn_title_seed(&request),
+            )
+            .unwrap();
+            assert_eq!(prepared, prompt);
+            assert!(!overrides.native_skill_prefix);
+            assert_eq!(seed, expected, "{submitted:?}: {prompt}");
+
+            let mut child = std::process::Command::new("a");
+            super::apply_title_seed_env(&mut child, "proxy-skills-title", &seed);
+            assert_eq!(
+                child.get_envs().find_map(|(key, value)| {
+                    (key == crate::ai::driver::turn_runtime::SERVE_TITLE_SEED_ENV)
+                        .then_some(value)
+                        .flatten()
+                }),
+                expected.child_env_value().map(std::ffi::OsStr::new),
             );
         }
     }
@@ -9123,7 +9196,7 @@ fn proxy_skills_serve_project_cwd_controls_prompt_and_uploaded_images() {
                     upload("second.png", b"second image"),
                 ])
                 .unwrap();
-                let (prepared, _) = super::prepare_child_input(
+                let (prepared, seed) = super::prepare_child_input(
                     prompt.clone(),
                     images,
                     &mut overrides,
@@ -9138,6 +9211,12 @@ fn proxy_skills_serve_project_cwd_controls_prompt_and_uploaded_images() {
                     "{container}: {prompt}"
                 );
                 assert_eq!(overrides.skills, ["code"]);
+                let expected_seed = if active && !relay {
+                    SessionTitleSeed::Disabled
+                } else {
+                    SessionTitleSeed::Explicit("Review".into())
+                };
+                assert_eq!(seed, expected_seed, "{container}: {prompt}");
                 let expected = if relay {
                     prompt
                 } else {
