@@ -800,11 +800,7 @@ fn same_turn_steers_follow_live_previews_preserve_order_and_settle_usage_once() 
         );
         let steers = fixture.wire("turn/steer");
         assert_eq!(steers.len(), 3);
-        for (index, (sent, text)) in steers
-            .iter()
-            .zip([NOTE, NOTE, "Image note "])
-            .enumerate()
-        {
+        for (index, (sent, text)) in steers.iter().zip([NOTE, NOTE, "Image note "]).enumerate() {
             assert_eq!(sent["params"]["expectedTurnId"], "active-turn");
             assert_eq!(sent["params"]["input"][0]["text"], text);
             if backend == BackendId::CODEX {
@@ -1094,7 +1090,11 @@ fn proxy_codex_missing_thread_releases_pending_delivery_and_retries_on_next_subm
         proxy_side_note_message_id(&history, &delivery_id, "user").unwrap(),
         None
     );
-    assert!(frames.iter().all(|(kind, _)| *kind != ServeLiveKind::ProxySideNote));
+    assert!(
+        frames
+            .iter()
+            .all(|(kind, _)| *kind != ServeLiveKind::ProxySideNote)
+    );
 
     let mut reopened = fixture.app();
     let (result, frames) = run(submit_in_mode(&mut reopened, "Continue", true, &[]));
@@ -1134,7 +1134,10 @@ fn proxy_codex_missing_thread_releases_pending_delivery_and_retries_on_next_subm
         Some(rows[6].message_id)
     );
     assert_eq!(
-        frames.iter().filter(|(kind, _)| *kind == ServeLiveKind::ProxySideNote).count(),
+        frames
+            .iter()
+            .filter(|(kind, _)| *kind == ServeLiveKind::ProxySideNote)
+            .count(),
         1
     );
     assert!(list_pending_web_side_notes(&history).unwrap().is_empty());
@@ -1333,6 +1336,117 @@ fn proxy_unwritten_follow_up_is_released_after_complete_codex_history() {
         let notes = list_pending_web_side_notes(history).unwrap();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].delivery_id.as_deref(), Some(delivery.as_str()));
+    }
+}
+
+#[test]
+fn proxy_skills_context_keeps_full_bodies_resources_and_explicit_orchestration() {
+    let skills: Vec<crate::ai::skills::SkillManifest> = serde_json::from_value(json!([
+        {
+            "name": "review", "description": "Review the entire change.",
+            "system_prompt": "Check invariants.",
+            "prompt": "Read ${CLAUDE_SKILL_DIR}/guide.md.\n  Keep this indentation."
+        },
+        {"name": "agent-team", "prompt": "Use your backend's delegation facilities."}
+    ]))
+    .unwrap();
+    let mut skills = skills;
+    skills[0].resource_path = Some("/skills/review".to_owned());
+    let context = proxy_skill_context(&skills);
+    assert!(context.contains("Review the entire change."));
+    assert!(
+        context.contains(
+            "Check invariants.\n\nRead /skills/review/guide.md.\n  Keep this indentation."
+        )
+    );
+    assert!(context.contains("Use your backend's delegation facilities."));
+    assert!(
+        context.find("## Skill: review").unwrap() < context.find("## Skill: agent-team").unwrap()
+    );
+    assert_eq!(context.matches("## Skill:").count(), 2);
+}
+
+#[test]
+fn proxy_skills_tasks_reach_both_backends_with_original_text_images_and_history() {
+    for backend in BACKENDS {
+        for serve_child in [false, true] {
+            let fixture = Fixture::new(backend, "serve-inline-images");
+            let mut app = fixture_app(&fixture.root, backend, serve_child);
+            let image = fixture.root.join("review.png");
+            fs::write(&image, b"review image").unwrap();
+            let marker = format!("[[image:{}]]", image.display());
+            let raw = format!(
+                "  /skills  generate_svg code  检查这个MR\n```rust\n  let x = 1;\n```\n{marker}\n  保留完整指令\t "
+            );
+            let prompt = if serve_child {
+                app.cli.args = vec![raw.clone()];
+                assert!(may_handle_serve_prompt(&app).unwrap());
+                let prompt = take_pending_serve_prompt(&mut app).unwrap().unwrap();
+                assert!(app.cli.args.is_empty());
+                prompt
+            } else {
+                let input::Submission::Proxy(prompt) =
+                    input::prepare_submission(&mut app, raw.clone(), true).unwrap()
+                else {
+                    panic!("expected a proxy skill task");
+                };
+                prompt
+            };
+            assert_eq!(prompt, raw);
+            assert!(app.forced_skills.is_empty());
+            assert!(app.forced_question.is_none());
+            let (result, frames) = run(runtime_ctx::SUBAGENT_CWD.scope(
+                fixture.root.clone(),
+                submit_in_mode(&mut app, &prompt, serve_child, &[]),
+            ));
+            result.unwrap();
+            assert!(
+                !frames
+                    .iter()
+                    .any(|(kind, _)| *kind == ServeLiveKind::RequestError),
+                "{frames:?}"
+            );
+            let starts = fixture.wire("turn/start");
+            assert_eq!(starts.len(), 1);
+            let inputs = starts[0]["params"]["input"].as_array().unwrap();
+            let text = inputs[0]["text"].as_str().unwrap();
+            assert!(text.ends_with(&raw.replace(&marker, "")));
+            let skills = commands::skills::proxy_task_skills(&raw).unwrap();
+            assert_eq!(
+                skills
+                    .iter()
+                    .map(|skill| skill.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["generate_svg", "code"]
+            );
+            for skill in &skills {
+                assert!(text.contains(&format!("## Skill: {}\n", skill.name)));
+                assert!(text.contains(&skill.build_system_prompt()));
+            }
+            assert_eq!(inputs.len(), 2);
+            assert_eq!(inputs[1]["type"], "localImage");
+            assert_eq!(inputs[1]["path"], image.to_str().unwrap());
+            if serve_child {
+                assert_eq!(fixture.rows(&app)[0].message.content, raw);
+            } else {
+                assert!(fixture.rows(&app).is_empty());
+            }
+            let (result, frames) = run(runtime_ctx::SUBAGENT_CWD.scope(
+                fixture.root.clone(),
+                submit_in_mode(&mut app, "Continue without skills", serve_child, &[]),
+            ));
+            result.unwrap();
+            assert!(
+                !frames
+                    .iter()
+                    .any(|(kind, _)| *kind == ServeLiveKind::RequestError),
+                "{frames:?}"
+            );
+            assert_eq!(
+                fixture.wire("turn/start")[1]["params"]["input"][0]["text"],
+                "Continue without skills"
+            );
+        }
     }
 }
 
@@ -1802,7 +1916,12 @@ fn proxy_codex_disconnect_preserves_the_preceding_reply_delta() {
             .collect();
         assert_eq!(
             contents,
-            [INITIAL, "Preview 🧭\n\nBefore admission", NOTE, "After steer 🚀"],
+            [
+                INITIAL,
+                "Preview 🧭\n\nBefore admission",
+                NOTE,
+                "After steer 🚀"
+            ],
             "{scenario}"
         );
         assert_eq!(rows[1].proxy_input_message_id, Some(rows[0].message_id));
@@ -1839,10 +1958,16 @@ fn proxy_codex_summary_with_note_does_not_assign_the_buffered_suffix() {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].delivery_id.as_deref(), Some(id.as_str()));
         assert_eq!(
-            read_proxy_delivery_attempt(history).unwrap().unwrap().delivery_id,
+            read_proxy_delivery_attempt(history)
+                .unwrap()
+                .unwrap()
+                .delivery_id,
             id
         );
-        assert_eq!(proxy_side_note_message_id(history, &id, "user").unwrap(), None);
+        assert_eq!(
+            proxy_side_note_message_id(history, &id, "user").unwrap(),
+            None
+        );
         assert!(frames.iter().any(|(kind, text)| {
             *kind == ServeLiveKind::RequestError && text.contains("awaiting delivery confirmation")
         }));
@@ -2181,7 +2306,10 @@ fn proxy_traecli_missing_thread_keeps_the_note_pending_until_manual_resolution()
             replacement
         );
         assert_eq!(fixture.wire("turn/steer"), original_steer);
-        assert_eq!(read_proxy_delivery_attempt(&history).unwrap(), Some(attempt));
+        assert_eq!(
+            read_proxy_delivery_attempt(&history).unwrap(),
+            Some(attempt)
+        );
         let notes = list_pending_web_side_notes(&history).unwrap();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].delivery_id.as_deref(), Some(delivery.as_str()));
@@ -2212,7 +2340,9 @@ fn proxy_traecli_missing_thread_keeps_the_note_pending_until_manual_resolution()
         let resolved = usize::from(resolution == ProxySideNoteResolution::Delivered);
         assert_eq!(rows[3 + resolved].message.content, "Resumed reply");
         assert_eq!(
-            rows.iter().filter(|row| row.message.content == NOTE).count(),
+            rows.iter()
+                .filter(|row| row.message.content == NOTE)
+                .count(),
             resolved
         );
         let next_id = proxy_side_note_message_id(&history, &next, "user")

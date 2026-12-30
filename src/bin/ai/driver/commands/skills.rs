@@ -447,6 +447,59 @@ fn resolve_implicit_selection<'m>(
     (names, rest)
 }
 
+/// Resolve only task-bearing skill shorthand for the proxy, without changing
+/// native pending selections or session defaults.
+pub(in crate::ai::driver) fn proxy_task_skills(input: &str) -> Option<Vec<SkillManifest>> {
+    let tokens = proxy_skill_task_tokens(input)?;
+    resolve_proxy_task_skills(&tokens, &crate::ai::skills::load_all_skills())
+}
+
+fn proxy_skill_task_tokens(input: &str) -> Option<Vec<&str>> {
+    let input = input
+        .trim()
+        .strip_prefix('/')
+        .or_else(|| input.trim().strip_prefix(':'))?;
+    let mut words = input.split_whitespace();
+    if !matches!(words.next()?, "skills" | "skill") {
+        return None;
+    }
+    let action = words.next()?;
+    if matches!(
+        action,
+        "list"
+            | "ls"
+            | "current"
+            | "cur"
+            | "help"
+            | "h"
+            | "--help"
+            | "pin"
+            | "unpin"
+            | "use"
+            | "select"
+            | "switch"
+    ) {
+        return None;
+    }
+    Some(std::iter::once(action).chain(words).collect())
+}
+
+fn resolve_proxy_task_skills(
+    tokens: &[&str],
+    manifests: &[SkillManifest],
+) -> Option<Vec<SkillManifest>> {
+    let (names, question) = resolve_implicit_selection(tokens, manifests);
+    if names.is_empty() || question.is_none() {
+        return None;
+    }
+    Some(
+        names
+            .iter()
+            .filter_map(|name| manifests.iter().find(|skill| &skill.name == name).cloned())
+            .collect(),
+    )
+}
+
 /// Parse one input line as an embedded `/skills` selection for combined
 /// multi-line sends (`/task <goal>` plus a `/skills <name>...` line, in
 /// either order).
@@ -503,8 +556,8 @@ pub(crate) fn parse_embedded_skills_line(line: &str) -> Option<Vec<String>> {
 mod tests {
     use super::{
         SkillManifest, SkillPinChanges, current_skill_lines, pin_skill_names,
-        resolve_implicit_selection, split_pin_trailing_question, try_handle_skills_command,
-        unpin_skill_names,
+        proxy_skill_task_tokens, resolve_implicit_selection, resolve_proxy_task_skills,
+        split_pin_trailing_question, try_handle_skills_command, unpin_skill_names,
     };
     use crate::ai::types::{ForcedSkillSource, PendingSkillContinuation, SkillBiasMemory};
     use std::sync::Arc;
@@ -543,6 +596,61 @@ mod tests {
     fn resolve(input: &str) -> (Vec<String>, Option<String>) {
         let tokens: Vec<&str> = input.split_whitespace().collect();
         resolve_implicit_selection(&tokens, &manifests())
+    }
+
+    #[test]
+    fn proxy_skills_task_selection_preserves_order_and_aliases() {
+        for input in [
+            "/skills bytedcli CODE-REVIEW bytedcli  review\n  this MR",
+            " :skills bytedcli code-review\n检查改动 ",
+            "/skill bytedcli code-review检查改动",
+            ":skill bytedcli code-review review",
+        ] {
+            let tokens = proxy_skill_task_tokens(input).unwrap();
+            let selected = resolve_proxy_task_skills(&tokens, &manifests()).unwrap();
+            assert_eq!(
+                selected
+                    .iter()
+                    .map(|skill| skill.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["bytedcli", "code-review"],
+                "{input}",
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_skills_management_and_selection_only_remain_local() {
+        for input in [
+            "/skills",
+            "/skills list",
+            "/skills ls",
+            "/skills current",
+            "/skills cur",
+            "/skills help",
+            "/skills h",
+            "/skills --help",
+            "/skills pin code-review\nreview this MR",
+            "/skills unpin code-review",
+            "/skills use code-review",
+            "/skills select code-review",
+            "/skills switch code-review",
+            "review /skills code-review",
+            "@reply:last /skills code-review review",
+        ] {
+            assert!(proxy_skill_task_tokens(input).is_none(), "{input}");
+        }
+        for input in [
+            "/skills code-review",
+            ":skill bytedcli code-review",
+            "/skills missing review",
+        ] {
+            let tokens = proxy_skill_task_tokens(input).unwrap();
+            assert!(
+                resolve_proxy_task_skills(&tokens, &manifests()).is_none(),
+                "{input}"
+            );
+        }
     }
 
     #[test]

@@ -801,6 +801,73 @@ async fn scripted_turn_executes_tool_round_and_keeps_request_prefix() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_round_checkpoint_allows_missing_evidence_then_accepts_final_answer() {
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let inputs = TempDirGuard::new("ai-checkpoint-evidence");
+    let config = inputs.path().join("config");
+    let limits = inputs.path().join("limits");
+    std::fs::write(&config, "include limits").unwrap();
+    std::fs::write(&limits, "worker_limit=7").unwrap();
+
+    let answer = "The worker limit is 7.";
+    let mut fixture = TurnFixture::new(vec![
+        ScriptedTurn::tool_call("config", "read_file", json!({"file_path": config})),
+        ScriptedTurn::tool_call("limits", "read_file", json!({"file_path": limits})),
+        ScriptedTurn::final_text(answer),
+    ]);
+    // A three-round budget places advisory checkpoints after each read.
+    let manifest = json!({
+        "name": "build",
+        "description": "Read configuration",
+        "tools": ["read_file"],
+        "max_steps": 3
+    });
+    fixture.app.current_agent_manifest = Some(serde_json::from_value(manifest).unwrap());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        fixture.run("What is the worker limit?"),
+    )
+    .await
+    .expect("turn timed out")
+    .expect("turn failed");
+    assert_eq!(outcome, TurnOutcome::Continue);
+
+    let requests = fixture.server.requests();
+    assert_eq!(requests.len(), 3);
+    for (request, (level, evidence)) in requests[1..]
+        .iter()
+        .zip([("review", "include limits"), ("restrict", "worker_limit=7")])
+    {
+        let marker = format!("[tool-round-checkpoint] level={level} phase=read-only");
+        let messages = request_messages(request);
+        assert!(
+            messages
+                .iter()
+                .any(|message| text_content(message).contains(&marker)),
+            "{marker}"
+        );
+        let result = messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "tool")
+            .expect("read result on the wire");
+        assert!(text_content(result).contains(evidence), "{level}: {result}");
+        assert!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "read_file")
+        );
+    }
+    assert!(fixture.history().iter().any(|(message, _)| {
+        message.role == "assistant" && message.content.as_str() == Some(answer)
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loop_detector_note_reaches_next_request_without_extra_gate_reopen() {
     let _guard = crate::ai::test_support::ENV_LOCK
         .lock()

@@ -11,10 +11,8 @@ pub(super) fn inject_task_anchor_note(
     use crate::ai::history::Message;
     use serde_json::Value;
     let goal = truncate_chars(question.trim(), TASK_ANCHOR_MAX_QUESTION_CHARS);
-    let note = format!(
-        "[task-anchor] reason={reason}, iteration={iteration}.\nPrimary task goal: {goal}\n\
-Keep goal continuity in mind:\n- First summarize the facts confirmed so far\n- State the single next action\n- If information is insufficient, describe the blocker and stop repeating tool calls"
-    );
+    let note =
+        format!("[task-anchor] reason={reason}, iteration={iteration}.\nPrimary task goal: {goal}");
     messages.push(Message {
         role: crate::ai::history::ROLE_INTERNAL_NOTE.to_string(),
         content: Value::String(note),
@@ -310,12 +308,8 @@ pub(super) fn inject_read_only_breadth_note(
         ""
     };
     let note = format!(
-        "[read-only-breadth-check] You have already covered many different target resources in read-only analysis,\n\
-        which may be a necessary broad sweep, or may have slid from filling key evidence into endlessly expanding branches.\n\
-        Tools remain available; but before continuing, write down in at most 6 lines:\n\
-        1) confirmed facts (at most 3); 2) current conclusion or most likely explanation;\n\
-        3) the single still-missing key evidence; 4) the single next tool action.\n\
-        If you can already answer, give the conclusion directly instead of expanding the search surface just to re-confirm.{team_guidance} {SELF_NOTE_REFLECTION_CHANNEL_HINT}"
+        "[read-only-breadth-check] You have inspected many resources. If the evidence settles the request and the requested work is complete, answer with the decisive evidence now.\n\
+        If a material question remains, identify the missing fact and what observation would resolve it, then use the available tools to obtain it. Keep this reflection brief.{team_guidance} {SELF_NOTE_REFLECTION_CHANNEL_HINT}"
     );
     messages.push(Message {
         role: crate::ai::history::ROLE_INTERNAL_NOTE.to_string(),
@@ -392,9 +386,8 @@ pub(super) fn inject_low_progress_hard_stop_note(messages: &mut Vec<crate::ai::h
     use crate::ai::history::Message;
     use serde_json::Value;
     let note = "[low-progress-hard-stop] After soft notices, response windows, and the ledger, the runtime still observed no measurable progress.\n\
-        To avoid burning more budget, you are now in no-tool wrap-up mode: do not issue any more tool calls;\n\
-        give a phase conclusion based on the information gathered: what has been confirmed, what is still missing,\n\
-        and the suggested next step to finish the task (for change tasks, state directly which files to modify and how).";
+        Tools are closed for this turn.\n\
+        Report what has been confirmed, what remains unresolved, and the next step that could close the gap.";
     messages.push(Message {
         role: crate::ai::history::ROLE_INTERNAL_NOTE.to_string(),
         content: Value::String(note.to_string()),
@@ -412,8 +405,8 @@ pub(super) fn inject_read_only_breadth_hard_stop_note(
     use crate::ai::history::Message;
     use serde_json::Value;
     let note = "[read-only-breadth-hard-stop] This turn covered a broad set of read-only resources, no project change was made, and recent rounds stopped producing new evidence.\n\
-        To keep broad read-only investigation from continuing without convergence, you are now in no-tool wrap-up mode: do not issue any more tool calls;\n\
-        summarize the confirmed findings, what remains unknown, and the concrete next step (for change tasks, state which files to modify and how).";
+        Tools are closed for this turn.\n\
+        Report only what the evidence establishes. If the question remains unresolved, say so, identify the missing evidence and the next check that could resolve it.";
     messages.push(Message {
         role: crate::ai::history::ROLE_INTERNAL_NOTE.to_string(),
         content: Value::String(note.to_string()),
@@ -434,10 +427,10 @@ pub(super) fn inject_tool_round_checkpoint_note(
     use serde_json::Value;
     let note = format!(
         "[tool-round-checkpoint] level={} phase={} round={iteration} threshold={}.\n\
-        {}\n\
-        {}\n\
-        Precedence: if the two paragraphs above appear to conflict, the level paragraph governs pacing and the phase paragraph only suggests what to do next. Checkpoints are advisory pacing only: no checkpoint forbids tool calls or requires ending the turn.\n\
-        Checkpoint does not change delegation rules: do not hand off the current branch due to context or iteration pressure; delegate bounded sub-steps (serial or parallel) and review their results.",
+        {} {}\n\
+        If the evidence settles the request and the requested work is complete, answer now with the decisive evidence.\n\
+        If a material gap remains, take the next action that could close it. Tools remain available. If that evidence or action is inaccessible, report what is verified, what remains unresolved, and why.\n\
+        Keep ownership of the current branch. Delegate bounded sub-steps under the active delegation rules and review their results.",
         checkpoint.level.label(),
         checkpoint.phase.recent_progress(),
         checkpoint.threshold,

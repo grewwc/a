@@ -60,7 +60,10 @@ pub(in crate::ai) fn is_command(input: &str) -> bool {
 }
 
 pub(in crate::ai) fn should_relay(input: &str) -> bool {
-    !input.trim().is_empty() && !is_command(input) && !commands::is_proxy_local_command(input)
+    !input.trim().is_empty()
+        && !is_command(input)
+        && (!commands::is_proxy_local_command(input)
+            || commands::skills::proxy_task_skills(input).is_some())
 }
 
 fn notice(message: &str) {
@@ -369,6 +372,25 @@ pub(super) async fn submit(app: &mut App, prompt: &str) -> io::Result<()> {
     submit_in_mode(app, prompt, background::is_serve_child(), &uploads).await
 }
 
+fn proxy_skill_context(skills: &[crate::ai::skills::SkillManifest]) -> String {
+    let mut context = String::from(
+        "<proxy_skills>\nApply the skills selected by the user's /skills task below using your own tools. The /skills prefix is task metadata, not a command for your backend. Native tool names and runtime configuration do not grant tools in your environment.\n\n",
+    );
+    // A direct proxy is not a leaf worker: retain every explicitly selected
+    // skill rather than dropping parent orchestration instructions.
+    for skill in skills {
+        context.push_str(&format!("## Skill: {}\n", skill.name));
+        if !skill.description.is_empty() {
+            context.push_str(&skill.description);
+            context.push('\n');
+        }
+        context.push_str(&skill.build_system_prompt());
+        context.push_str("\n\n");
+    }
+    context.push_str("</proxy_skills>");
+    context
+}
+
 fn prepare_proxy_input(
     prompt: &str,
     uploads: &[(String, PathBuf)],
@@ -377,6 +399,11 @@ fn prepare_proxy_input(
 ) -> io::Result<ProxyInput> {
     let mut text = prompt.to_owned();
     let references = input::extract_inline_image_placeholders(&mut text);
+    if let Some(skills) = commands::skills::proxy_task_skills(prompt) {
+        // The original submission remains the history input; only the backend
+        // payload gains skill instructions. Image markers use the existing channel.
+        text = format!("{}\n\n{text}", proxy_skill_context(&skills));
+    }
     let assets_dir = std::path::absolute(assets_dir)?;
     let captured = uploads
         .iter()
@@ -613,7 +640,10 @@ async fn relay_submission(
 }
 
 fn append_serve_input(
-    app: &App, prompt: &str, backend: BackendId, images: &[ProxyInputImage],
+    app: &App,
+    prompt: &str,
+    backend: BackendId,
+    images: &[ProxyInputImage],
 ) -> io::Result<i64> {
     let id = append_proxy_input(&app.session_history_file, prompt.to_owned(), images)?;
     background::publish_serve_proxy_backend(backend.as_str());
@@ -1357,7 +1387,9 @@ printf '%s\n' '{"type":"turn.completed"}'
             run_released_round(&fixture, &mut app, 2, "after switching models").await;
             let args = fs::read_to_string(fixture.root.join("2.argv")).unwrap();
             assert!(
-                args.contains(&format!("\n--model=replacement-model\n--effort=high\nresume\n--all\n{id}\n")),
+                args.contains(&format!(
+                    "\n--model=replacement-model\n--effort=high\nresume\n--all\n{id}\n"
+                )),
                 "{args}"
             );
         }
@@ -1908,9 +1940,7 @@ printf '%s\n' '{"type":"turn.completed"}'
             side_note::push_web_side_note(&app.session_history_file, &note).unwrap();
             fixture.release(1);
 
-            let error = submit_exec(&mut app, PROMPT, &[])
-                .await
-                .unwrap_err();
+            let error = submit_exec(&mut app, PROMPT, &[]).await.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
             assert!(!fixture.root.join("2.argv").exists());
             let queued = side_note::list_pending_web_side_notes(&app.session_history_file).unwrap();

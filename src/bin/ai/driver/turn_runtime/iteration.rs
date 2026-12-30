@@ -266,22 +266,12 @@ fn segment_write_kind(tokens: &[String]) -> SegmentWriteKind {
             let subcommand_index =
                 crate::ai::tools::service::audit::command_subcommand_index(tokens).unwrap_or(1);
             let tag_worktree_arg = tokens.get(subcommand_index + 1).map(|s| s.as_str());
-            if matches!(
-                subcommand,
-                "diff"
-                    | "status"
-                    | "log"
-                    | "show"
-                    | "reflog"
-                    | "branch"
-                    | "rev-parse"
-                    | "ls-files"
-                    | "grep"
-                    | "blame"
-                    | "ls-remote"
-                    | "remote"
-                    | "fetch"
-            ) {
+            if crate::ai::tools::service::audit::git_query_subcommand(subcommand)
+                || matches!(
+                    subcommand,
+                    "reflog" | "branch" | "ls-remote" | "remote" | "fetch"
+                )
+            {
                 SegmentWriteKind::ReadOnly
             } else if subcommand == "tag" {
                 // `git tag` (no args) and `git tag -l/--list/-n/...` are read-only queries;
@@ -476,6 +466,15 @@ fn mutation_target_tokens(tokens: &[String]) -> (Vec<String>, bool) {
         {
             positional_tokens(tokens, subcommand_index + 1)
         }
+        "git" => {
+            return (
+                crate::ai::tools::service::audit::git_query_output_targets(
+                    tokens,
+                    subcommand_index,
+                ),
+                true,
+            );
+        }
         _ => Vec::new(),
     };
     targets.retain(|target| !target.chars().all(|ch| ch.is_ascii_digit()));
@@ -557,16 +556,11 @@ fn analyze_execute_command(command: &str, initial_cwd: &Path) -> ExecuteCommandA
         }
         let (scope_review, behavior_check) = segment_verification_effect(&tokens);
         let mut raw_targets = redirection_targets(&segment.command);
-        let has_redirection = !raw_targets.is_empty();
         let write_kind = segment_write_kind(&tokens);
         let read_only = matches!(write_kind, SegmentWriteKind::ReadOnly);
-        let (mut command_targets, known_mutator) = mutation_target_tokens(&tokens);
-        raw_targets.append(&mut command_targets);
-        // Only known writers may imply a project mutation from cwd alone. Unknown
-        // programs can run read-only checks; treating their cwd as write evidence
-        // would mislead checkpoint-phase consumers of this classification.
-        let known_writer = matches!(write_kind, SegmentWriteKind::WriteIntended) || known_mutator;
-        let mutation = has_redirection || !read_only;
+        let (command_targets, known_mutator) = mutation_target_tokens(&tokens);
+        raw_targets.extend(command_targets);
+        let mutation = !raw_targets.is_empty() || !read_only;
         if !mutation {
             analysis.effects.push(ExecuteCommandSegmentEffect {
                 scope_review,
@@ -576,6 +570,8 @@ fn analyze_execute_command(command: &str, initial_cwd: &Path) -> ExecuteCommandA
             });
             continue;
         }
+        // Only known writers may imply a project mutation from cwd alone.
+        let known_writer = matches!(write_kind, SegmentWriteKind::WriteIntended) || known_mutator;
         let mut resolved_any = false;
         let mut project_mutation = false;
         for raw_target in raw_targets {
@@ -1096,7 +1092,7 @@ async fn wait_for_subagent_wrap_up() {
 pub(in crate::ai::driver::turn_runtime) fn no_tool_handoff_note() -> &'static str {
     "Enter no-tool wrap-up mode: do not call any tools for the rest of this turn.\n\
 Produce a wrap-up/handoff reply based on the information already gathered:\n\
-1. First summarize confirmed facts and the current conclusion;\n\
+1. Summarize confirmed facts. If they do not support a conclusion, say the question remains unresolved.\n\
 2. Directly answer the parts of the user's question you can answer;\n\
 3. If the task is not yet complete, clearly state the remaining work, blockers, and suggested next steps;\n\
 4. Do not dress up an unfinished task as completed.\n\
@@ -3333,7 +3329,11 @@ mod tests {
     fn no_tool_handoff_note_requires_summary_and_next_steps() {
         let note = no_tool_handoff_note();
         assert!(note.contains("do not call any tools"));
-        assert!(note.contains("summarize confirmed facts and the current conclusion"));
+        assert!(
+            note.contains(
+                "If they do not support a conclusion, say the question remains unresolved"
+            )
+        );
         assert!(note.contains("remaining work, blockers, and suggested next steps"));
         assert!(note.contains("Do not dress up an unfinished task as completed"));
         assert!(note.contains("does not authorize fabrication"));
@@ -3754,6 +3754,10 @@ mod tests {
             "git tag -ln \"v*\"",
             "git tag --sort=-creatordate",
             "git tag --format='%(refname:short)'",
+            "git ls-tree --name-only HEAD > /dev/null",
+            "git log --output=/dev/null",
+            "git log -Oorder.txt -- --output=filename",
+            "git -C /tmp log --output=history.txt",
         ] {
             let args = serde_json::json!({"command": command, "pty": false});
             let effects = super::execute_command_segment_effects_for_args(&args);
@@ -3771,6 +3775,11 @@ mod tests {
             "git tag -a v1.0 -m \"release\"",
             "git tag -d old-tag",
             "git commit -am \"x\"",
+            "git ls-tree --name-only HEAD > tree.txt",
+            "git cat-file -t HEAD && touch tree.txt",
+            "git log --output=history.txt",
+            "git log --output=123",
+            "git -C /tmp ls-tree HEAD > tree.txt",
         ] {
             let args = serde_json::json!({"command": command, "pty": false});
             let effects = super::execute_command_segment_effects_for_args(&args);

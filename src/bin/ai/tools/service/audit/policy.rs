@@ -142,6 +142,36 @@ const READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "whatchanged",
 ];
 
+/// Query subcommands can still send their output to an explicit file.
+pub(in crate::ai) fn git_query_subcommand(subcommand: &str) -> bool {
+    READ_ONLY_GIT_SUBCOMMANDS.contains(&subcommand)
+}
+
+/// Git opens an explicit output file after applying its global `-C` options.
+/// Shell redirections are opened by the caller's shell in its own directory.
+pub(in crate::ai) fn git_query_output_targets(
+    tokens: &[String],
+    subcommand_index: usize,
+) -> Vec<String> {
+    let Some((subcommand, args)) = tokens[subcommand_index..].split_first() else {
+        return Vec::new();
+    };
+    if !git_query_subcommand(subcommand) {
+        return Vec::new();
+    }
+    let mut targets = option_value_targets(args, &["--output"]);
+    if !targets.is_empty() && subcommand_index > 1 {
+        let directory: std::path::PathBuf =
+            option_value_targets(&tokens[1..subcommand_index], &["-C"])
+                .iter()
+                .collect();
+        for path in &mut targets {
+            *path = directory.join(&*path).to_string_lossy().into_owned();
+        }
+    }
+    targets
+}
+
 /// Capability of one already-split shell segment.
 pub(crate) fn segment_capability(segment: &str) -> CommandCapability {
     if segment_has_write_redirection(segment) {
@@ -174,9 +204,7 @@ pub(crate) fn segment_capability(segment: &str) -> CommandCapability {
     }
     if program == "git" {
         return match git_subcommand(&effective) {
-            Some(subcommand) if READ_ONLY_GIT_SUBCOMMANDS.contains(&subcommand) => {
-                CommandCapability::ReadOnly
-            }
+            Some(subcommand) if git_query_subcommand(subcommand) => CommandCapability::ReadOnly,
             _ => CommandCapability::Unknown,
         };
     }

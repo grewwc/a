@@ -41,6 +41,7 @@ pub(crate) use lexer::{
     tokenize_shell_words,
 };
 pub(crate) use policy::command_prefix_is_read_only;
+pub(in crate::ai) use policy::{git_query_output_targets, git_query_subcommand};
 pub(crate) use substitute::{
     SafeShellSubstitutionKind, safe_shell_substitutions, validate_no_injection_surface,
 };

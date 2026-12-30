@@ -172,10 +172,36 @@ fn apply_turn_storage_env(cmd: &mut std::process::Command, history_file: &std::p
 }
 
 #[cfg(feature = "serve")]
+fn prepare_child_input(
+    prompt: String,
+    images: Vec<(String, Vec<u8>)>,
+    overrides: &mut TurnOverrides,
+    context: &write_roots::TurnWriteContext,
+    assets_dir: &std::path::Path,
+    title_seed: SessionTitleSeed,
+) -> Result<(String, SessionTitleSeed), String> {
+    // Resolve once in the session cwd so image capture and skill prefixes use
+    // the same route, without changing the daemon's process-wide directory.
+    let relay = context.proxy_active
+        && super::driver::runtime_ctx::SUBAGENT_CWD.sync_scope(context.cwd.clone(), || {
+            super::driver::proxy::should_relay(&prompt)
+        });
+    prepare_child_images(assets_dir, images, overrides, relay)?;
+    Ok(prepare_child_prompt(
+        prompt,
+        overrides,
+        context.proxy_active,
+        relay,
+        title_seed,
+    ))
+}
+
+#[cfg(feature = "serve")]
 fn prepare_child_prompt(
     prompt: String,
     overrides: &mut TurnOverrides,
     proxy_active: bool,
+    relay: bool,
     title_seed: SessionTitleSeed,
 ) -> (String, SessionTitleSeed) {
     use super::{
@@ -195,7 +221,7 @@ fn prepare_child_prompt(
     } else {
         title_seed
     };
-    if proxy_active && proxy::should_relay(&prompt) {
+    if relay {
         let question = match &title_seed {
             SessionTitleSeed::Legacy(_) => prompt.as_str(),
             SessionTitleSeed::Explicit(question) => question,
@@ -316,24 +342,26 @@ async fn post_turn(
     // A per-turn override wins; absent fields fall back to the session's
     // persisted serve config (then to the server default), so a turn spawned
     // without client flags still runs with the session's picks.
-    let write_roots::TurnWriteContext {
-        cwd: session_cwd,
-        warnings,
-        proxy_active,
-    } = match write_roots::prepare_turn_write_context(&state, &id, &mut overrides) {
+    let context = match write_roots::prepare_turn_write_context(&state, &id, &mut overrides) {
         Ok(context) => context,
         Err(error) => return bad_request(error).into_response(),
     };
-    if let Err(error) = prepare_child_images(
-        &SessionStore::new(&state.history_file).session_assets_dir(&id),
+    let (prompt, title_seed) = match prepare_child_input(
+        prompt,
         images,
         &mut overrides,
-        proxy_active && super::driver::proxy::should_relay(&prompt),
+        &context,
+        &SessionStore::new(&state.history_file).session_assets_dir(&id),
+        title_seed,
     ) {
-        return bad_request(error).into_response();
-    }
-    let (prompt, title_seed) =
-        prepare_child_prompt(prompt, &mut overrides, proxy_active, title_seed);
+        Ok(input) => input,
+        Err(error) => return bad_request(error).into_response(),
+    };
+    let write_roots::TurnWriteContext {
+        cwd: session_cwd,
+        warnings,
+        ..
+    } = context;
     let title_model = overrides.model.clone();
     // Kick off the model title request in parallel with the turn child: the
     // title task never takes the session lock, and the pending prompt seeds it
@@ -715,21 +743,23 @@ async fn post_turn_sse(
         let tx = TurnEventSink::new(log, client_tx);
         // Read defaults only after the previous writer has finished, including
         // config patches queued behind a running turn.
-        let write_roots::TurnWriteContext {
-            cwd: session_cwd,
-            warnings,
-            proxy_active,
-        } = match write_roots::prepare_turn_write_context(&state, &title_session_id, &mut overrides)
-            .and_then(|context| {
-                prepare_child_images(
-                    &SessionStore::new(&history_file).session_assets_dir(&title_session_id),
-                    images,
-                    &mut overrides,
-                    context.proxy_active && super::driver::proxy::should_relay(&prompt),
-                )?;
-                Ok(context)
-            }) {
-            Ok(context) => context,
+        let (context, (prompt, title_seed)) = match write_roots::prepare_turn_write_context(
+            &state,
+            &title_session_id,
+            &mut overrides,
+        )
+        .and_then(|context| {
+            let input = prepare_child_input(
+                prompt,
+                images,
+                &mut overrides,
+                &context,
+                &SessionStore::new(&history_file).session_assets_dir(&title_session_id),
+                title_seed,
+            )?;
+            Ok((context, input))
+        }) {
+            Ok(input) => input,
             Err(error) => {
                 for event in [error_event(error), done_event()] {
                     tx.send(event);
@@ -737,8 +767,11 @@ async fn post_turn_sse(
                 return;
             }
         };
-        let (prompt, title_seed) =
-            prepare_child_prompt(prompt, &mut overrides, proxy_active, title_seed);
+        let write_roots::TurnWriteContext {
+            cwd: session_cwd,
+            warnings,
+            ..
+        } = context;
         let title_model = overrides.model.clone();
         // The title seed stays separate from the skill-prefixed child input.
         spawn_session_title_task(

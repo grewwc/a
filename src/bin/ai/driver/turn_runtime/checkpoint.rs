@@ -39,9 +39,9 @@ impl ToolRoundCheckpointPhase {
 
     pub(super) fn action(self) -> &'static str {
         match self {
-            Self::Explore => "choose-one-next-step",
-            Self::ImplementedNeedsVerification => "verify-and-continue",
-            Self::VerifiedNeedsFinalization => "checkpoint-and-continue",
+            Self::Explore => "assess-evidence",
+            Self::ImplementedNeedsVerification => "verify-change",
+            Self::VerifiedNeedsFinalization => "review-verification-scope",
             Self::RecoveringFromError => "fix-current-failure",
         }
     }
@@ -49,16 +49,16 @@ impl ToolRoundCheckpointPhase {
     pub(super) fn guidance(self) -> &'static str {
         match self {
             Self::Explore => {
-                "Still in the read-only evidence-gathering phase: summarize confirmed facts. If they already settle the request, write the final answer now, because the evidence suffices rather than because of this checkpoint. Otherwise name the single remaining gap and pick only the one next step with the highest information gain; prefer a precise search or one sufficiently large read, and stop expanding the unrelated evidence surface. Then execute that step and continue the loop; do not stop after merely naming it."
+                "Match the requested certainty. A verified mechanism and its prerequisites can establish possibility. Attributing an actual event requires evidence linking it to that mechanism. Choose a focused check if the distinction matters to the answer."
             }
             Self::ImplementedNeedsVerification => {
-                "State has recently been modified successfully: do not resume exploration or continue unrelated changes. If the change affects compilation or runtime behavior and no check covers it yet, run the narrowest check/test that covers it; otherwise (for example docs-only or comment-only edits) review the diff/status instead of running a build or test. Then continue with the next planned step. Wrap up only when the task itself is complete or you are genuinely blocked."
+                "If a change still needs verification, run the narrowest check that covers its effect. For a documentation-only change, review the diff."
             }
             Self::VerifiedNeedsFinalization => {
-                "Successful verification observed: record the verified work into plan notes so it survives across turns, then continue with the next planned step. Only wrap up when the task itself is complete or you are genuinely blocked; a checkpoint alone is never a reason to stop calling tools."
+                "A check succeeded. Credit only the outcome it covered when deciding whether the requested work is complete."
             }
             Self::RecoveringFromError => {
-                "A recent change or verification failed: diagnose only the current failure and make one targeted fix/retry without expanding into unrelated issues; if still blocked, clearly report the blocker and wrap up."
+                "If a failed action blocks the requested outcome, diagnose that failure and try a targeted fix. Treat any claim that depended on the failed check as unverified."
             }
         }
     }
@@ -90,14 +90,12 @@ impl ToolRoundCheckpointLevel {
 
     pub(super) fn guidance(self) -> &'static str {
         match self {
-            Self::Review => {
-                "This is a one-time phase checkpoint that is not an error or a tool failure; it is a pacing reminder only. Do not end the turn or write a final answer because of this checkpoint: choose the next step, execute it, and keep working until the task is complete or you are genuinely blocked."
-            }
+            Self::Review => "Compare the evidence in hand with the user's requested outcome.",
             Self::Restrict => {
-                "This is the second-level checkpoint: first list the remaining necessary work, then focus on the critical path and defer nice-to-haves; do not expand the task scope. You may keep calling tools: this checkpoint paces the turn but never ends it."
+                "Focus remaining work on questions or actions that could change the result."
             }
             Self::Finalize => {
-                "This is the third-level checkpoint: this turn has run long, so consolidate verified progress into plan notes or context checkpoints first so nothing is lost across turns. Then continue the critical path, or hand a clean continuation to the next turn if the remaining work fits better there. This checkpoint never forbids tool calls and never requires ending the turn: long tasks are expected to continue past it."
+                "For work that needs more rounds, preserve decisive findings and the open question in the plan or context checkpoint as needed."
             }
         }
     }

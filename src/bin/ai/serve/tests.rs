@@ -8886,8 +8886,20 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
             SessionTitleSeed::Disabled,
         ),
     ] {
-        let (prepared, seed) =
-            super::prepare_child_prompt(text.to_owned(), &mut overrides, active, title.clone());
+        let turn_context = super::write_roots::TurnWriteContext {
+            cwd: cwd.clone(),
+            warnings: Vec::new(),
+            proxy_active: active,
+        };
+        let (prepared, seed) = super::prepare_child_input(
+            text.to_owned(),
+            Vec::new(),
+            &mut overrides,
+            &turn_context,
+            &store.session_assets_dir(id),
+            title.clone(),
+        )
+        .unwrap();
         let expected_prompt = if native_prefix {
             format!("@skills:code-review {text}")
         } else {
@@ -8949,12 +8961,15 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
     let context =
         super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
     assert_eq!(
-        super::prepare_child_prompt(
+        super::prepare_child_input(
             prompt.to_owned(),
+            Vec::new(),
             &mut overrides,
-            context.proxy_active,
+            &context,
+            &store.session_assets_dir(id),
             title.clone()
-        ),
+        )
+        .unwrap(),
         (prompt.to_owned(), title.clone())
     );
     assert!(
@@ -8969,14 +8984,200 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
         super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
     assert!(!context.proxy_active);
     assert_eq!(
-        super::prepare_child_prompt(
+        super::prepare_child_input(
             prompt.to_owned(),
+            Vec::new(),
             &mut overrides,
-            context.proxy_active,
+            &context,
+            &store.session_assets_dir(id),
             title.clone()
-        ),
+        )
+        .unwrap(),
         (format!("@skills:code-review {prompt}"), title)
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn proxy_skills_serve_tasks_preserve_argv_without_native_prefix() {
+    let _env = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for active in [false, true] {
+        for (prompt, task) in [
+            ("  /skills code  检查这个MR\n  保留缩进\t ", true),
+            (":skill code检查这个MR", true),
+            ("/skills code", false),
+            ("/skills list", false),
+            ("/skills pin code\n检查这个MR", false),
+            ("/skills use code", false),
+        ] {
+            let mut overrides = TurnOverrides {
+                skills: vec!["code".into()],
+                ..Default::default()
+            };
+            let context = super::write_roots::TurnWriteContext {
+                cwd: std::env::current_dir().unwrap(),
+                warnings: Vec::new(),
+                proxy_active: active,
+            };
+            let (prepared, _) = super::prepare_child_input(
+                prompt.to_owned(),
+                Vec::new(),
+                &mut overrides,
+                &context,
+                &std::env::temp_dir(),
+                SessionTitleSeed::Explicit("Review".into()),
+            )
+            .unwrap();
+            let native = !(active && task);
+            assert_eq!(overrides.native_skill_prefix, native, "{active}: {prompt}");
+            let expected = if native {
+                format!("@skills:code {prompt}")
+            } else {
+                prompt.to_owned()
+            };
+            assert_eq!(prepared, expected);
+            let mut child = std::process::Command::new("a");
+            super::push_turn_args(&mut child, "proxy-skills", &prepared, &overrides);
+            assert_eq!(child.get_args().last().unwrap(), expected.as_str());
+            assert_eq!(
+                child.get_envs().any(|(name, value)| {
+                    name == background::SERVE_NATIVE_SKILL_PREFIX_ENV && value.is_some()
+                }),
+                native
+            );
+        }
+    }
+}
+
+#[test]
+fn proxy_skills_serve_project_cwd_controls_prompt_and_uploaded_images() {
+    use crate::ai::driver::{proxy, runtime_ctx};
+
+    let _env = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let root = std::env::temp_dir().join(format!("serve-project-skills-{}", Uuid::new_v4()));
+    let daemon_cwd = root.join("daemon");
+    let daemon_skill = format!("daemon-{}", Uuid::new_v4());
+    let daemon_package = daemon_cwd.join(".agents/skills").join(&daemon_skill);
+    std::fs::create_dir_all(&daemon_package).unwrap();
+    std::fs::write(
+        daemon_package.join("SKILL.md"),
+        format!("---\nname: {daemon_skill}\n---\nDaemon-only instructions."),
+    )
+    .unwrap();
+
+    runtime_ctx::SUBAGENT_CWD.sync_scope(daemon_cwd.clone(), || {
+        for (index, container) in [".agents/skills", ".claude/skills", ".codex/skills"]
+            .iter()
+            .enumerate()
+        {
+            let cwd = root.join(format!("workspace-{index}"));
+            let name = format!("project-{}", Uuid::new_v4());
+            let package = cwd.join(container).join(&name);
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(
+                package.join("SKILL.md"),
+                format!("---\nname: {name}\n---\nSession-only instructions."),
+            )
+            .unwrap();
+            let task = format!(
+                "  /skills {name}  审核这个MR\n```rust\n  let x = 1;\n```\n保留完整指令\t "
+            );
+            let daemon_task = format!("/skills {daemon_skill} review this change");
+            assert!(!proxy::should_relay(&task));
+            assert!(proxy::should_relay(&daemon_task));
+
+            for (case, (prompt, active, relay)) in [
+                (task.clone(), true, true),
+                (format!(":skill {name}检查这个MR"), true, true),
+                (task, false, false),
+                (daemon_task, true, false),
+                (format!("/skills {name}"), true, false),
+                ("/skills list".into(), true, false),
+                (format!("/skills pin {name}\n检查这个MR"), true, false),
+                (format!("/skills use {name}"), true, false),
+                (
+                    "  ordinary proxy input\n  keep this indentation  ".into(),
+                    true,
+                    true,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let assets = root.join(format!("assets-{index}-{case}"));
+                let mut overrides = TurnOverrides {
+                    skills: vec!["code".into()],
+                    ..Default::default()
+                };
+                let context = super::write_roots::TurnWriteContext {
+                    cwd: cwd.clone(),
+                    warnings: Vec::new(),
+                    proxy_active: active,
+                };
+                let images = decode_turn_images(&[
+                    upload("first.png", b"first image"),
+                    upload("second.png", b"second image"),
+                ])
+                .unwrap();
+                let (prepared, _) = super::prepare_child_input(
+                    prompt.clone(),
+                    images,
+                    &mut overrides,
+                    &context,
+                    &assets,
+                    SessionTitleSeed::Explicit("Review".into()),
+                )
+                .unwrap();
+                assert_eq!(runtime_ctx::effective_cwd().unwrap(), daemon_cwd);
+                assert_eq!(
+                    overrides.native_skill_prefix, !relay,
+                    "{container}: {prompt}"
+                );
+                assert_eq!(overrides.skills, ["code"]);
+                let expected = if relay {
+                    prompt
+                } else {
+                    format!("@skills:code {prompt}")
+                };
+                assert_eq!(prepared, expected);
+
+                let mut child = std::process::Command::new("a");
+                super::push_turn_args(&mut child, "project-skills", &prepared, &overrides);
+                assert_eq!(child.get_args().last().unwrap(), expected.as_str());
+                assert_eq!(
+                    child.get_envs().any(|(key, value)| {
+                        key == background::SERVE_NATIVE_SKILL_PREFIX_ENV && value.is_some()
+                    }),
+                    !relay
+                );
+                assert_eq!(
+                    child.get_envs().any(|(key, value)| {
+                        key == background::SERVE_PROXY_IMAGES_ENV && value.is_some()
+                    }),
+                    relay
+                );
+                if relay {
+                    let captured: Vec<(String, PathBuf)> =
+                        serde_json::from_str(overrides.proxy_images_json.as_deref().unwrap())
+                            .unwrap();
+                    assert_eq!(captured.len(), 2);
+                    for ((filename, path), (expected_name, bytes)) in captured.iter().zip([
+                        ("first.png", b"first image".as_slice()),
+                        ("second.png", b"second image".as_slice()),
+                    ]) {
+                        assert_eq!(filename, expected_name);
+                        assert_eq!(std::fs::read(path).unwrap(), bytes);
+                    }
+                } else {
+                    assert!(overrides.proxy_images_json.is_none());
+                }
+            }
+        }
+    });
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -8985,6 +9186,11 @@ fn serve_proxy_session_title_seed_uses_only_clean_submitted_text() {
     let mut overrides = TurnOverrides {
         skills: vec!["code-review".into()],
         ..Default::default()
+    };
+    let context = super::write_roots::TurnWriteContext {
+        cwd: std::env::current_dir().unwrap(),
+        warnings: Vec::new(),
+        proxy_active: true,
     };
     let prompt = "  [[image:image.png]]\nRestore [[image:other.png]]  login\n  after timeout";
     for (prompt, supplied, expected) in [
@@ -9001,8 +9207,15 @@ fn serve_proxy_session_title_seed_uses_only_clean_submitted_text() {
         ("/unknown review", Some("Ignore this seed"), None),
     ] {
         let seed = SessionTitleSeed::from_optional(supplied, Some(prompt));
-        let (prepared, seed) =
-            super::prepare_child_prompt(prompt.to_owned(), &mut overrides, true, seed);
+        let (prepared, seed) = super::prepare_child_input(
+            prompt.to_owned(),
+            Vec::new(),
+            &mut overrides,
+            &context,
+            &std::env::temp_dir(),
+            seed,
+        )
+        .unwrap();
         assert_eq!(prepared, prompt);
         assert!(!overrides.native_skill_prefix);
         assert_eq!(

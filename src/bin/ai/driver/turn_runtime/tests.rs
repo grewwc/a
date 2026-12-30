@@ -1450,16 +1450,17 @@ fn tool_round_checkpoint_never_forbids_tool_calls_at_any_level() {
             };
             let mut messages = Vec::new();
             inject_tool_round_checkpoint_note(&mut messages, 16, checkpoint);
-            let text = messages[0].content.as_str().unwrap_or_default().to_string();
-            assert!(
-                text.contains("Checkpoints are advisory pacing only")
-                    && text.contains("no checkpoint forbids tool calls"),
-                "level {level_index} phase {phase:?} must carry the advisory-only guarantee"
-            );
-            assert!(
-                text.contains("Precedence:"),
-                "level {level_index} phase {phase:?} must carry the level-over-phase precedence rule"
-            );
+            let text = messages[0].content.as_str().unwrap();
+            for outcome in [
+                "If the evidence settles the request and the requested work is complete, answer now",
+                "If a material gap remains, take the next action that could close it. Tools remain available.",
+                "report what is verified, what remains unresolved, and why",
+            ] {
+                assert!(
+                    text.contains(outcome),
+                    "level {level_index} phase {phase:?}: {outcome}"
+                );
+            }
             for forbidden in [
                 "do not call any more tools",
                 "do not call further tools",
@@ -1495,7 +1496,7 @@ fn tool_round_checkpoint_record_is_a_persistable_one_line_marker() {
         "phase=verification-success",
         "round=64",
         "threshold=64",
-        "action=checkpoint-and-continue",
+        "action=review-verification-scope",
     ] {
         assert!(
             text.contains(part),
@@ -2773,9 +2774,31 @@ fn progress_budget_readonly_breadth_tracks_command_payloads_not_session_ids() {
                 "[session cmd-{id}]\n[command session exited: exit code 0]\nstdout:\n{output}"
             ),
         );
+        assert_eq!(
+            tool_round_checkpoint_phase(&round, &round),
+            ToolRoundCheckpointPhase::Explore,
+            "{command}"
+        );
         supervisor.record_tool_signatures(&round, PROGRESS_FREE_EXPLORE_ROUNDS)
     };
     for (command, first, changed) in [
+        (
+            "git ls-tree -r --name-only HEAD | grep config | head -80",
+            "config/a",
+            "config/b",
+        ),
+        (
+            "git cat-file -t HEAD 2>&1 && git status --short",
+            "commit",
+            "tag",
+        ),
+        ("git -C . merge-base HEAD topic", "abc123", "def456"),
+        (
+            "git for-each-ref refs/heads",
+            "refs/heads/main",
+            "refs/heads/topic",
+        ),
+        ("python3 - <<'PY'\nprint(2 > 1)\nPY", "True", "False"),
         ("gh pr view", "state: open", "state: merged"),
         ("kubectl get pods", "pod-1 Pending", "pod-1 Running"),
         (
