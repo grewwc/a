@@ -487,6 +487,7 @@ pub(crate) fn execute_task_wait(args: &Value) -> Result<String, String> {
     // needing removal from the registry); the suspended and budget-elapsed early-return paths also
     // use it for cleanup.
     let mut finished: Vec<String> = Vec::new();
+    let mut collection_errors = Vec::new();
     // `write_terminal_subagent_result` only terminates the kernel process; it does not stop the
     // hosting Tokio Future. So first abort every worker that exceeded its total lifetime, then
     // enter the kernel critical section to publish the terminal state.
@@ -510,32 +511,66 @@ pub(crate) fn execute_task_wait(args: &Value) -> Result<String, String> {
         }
     }
     let wait_result = with_os_kernel(|os| {
-        for tid in &task_ids {
+        let mut sampled = 0;
+        let mut lifetime_error: Option<String> = None;
+        let outcomes = drain_task_results_with_observer(
+            os,
+            task_ids
+                .iter()
+                .map(|tid| (tid.as_str(), entries.get(tid).expect("validated"))),
+            "subagent result collected",
+            false,
+            |os, tid, entry, stage| {
+                if stage != TaskCollectionStage::BeforePrepare {
+                    return Ok(());
+                }
+                if let Some(error) = &lifetime_error {
+                    return Err(error.clone());
+                }
+                sampled += 1;
+                // Lifetime enforcement stays at each task's sampling boundary;
+                // exhausting the separate wait budget never releases result resources.
+                if timed_out(entry)
+                    && task_state_snapshot(os, entry.result_channel_id, entry.pid)
+                        .map_err(|error| {
+                            lifetime_error = Some(error.clone());
+                            error
+                        })?
+                        .1
+                {
+                    entry.cancel_stream.store(true, Ordering::Release);
+                    if let Some(handle) = &entry.abort_handle {
+                        handle.abort();
+                    }
+                    write_terminal_subagent_result(
+                        os,
+                        tid,
+                        entry.pid,
+                        entry.result_channel_id,
+                        entry.completion_futex_addr,
+                        TaskTerminalStatus::Timeout.as_str(),
+                        &format!(
+                            "Subagent exceeded wall-clock lifetime of {}s (likely stuck in a non-returning tool execution)",
+                            SUBAGENT_WALL_CLOCK_TIMEOUT.as_secs()
+                        ),
+                    );
+                }
+                Ok(())
+            },
+        );
+        for (tid, outcome) in task_ids.iter().zip(outcomes).take(sampled) {
             let entry = entries.get(tid).expect("validated");
-            // TASK_WAIT_STATES controls the wait budget, not the task lifetime. Enforce
-            // SUBAGENT_WALL_CLOCK_TIMEOUT separately and publish a terminal result before
-            // collection; wait-budget exhaustion leaves result resources alive.
-            if timed_out(entry) && task_state_snapshot(os, entry.result_channel_id, entry.pid)?.1 {
-                write_terminal_subagent_result(
-                    os,
-                    tid,
-                    entry.pid,
-                    entry.result_channel_id,
-                    entry.completion_futex_addr,
-                    TaskTerminalStatus::Timeout.as_str(),
-                    &format!(
-                        "Subagent exceeded wall-clock lifetime of {}s (likely stuck in a non-returning tool execution)",
-                        SUBAGENT_WALL_CLOCK_TIMEOUT.as_secs()
-                    ),
-                );
-            }
-            match drain_task_result(os, tid, entry, "subagent result collected")? {
-                Some(collected) => {
+            match outcome {
+                Ok(Some(collected)) => {
                     ready.push(collected.rendered);
                     finished.push(tid.clone());
                 }
-                None => pending.push((tid.clone(), entry.pid)),
+                Ok(None) => pending.push((tid.clone(), entry.pid)),
+                Err(error) => collection_errors.push(format!("task_id={tid}: {error}")),
             }
+        }
+        if !collection_errors.is_empty() {
+            return Ok(None);
         }
 
         // With `any`, once the first scan already collected a result, we must return immediately
@@ -562,15 +597,30 @@ pub(crate) fn execute_task_wait(args: &Value) -> Result<String, String> {
             // task_wait repeatedly under wait_policy=all. PARKED is returned only when tasks are
             // still pending after the re-scan and the wait really did suspend.
             pending.clear();
-            for tid in &pending_ids {
+            let outcomes = drain_task_results(
+                os,
+                pending_ids.iter().map(|tid| {
+                    (
+                        tid.as_str(),
+                        entries.get(tid).expect("validated after wait"),
+                    )
+                }),
+                "subagent result collected after wait",
+                false,
+            );
+            for (tid, outcome) in pending_ids.iter().zip(outcomes) {
                 let entry = entries.get(tid).expect("validated after wait");
-                match drain_task_result(os, tid, entry, "subagent result collected after wait")? {
-                    Some(collected) => {
+                match outcome {
+                    Ok(Some(collected)) => {
                         ready.push(collected.rendered);
                         finished.push(tid.clone());
                     }
-                    None => pending.push((tid.clone(), entry.pid)),
+                    Ok(None) => pending.push((tid.clone(), entry.pid)),
+                    Err(error) => collection_errors.push(format!("task_id={tid}: {error}")),
                 }
+            }
+            if !collection_errors.is_empty() {
+                return Ok(None);
             }
             // Report cooperative suspension as PARKED while tasks remain pending, preserving
             // the retained wait budget. BUDGET ELAPSED is reserved for an expired deadline.
@@ -633,7 +683,13 @@ pub(crate) fn execute_task_wait(args: &Value) -> Result<String, String> {
     for tid in &finished {
         remove_task_entry(tid);
     }
-    let wait_message = wait_result?;
+    let wait_message = wait_result.map_err(|error| collection_error_with_results(error, &ready))?;
+    if !collection_errors.is_empty() {
+        return Err(collection_error_with_results(
+            collection_errors.join("\n"),
+            &ready,
+        ));
+    }
     if let Some(message) = wait_message {
         return Ok(message);
     }

@@ -635,6 +635,12 @@ pub(in crate::ai) fn write_context_snapshot_sqlite_if_stamp(
     )
 }
 
+enum ContextSnapshotCommit {
+    Stored(SnapshotStamp),
+    Stale,
+    Recapture,
+}
+
 fn write_context_snapshot_sqlite_with_revision(
     path: &Path,
     messages: &[Message],
@@ -646,46 +652,59 @@ fn write_context_snapshot_sqlite_with_revision(
     busy_timeout: Duration,
 ) -> io::Result<Option<SnapshotStamp>> {
     let deadline = Instant::now() + busy_timeout;
-    with_session_state_lock_until(path, deadline, || {
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
-        let mut conn = open_history_db_with_busy_timeout(path, remaining)?;
-        init_history_schema(&conn)?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| sqlite_error(path, "begin context snapshot transaction", error))?;
-        if history_generation(&tx)? != canonical_generation {
-            return Ok(None);
-        }
-        let current_snapshot_revision = tx
-            .query_row(
-                "SELECT snapshot_revision FROM context_snapshot WHERE singleton = 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(|error| sqlite_error(path, "read context snapshot revision", error))?
-            .unwrap_or(0);
-        if expected_snapshot_revision.is_some_and(|expected| expected != current_snapshot_revision)
-        {
-            return Ok(None);
-        }
-        let stamp = SnapshotStamp {
+    // Recapturing preparation must not restart the contention wait budget.
+    loop {
+        let Some(prepared) = prepare_context_snapshot_write(
+            path,
+            messages,
             canonical_generation,
-            snapshot_revision: current_snapshot_revision
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("context snapshot revision overflow"))?,
+            expected_snapshot_revision,
+            deadline,
+        )?
+        else {
+            return Ok(None);
         };
+        let outcome = with_session_state_lock_until(path, deadline, || {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            let mut conn = open_history_db_with_busy_timeout(path, remaining)?;
+            init_history_schema(&conn)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| sqlite_error(path, "begin context snapshot transaction", error))?;
+            if history_generation(&tx)? != canonical_generation {
+                return Ok(ContextSnapshotCommit::Stale);
+            }
+            let current = read_context_snapshot_state(&tx, path)?;
+            let current_snapshot_revision = current.as_ref().map_or(0, |state| state.revision);
+            if expected_snapshot_revision
+                .is_some_and(|expected| expected != current_snapshot_revision)
+            {
+                return Ok(ContextSnapshotCommit::Stale);
+            }
+            if current != prepared.current
+                || read_context_snapshot_ring_state(&tx, path)? != prepared.ring
+            {
+                // Capture the replacement fallback again without holding the writer
+                // lock; a still-valid caller must not fail merely because it raced.
+                return Ok(ContextSnapshotCommit::Recapture);
+            }
+            let stamp = SnapshotStamp {
+                canonical_generation,
+                snapshot_revision: current_snapshot_revision
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("context snapshot revision overflow"))?,
+            };
 
-        archive_context_snapshot(&tx, path)?;
-        prune_context_snapshot_history(&tx, path)?;
-        tx.execute("DELETE FROM context_messages", [])
-            .map_err(|error| sqlite_error(path, "clear context_messages", error))?;
-        let guidance_unchanged = insert_context_messages(&tx, path, messages)?;
-        let compression_state = compression_state.filter(|_| guidance_unchanged);
-        tx.execute(
-            "INSERT INTO context_snapshot
+            archive_context_snapshot(&tx, path, &prepared, canonical_generation)?;
+            prune_context_snapshot_history(&tx, path)?;
+            tx.execute("DELETE FROM context_messages", [])
+                .map_err(|error| sqlite_error(path, "clear context_messages", error))?;
+            insert_context_messages(&tx, path, &prepared.messages)?;
+            let compression_state = compression_state.filter(|_| prepared.guidance_unchanged);
+            tx.execute(
+                "INSERT INTO context_snapshot
                 (singleton, source_message_id, source_generation, projection_fingerprint,
                  snapshot_revision, compression_state)
              VALUES (1, ?1, ?2, ?3, ?4, ?5)
@@ -695,20 +714,192 @@ fn write_context_snapshot_sqlite_with_revision(
                 projection_fingerprint = excluded.projection_fingerprint,
                 snapshot_revision = excluded.snapshot_revision,
                 compression_state = excluded.compression_state",
-            params![
-                source_message_id,
-                canonical_generation,
-                projection_fingerprint,
-                stamp.snapshot_revision,
-                compression_state,
-            ],
+                params![
+                    source_message_id,
+                    canonical_generation,
+                    projection_fingerprint,
+                    stamp.snapshot_revision,
+                    compression_state,
+                ],
+            )
+            .map_err(|error| sqlite_error(path, "upsert context_snapshot", error))?;
+            bump_history_revision(&tx)?;
+            tx.commit().map_err(|error| {
+                sqlite_error(path, "commit context snapshot transaction", error)
+            })?;
+            Ok(ContextSnapshotCommit::Stored(stamp))
+        })?;
+        match outcome {
+            ContextSnapshotCommit::Stored(stamp) => return Ok(Some(stamp)),
+            ContextSnapshotCommit::Stale => return Ok(None),
+            ContextSnapshotCommit::Recapture => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "context snapshot preparation did not stabilize before the contention deadline",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Capture one SQLite read snapshot, then release it before gzip and JSON work.
+/// The short setup lock only creates/migrates the database. Capture uses the
+/// read pool; commit checks out a write connection under the session lock so a
+/// concurrent rollback cannot leave a writer attached to an old inode.
+fn prepare_context_snapshot_write(
+    path: &Path,
+    messages: &[Message],
+    canonical_generation: i64,
+    expected_snapshot_revision: Option<i64>,
+    deadline: Instant,
+) -> io::Result<Option<PreparedContextSnapshot>> {
+    with_session_state_lock_until(path, deadline, || {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        let conn = open_history_db_with_busy_timeout(path, remaining)?;
+        init_history_schema(&conn)?;
+        Ok(())
+    })?;
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    let Some((current, ring, archive_messages)) = with_cached_read_conn(path, remaining, |conn| {
+        conn.busy_timeout(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1)),
         )
-        .map_err(|error| sqlite_error(path, "upsert context_snapshot", error))?;
-        bump_history_revision(&tx)?;
+        .map_err(|error| sqlite_error(path, "set context snapshot read timeout", error))?;
+        let tx = conn
+            .transaction()
+            .map_err(|error| sqlite_error(path, "begin context snapshot read", error))?;
+        if history_generation(&tx)? != canonical_generation {
+            return Ok(None);
+        }
+        let current = read_context_snapshot_state(&tx, path)?;
+        if expected_snapshot_revision
+            .is_some_and(|expected| expected != current.as_ref().map_or(0, |state| state.revision))
+        {
+            return Ok(None);
+        }
+        let ring = read_context_snapshot_ring_state(&tx, path)?;
+        let archive_messages = if current.as_ref().is_some_and(|state| {
+            state.source_generation == canonical_generation
+                && !ring.iter().any(|entry| {
+                    entry.has_payload && entry.source_message_id >= state.source_message_id
+                })
+        }) {
+            Some(read_archived_context_messages(&tx, path)?)
+        } else {
+            None
+        };
         tx.commit()
-            .map_err(|error| sqlite_error(path, "commit context snapshot transaction", error))?;
-        Ok(Some(stamp))
+            .map_err(|error| sqlite_error(path, "finish context snapshot read", error))?;
+        Ok(Some((current, ring, archive_messages)))
+    })?
+    else {
+        return Ok(None);
+    };
+
+    #[cfg(test)]
+    SNAPSHOT_PREPARATION_HOOK.with(|hook| {
+        if let Some(probe) = hook.take() {
+            probe(path);
+        }
+    });
+    let archive_payload = archive_messages
+        .as_deref()
+        .map(encode_context_history_payload)
+        .transpose()?;
+    let (messages, guidance_unchanged) = prepare_context_messages(messages)?;
+    Ok(Some(PreparedContextSnapshot {
+        current,
+        ring,
+        archive_payload,
+        messages,
+        guidance_unchanged,
+    }))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SNAPSHOT_PREPARATION_HOOK: std::cell::Cell<Option<fn(&Path)>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[derive(PartialEq, Eq)]
+struct ContextSnapshotState {
+    source_message_id: i64,
+    source_generation: i64,
+    fingerprint: String,
+    revision: i64,
+    compression_state: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ContextSnapshotRingEntry {
+    snapshot_id: i64,
+    source_message_id: i64,
+    fingerprint: String,
+    has_payload: bool,
+}
+
+struct PreparedContextSnapshot {
+    current: Option<ContextSnapshotState>,
+    ring: Vec<ContextSnapshotRingEntry>,
+    archive_payload: Option<Vec<u8>>,
+    messages: Vec<ArchivedContextMessage>,
+    guidance_unchanged: bool,
+}
+
+fn read_context_snapshot_state(
+    conn: &Connection,
+    path: &Path,
+) -> io::Result<Option<ContextSnapshotState>> {
+    conn.query_row(
+        "SELECT source_message_id, source_generation, projection_fingerprint,
+                snapshot_revision, compression_state
+         FROM context_snapshot WHERE singleton = 1",
+        [],
+        |row| {
+            Ok(ContextSnapshotState {
+                source_message_id: row.get(0)?,
+                source_generation: row.get(1)?,
+                fingerprint: row.get(2)?,
+                revision: row.get(3)?,
+                compression_state: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| sqlite_error(path, "read context snapshot state", error))
+}
+
+fn read_context_snapshot_ring_state(
+    conn: &Connection,
+    path: &Path,
+) -> io::Result<Vec<ContextSnapshotRingEntry>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT snapshot_id, source_message_id, projection_fingerprint, payload IS NOT NULL
+             FROM context_snapshot_history ORDER BY snapshot_id",
+        )
+        .map_err(|error| sqlite_error(path, "prepare context snapshot ring state", error))?;
+    stmt.query_map([], |row| {
+        Ok(ContextSnapshotRingEntry {
+            snapshot_id: row.get(0)?,
+            source_message_id: row.get(1)?,
+            fingerprint: row.get(2)?,
+            has_payload: row.get(3)?,
+        })
     })
+    .map_err(|error| sqlite_error(path, "read context snapshot ring state", error))?
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|error| sqlite_error(path, "read context snapshot ring state", error))
 }
 
 /// Number of replaced snapshots kept as rewind fallbacks.
@@ -725,20 +916,16 @@ const CONTEXT_SNAPSHOT_HISTORY_KEEP: usize = 8;
 /// but an older projection whose watermark still survives can serve as the
 /// prefix. Keeping several turn boundaries lets consecutive rewinds stay fast
 /// instead of recompressing the whole canonical history.
-fn archive_context_snapshot(conn: &Connection, path: &Path) -> io::Result<()> {
-    let current: Option<(i64, i64, String)> = conn
-        .query_row(
-            "SELECT source_message_id, source_generation, projection_fingerprint
-             FROM context_snapshot WHERE singleton = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .map_err(|error| sqlite_error(path, "read context_snapshot", error))?;
-    let Some((source_message_id, source_generation, fingerprint)) = current else {
+fn archive_context_snapshot(
+    conn: &Connection,
+    path: &Path,
+    prepared: &PreparedContextSnapshot,
+    canonical_generation: i64,
+) -> io::Result<()> {
+    let Some(current) = &prepared.current else {
         return Ok(());
     };
-    if source_generation != history_generation(conn)? {
+    if current.source_generation != canonical_generation {
         // A canonical rewrite already invalidated the projection; it cannot
         // prove coverage of any surviving prefix, and neither can older rows.
         conn.execute("DELETE FROM context_snapshot_history", [])
@@ -755,24 +942,14 @@ fn archive_context_snapshot(conn: &Connection, path: &Path) -> io::Result<()> {
         [],
     )
     .map_err(|error| sqlite_error(path, "drop unpromotable ring entries", error))?;
-    let newest = conn
-        .query_row(
-            "SELECT source_message_id FROM context_snapshot_history
-             ORDER BY source_message_id DESC LIMIT 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(|error| sqlite_error(path, "read context_snapshot_history", error))?;
-    if newest.is_some_and(|watermark| watermark >= source_message_id) {
+    let Some(payload) = &prepared.archive_payload else {
         return Ok(());
-    }
-    let payload = encode_context_history_payload(&read_archived_context_messages(conn, path)?)?;
+    };
     conn.execute(
         "INSERT INTO context_snapshot_history
             (source_message_id, projection_fingerprint, payload)
          VALUES (?1, ?2, ?3)",
-        params![source_message_id, fingerprint, payload],
+        params![current.source_message_id, current.fingerprint, payload],
     )
     .map_err(|error| sqlite_error(path, "save context_snapshot_history", error))?;
     Ok(())
@@ -920,21 +1097,13 @@ pub(super) fn promote_context_snapshot_from_history(
     Ok(true)
 }
 
+/// Serialize the filtered projection before entering the write critical section.
 /// Returns whether guidance filtering preserved every input message.
-fn insert_context_messages(
-    conn: &Connection,
-    path: &Path,
+fn prepare_context_messages(
     messages: &[Message],
-) -> io::Result<bool> {
-    let mut stmt = conn
-        .prepare(
-            "INSERT INTO context_messages
-                (position, role, content, tool_calls, tool_call_id, reasoning_content)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .map_err(|error| sqlite_error(path, "prepare context_messages insert", error))?;
+) -> io::Result<(Vec<ArchivedContextMessage>, bool)> {
     let mut guidance = ToolGuidanceFilter::new(messages);
-    let mut inserted_count = 0;
+    let mut prepared = Vec::with_capacity(messages.len());
     for (position, message) in messages
         .iter()
         .filter(|message| guidance.keep(message))
@@ -948,25 +1117,460 @@ fn insert_context_messages(
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| io::Error::other(error.to_string()))?;
-        stmt.execute(params![
-            position as i64,
-            message.role,
+        prepared.push(ArchivedContextMessage {
+            position: position as i64,
+            role: message.role.clone(),
             content,
             tool_calls,
+            tool_call_id: message.tool_call_id.clone(),
+            reasoning_content: message.reasoning_content.clone(),
+        });
+    }
+    let guidance_unchanged = prepared.len() == messages.len();
+    Ok((prepared, guidance_unchanged))
+}
+
+fn insert_context_messages(
+    conn: &Connection,
+    path: &Path,
+    messages: &[ArchivedContextMessage],
+) -> io::Result<()> {
+    let mut stmt = conn
+        .prepare(
+            "INSERT INTO context_messages
+                (position, role, content, tool_calls, tool_call_id, reasoning_content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .map_err(|error| sqlite_error(path, "prepare context_messages insert", error))?;
+    for message in messages {
+        stmt.execute(params![
+            message.position,
+            message.role,
+            message.content,
+            message.tool_calls,
             message.tool_call_id,
             message.reasoning_content,
         ])
         .map_err(|error| {
             sqlite_error(
                 path,
-                &format!("insert context_messages row {position}"),
+                &format!("insert context_messages row {}", message.position),
                 error,
             )
         })?;
-        inserted_count += 1;
     }
-    Ok(inserted_count == messages.len())
+    Ok(())
 }
+#[cfg(test)]
+mod snapshot_preparation_tests {
+    use super::super::{append_history_sqlite, truncate_messages_sqlite};
+    use super::*;
+
+    const FINGERPRINT: &str = "snapshot-preparation";
+
+    fn message(text: &str) -> Message {
+        Message {
+            role: "assistant".into(),
+            content: serde_json::json!(text),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }
+    }
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("snapshot-preparation-{}", uuid::Uuid::new_v4()));
+            let path = dir.join("history.db");
+            let messages = (0..12)
+                .flat_map(|turn| {
+                    let mut user = message(&format!("question {turn}"));
+                    user.role = "user".into();
+                    [user, message(&format!("answer {turn}"))]
+                })
+                .collect();
+            append_history_sqlite(&path, messages).unwrap();
+            Self { dir, path }
+        }
+
+        fn history(&self) -> ContextHistory {
+            let mut conn = Connection::open(&self.path).unwrap();
+            read_context_history_on_conn(&mut conn, FINGERPRINT).unwrap()
+        }
+
+        fn write(&self, text: &str, source: i64) -> SnapshotStamp {
+            write_context_snapshot_sqlite_with_revision(
+                &self.path,
+                &[message(text)],
+                source,
+                self.history().canonical_generation,
+                FINGERPRINT,
+                None,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .unwrap()
+        }
+
+        fn ring_watermarks(&self) -> Vec<i64> {
+            let conn = Connection::open(&self.path).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT source_message_id FROM context_snapshot_history
+                     ORDER BY source_message_id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            super::super::connection::close_cached_write_conn(&self.path);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn with_preparation_hook<T>(probe: fn(&Path), operation: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SNAPSHOT_PREPARATION_HOOK.with(|hook| hook.set(None));
+            }
+        }
+        SNAPSHOT_PREPARATION_HOOK.with(|hook| {
+            assert!(hook.replace(Some(probe)).is_none());
+        });
+        let _reset = Reset;
+        let result = operation();
+        SNAPSHOT_PREPARATION_HOOK.with(|hook| assert!(hook.get().is_none()));
+        result
+    }
+
+    fn probe_unlocked_preparation(path: &Path) {
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            // The preparing thread waits for this probe, so acquisition proves
+            // it owns neither lock. The deadline bounds a broken implementation
+            // without making elapsed time a test assertion.
+            with_session_state_lock_until(&path, Instant::now() + Duration::from_secs(5), || {
+                let mut conn = Connection::open(&path).unwrap();
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                assert_eq!(read_archived_context_messages(&tx, &path).unwrap().len(), 1);
+                tx.commit().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn context_snapshot_preparation_releases_lock_before_gzip_and_rows() {
+        let fixture = Fixture::new();
+        fixture.write("old ☃", 2);
+        let stamp = with_preparation_hook(probe_unlocked_preparation, || fixture.write("new ☃", 4));
+        assert_eq!(stamp.snapshot_revision, 2);
+        assert_eq!(fixture.ring_watermarks(), vec![2]);
+        assert_eq!(fixture.history().messages[0].content, "new ☃");
+    }
+
+    fn competing_snapshot_write(path: &Path) {
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            assert!(
+                write_context_snapshot_sqlite_with_busy_timeout(
+                    &path,
+                    &[message("competing")],
+                    4,
+                    0,
+                    FINGERPRINT,
+                    Duration::from_secs(5),
+                )
+                .unwrap()
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn context_snapshot_preparation_preserves_cas_and_retries_unconditional_races() {
+        for conditional in [false, true] {
+            let fixture = Fixture::new();
+            let original = fixture.write("original", 2);
+            let expected = conditional.then_some(original.snapshot_revision);
+            let raced = with_preparation_hook(competing_snapshot_write, || {
+                write_context_snapshot_sqlite_with_revision(
+                    &fixture.path,
+                    &[message("prepared")],
+                    6,
+                    original.canonical_generation,
+                    FINGERPRINT,
+                    expected,
+                    None,
+                    Duration::from_secs(5),
+                )
+                .unwrap()
+            });
+            if conditional {
+                assert!(raced.is_none());
+            } else {
+                let accepted = raced.expect("a valid unconditional writer recaptures its fallback");
+                assert_eq!(accepted.canonical_generation, original.canonical_generation);
+                assert_eq!(accepted.snapshot_revision, original.snapshot_revision + 2);
+            }
+            let current = fixture.history();
+            assert_eq!(current.canonical_generation, original.canonical_generation);
+            assert_eq!(
+                current.snapshot_revision,
+                original.snapshot_revision + if conditional { 1 } else { 2 }
+            );
+            assert_eq!(
+                current.messages[0].content,
+                if conditional { "competing" } else { "prepared" }
+            );
+            assert_eq!(
+                fixture.ring_watermarks(),
+                if conditional { vec![2] } else { vec![2, 4] }
+            );
+            assert!(
+                !write_context_snapshot_sqlite_if_revision(
+                    &fixture.path,
+                    &[message("still stale")],
+                    6,
+                    original.canonical_generation,
+                    FINGERPRINT,
+                    original.snapshot_revision,
+                    Duration::from_secs(5),
+                )
+                .unwrap()
+            );
+            let retried = fixture.write("retried", 6);
+            assert_eq!(retried.snapshot_revision, current.snapshot_revision + 1);
+            assert_eq!(
+                fixture.ring_watermarks(),
+                if conditional {
+                    vec![2, 4]
+                } else {
+                    vec![2, 4, 6]
+                }
+            );
+            assert_eq!(fixture.history().messages[0].content, "retried");
+        }
+    }
+
+    fn competing_canonical_append(path: &Path) {
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            with_session_state_lock_until(
+                &path,
+                Instant::now() + Duration::from_secs(5),
+                || Ok(()),
+            )
+            .unwrap();
+            append_history_sqlite(&path, vec![message("appended tail")]).unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn context_snapshot_preparation_allows_canonical_append_and_merges_tail() {
+        let fixture = Fixture::new();
+        let original = fixture.write("original", 2);
+        let written = with_preparation_hook(competing_canonical_append, || {
+            write_context_snapshot_sqlite_with_revision(
+                &fixture.path,
+                &[message("prepared")],
+                24,
+                original.canonical_generation,
+                FINGERPRINT,
+                Some(original.snapshot_revision),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .unwrap()
+        });
+        assert_eq!(written.snapshot_revision, original.snapshot_revision + 1);
+        let after = fixture.history();
+        assert_eq!(after.canonical_generation, original.canonical_generation);
+        assert_eq!(after.source_message_id, 25);
+        assert_eq!(
+            after.messages,
+            vec![message("prepared"), message("appended tail")]
+        );
+        assert!(!after.snapshot_is_current);
+        assert_eq!(fixture.ring_watermarks(), vec![2]);
+    }
+
+    fn rewind_to_two(path: &Path) {
+        competing_rewind(path, 2);
+    }
+
+    fn rewind_to_four(path: &Path) {
+        competing_rewind(path, 4);
+    }
+
+    fn competing_rewind(path: &Path, keep: usize) {
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            with_session_state_lock_until(
+                &path,
+                Instant::now() + Duration::from_secs(5),
+                || Ok(()),
+            )
+            .unwrap();
+            truncate_messages_sqlite(&path, keep).unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn context_snapshot_preparation_rejects_rewind_and_preserves_fallback() {
+        for (probe, retained) in [
+            (rewind_to_two as fn(&Path), "older"),
+            (rewind_to_four as fn(&Path), "current"),
+        ] {
+            let fixture = Fixture::new();
+            fixture.write("older", 2);
+            let before = fixture.write("current", 4);
+            let raced = with_preparation_hook(probe, || {
+                write_context_snapshot_sqlite_with_revision(
+                    &fixture.path,
+                    &[message("removed work")],
+                    6,
+                    before.canonical_generation,
+                    FINGERPRINT,
+                    Some(before.snapshot_revision),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .unwrap()
+            });
+            assert!(raced.is_none());
+            let after = fixture.history();
+            assert!(after.canonical_generation > before.canonical_generation);
+            assert!(after.snapshot_is_current);
+            assert_eq!(after.messages.len(), 1);
+            assert_eq!(after.messages[0].content, retained);
+            assert_eq!(fixture.ring_watermarks(), vec![2]);
+        }
+    }
+
+    fn competing_ring_write(path: &Path) {
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let payload = encode_context_history_payload(&[]).unwrap();
+            with_session_state_lock_until(&path, Instant::now() + Duration::from_secs(5), || {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute(
+                    "INSERT INTO context_snapshot_history
+                        (source_message_id, projection_fingerprint, payload)
+                     VALUES (1, ?1, ?2)",
+                    params![FINGERPRINT, payload],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn context_snapshot_preparation_revalidates_ring_metadata() {
+        let fixture = Fixture::new();
+        let original = fixture.write("original", 2);
+        let raced = with_preparation_hook(competing_ring_write, || {
+            write_context_snapshot_sqlite_with_revision(
+                &fixture.path,
+                &[message("prepared")],
+                4,
+                original.canonical_generation,
+                FINGERPRINT,
+                Some(original.snapshot_revision),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap()
+        });
+        let accepted = raced.expect("a ring change does not invalidate the caller's revision");
+        assert_eq!(accepted.canonical_generation, original.canonical_generation);
+        assert_eq!(accepted.snapshot_revision, original.snapshot_revision + 1);
+        assert_eq!(
+            fixture.history().snapshot_revision,
+            original.snapshot_revision + 1
+        );
+        assert_eq!(fixture.history().messages[0].content, "prepared");
+        assert_eq!(fixture.ring_watermarks(), vec![1, 2]);
+        fixture.write("retried", 4);
+        assert_eq!(fixture.ring_watermarks(), vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn context_snapshot_preparation_gzip_preserves_rows_and_bounded_ring() {
+        let fixture = Fixture::new();
+        fixture.write("older ☃", 2);
+        let conn = Connection::open(&fixture.path).unwrap();
+        conn.execute(
+            "UPDATE context_messages
+             SET content = ?1, tool_calls = ?2, tool_call_id = ?3, reasoning_content = ?4",
+            params!["  \"older ☃\"  ", " [] ", "call-old", "reasoning ☃"],
+        )
+        .unwrap();
+        let original = read_archived_context_messages(&conn, &fixture.path).unwrap();
+        drop(conn);
+        fixture.write("newer", 4);
+        let conn = Connection::open(&fixture.path).unwrap();
+        let payload: Vec<u8> = conn
+            .query_row(
+                "SELECT payload FROM context_snapshot_history WHERE source_message_id = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let restored = decode_context_history_payload(&payload).unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+        drop(conn);
+        for source in (6..=24).step_by(2) {
+            fixture.write(&format!("snapshot {source}"), source);
+        }
+        assert_eq!(
+            fixture.ring_watermarks(),
+            vec![8, 10, 12, 14, 16, 18, 20, 22]
+        );
+        fixture.write("same watermark", 24);
+        let archived_once = fixture.ring_watermarks();
+        fixture.write("same watermark again", 24);
+        assert_eq!(fixture.ring_watermarks(), archived_once);
+        assert_eq!(archived_once.len(), CONTEXT_SNAPSHOT_HISTORY_KEEP);
+        truncate_messages_sqlite(&fixture.path, 22).unwrap();
+        let promoted = fixture.history();
+        assert!(promoted.snapshot_is_current);
+        assert_eq!(promoted.messages[0].content, "snapshot 22");
+    }
+}
+
 pub(in crate::ai) fn build_message_arr_sqlite(
     history_count: usize,
     history_file: &Path,

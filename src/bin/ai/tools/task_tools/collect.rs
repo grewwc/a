@@ -1,4 +1,5 @@
 use super::*;
+use rust_tools::commonw::{FastMap, FastSet};
 
 /// After a successful spawn, writes a placeholder audit record (delivered_at=0); when the result
 /// is delivered, `record_delivered_task_evidence` overwrites the status fields for the same
@@ -36,34 +37,6 @@ pub(super) fn record_uncollected_terminal_status(session_id: &str, task_id: &str
         task_id,
         status,
     );
-}
-
-fn persist_rendered_task_evidence_with_report(
-    task_id: &str,
-    entry: &AsyncTaskEntry,
-    status: &str,
-    rendered: &str,
-    report: &TaskReportTask,
-    scheduler_mailbox_start: Option<usize>,
-) -> Result<(), String> {
-    let Some(history_file) = task_evidence_history_file(entry) else {
-        return Ok(());
-    };
-    crate::ai::history::record_task_collection(
-        &history_file,
-        &entry.session_id,
-        crate::ai::history::DeliveredTaskEvidence {
-            task_id,
-            description: &entry.description,
-            agent_name: &entry.agent_name,
-            model: &entry.model,
-            status,
-            payload: rendered,
-        },
-        Some(report),
-        scheduler_mailbox_start,
-    )
-    .map_err(|error| format!("failed to persist task evidence for {task_id}: {error}"))
 }
 
 fn task_evidence_history_file(entry: &AsyncTaskEntry) -> Option<PathBuf> {
@@ -278,13 +251,16 @@ pub(super) fn collect_ready_task_batch(
         {
             return Ok(());
         }
-        for (task_id, entry) in tracked {
-            match drain_task_result(
-                os,
-                task_id,
-                entry,
-                "subagent result collected during wake-up",
-            ) {
+        let outcomes = drain_task_results(
+            os,
+            tracked
+                .iter()
+                .map(|(task_id, entry)| (task_id.as_str(), entry)),
+            "subagent result collected during wake-up",
+            false,
+        );
+        for ((task_id, _), outcome) in tracked.iter().zip(outcomes) {
+            match outcome {
                 Ok(Some(collected)) => {
                     batch.rendered.push(collected.rendered);
                     batch.finished_ids.push(task_id.clone());
@@ -320,6 +296,296 @@ pub(super) fn drain_task_result(
     entry: &AsyncTaskEntry,
     cleanup_reason: &str,
 ) -> Result<Option<DrainedTaskResult>, String> {
+    drain_task_results(os, [(task_id, entry)], cleanup_reason, true)
+        .pop()
+        .expect("one task outcome")
+        .map(|collected| {
+            collected.map(|collected| DrainedTaskResult {
+                result: collected.result.expect("full single task result retained"),
+                rendered: collected.rendered,
+            })
+        })
+}
+
+struct PreparedTaskCollection {
+    result: Option<StoredTaskResult>,
+    status: String,
+    rendered: String,
+    report: TaskReportTask,
+    history_file: Option<PathBuf>,
+    scheduler_mailbox_start: Option<usize>,
+    persist: bool,
+    consume: bool,
+}
+
+enum PreparedTaskOutcome {
+    Pending {
+        report: TaskReportTask,
+        observation_error: Option<String>,
+    },
+    Ready(PreparedTaskCollection),
+}
+
+impl PreparedTaskOutcome {
+    fn as_ready(&self) -> Option<&PreparedTaskCollection> {
+        match self {
+            Self::Ready(prepared) => Some(prepared),
+            Self::Pending { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TaskCollectionStage {
+    BeforePrepare,
+    Pending,
+}
+
+pub(super) struct CollectedTaskResult {
+    pub(super) result: Option<StoredTaskResult>,
+    pub(super) status: String,
+    pub(super) rendered: String,
+}
+
+pub(super) fn collection_error_with_results(mut error: String, rendered: &[String]) -> String {
+    if !rendered.is_empty() {
+        error.push_str("\n\n[Task results collected before the error]\n");
+        error.push_str(&rendered.join("\n\n---\n\n"));
+    }
+    error
+}
+
+/// Stage results without consuming IPC, save each storage/session group once, and
+/// only then finalize successful rows. Render-only callers do not retain raw results.
+pub(super) fn drain_task_results<'a>(
+    os: &mut dyn Kernel,
+    tracked: impl IntoIterator<Item = (&'a str, &'a AsyncTaskEntry)>,
+    cleanup_reason: &str,
+    retain_result: bool,
+) -> Vec<Result<Option<CollectedTaskResult>, String>> {
+    drain_task_results_with_observer(os, tracked, cleanup_reason, retain_result, |_, _, _, _| {
+        Ok(())
+    })
+}
+
+/// Observe each task within its dependency wave, before later-wave cleanup.
+pub(super) fn drain_task_results_with_observer<'a>(
+    os: &mut dyn Kernel,
+    tracked: impl IntoIterator<Item = (&'a str, &'a AsyncTaskEntry)>,
+    cleanup_reason: &str,
+    retain_result: bool,
+    mut observer: impl FnMut(
+        &mut dyn Kernel,
+        &str,
+        &AsyncTaskEntry,
+        TaskCollectionStage,
+    ) -> Result<(), String>,
+) -> Vec<Result<Option<CollectedTaskResult>, String>> {
+    let tracked = tracked.into_iter().collect::<Vec<_>>();
+    let mut outcomes = Vec::with_capacity(tracked.len());
+    let mut start = 0;
+    while start < tracked.len() {
+        // A prior cleanup can change a duplicate's channel or a descendant's state.
+        // Preserve sequential sampling for those accepted snapshots using ordered waves.
+        let end = start + independent_task_wave_len(os, &tracked[start..]);
+        outcomes.extend(drain_task_result_wave(
+            os,
+            &tracked[start..end],
+            cleanup_reason,
+            retain_result,
+            &mut observer,
+        ));
+        start = end;
+    }
+    outcomes
+}
+
+fn independent_task_wave_len(os: &dyn Kernel, tracked: &[(&str, &AsyncTaskEntry)]) -> usize {
+    if tracked.len() < 2 {
+        return tracked.len();
+    }
+    let (first_id, first) = tracked[0];
+    let Some(first_parents) = task_ancestor_chain(os, first.pid) else {
+        return 1;
+    };
+    let mut ids = FastSet::default();
+    let mut pids = FastSet::default();
+    let mut owners = FastSet::default();
+    let mut channels = FastSet::default();
+    let mut futexes = FastSet::default();
+    let mut ancestors = FastSet::default();
+    ids.insert(first_id);
+    pids.insert(first.pid);
+    owners.insert(first.owner_pid);
+    channels.insert(first.result_channel_id);
+    futexes.insert(first.completion_futex_addr);
+    ancestors.extend(first_parents);
+    let mut len = 1;
+    for &(task_id, entry) in &tracked[1..] {
+        if ids.contains(task_id)
+            || pids.contains(&entry.pid)
+            || owners.contains(&entry.pid)
+            || pids.contains(&entry.owner_pid)
+            || channels.contains(&entry.result_channel_id)
+            || futexes.contains(&entry.completion_futex_addr)
+            || ancestors.contains(&entry.pid)
+        {
+            break;
+        }
+        let Some(parents) = task_ancestor_chain(os, entry.pid) else {
+            break;
+        };
+        if parents.iter().any(|parent| pids.contains(parent)) {
+            break;
+        }
+        ids.insert(task_id);
+        pids.insert(entry.pid);
+        owners.insert(entry.owner_pid);
+        channels.insert(entry.result_channel_id);
+        futexes.insert(entry.completion_futex_addr);
+        ancestors.extend(parents);
+        len += 1;
+    }
+    len
+}
+
+fn task_ancestor_chain(os: &dyn Kernel, mut pid: u64) -> Option<Vec<u64>> {
+    let mut parents = Vec::new();
+    let mut visited = FastSet::default();
+    while visited.insert(pid) {
+        let Some(parent) = os.get_process(pid).and_then(|process| process.parent_pid) else {
+            return Some(parents);
+        };
+        parents.push(parent);
+        pid = parent;
+    }
+    // A malformed ancestry cannot establish independent cleanup.
+    None
+}
+
+fn drain_task_result_wave(
+    os: &mut dyn Kernel,
+    tracked: &[(&str, &AsyncTaskEntry)],
+    cleanup_reason: &str,
+    retain_result: bool,
+    observer: &mut impl FnMut(
+        &mut dyn Kernel,
+        &str,
+        &AsyncTaskEntry,
+        TaskCollectionStage,
+    ) -> Result<(), String>,
+) -> Vec<Result<Option<CollectedTaskResult>, String>> {
+    let mut staged = tracked
+        .iter()
+        .map(|(task_id, entry)| {
+            observer(os, task_id, entry, TaskCollectionStage::BeforePrepare)?;
+            let mut prepared = prepare_task_collection(os, task_id, entry, retain_result)?;
+            if let PreparedTaskOutcome::Pending {
+                observation_error, ..
+            } = &mut prepared
+            {
+                *observation_error =
+                    observer(os, task_id, entry, TaskCollectionStage::Pending).err();
+            }
+            Ok(prepared)
+        })
+        .collect::<Vec<_>>();
+    let mut groups = FastMap::<(PathBuf, String), Vec<usize>>::default();
+    for (index, ((_, entry), prepared)) in tracked.iter().zip(&staged).enumerate() {
+        if let Ok(PreparedTaskOutcome::Ready(prepared)) = prepared
+            && prepared.persist
+            && let Some(history_file) = &prepared.history_file
+        {
+            groups
+                .entry((history_file.clone(), entry.session_id.clone()))
+                .or_default()
+                .push(index);
+        }
+    }
+    for ((history_file, session_id), indices) in groups {
+        let rows = indices
+            .iter()
+            .map(|&index| {
+                let (task_id, entry) = tracked[index];
+                let prepared = staged[index].as_ref().unwrap().as_ready().unwrap();
+                crate::ai::history::TaskCollection {
+                    evidence: crate::ai::history::DeliveredTaskEvidence {
+                        task_id,
+                        description: &entry.description,
+                        agent_name: &entry.agent_name,
+                        model: &entry.model,
+                        status: &prepared.status,
+                        payload: &prepared.rendered,
+                    },
+                    report: Some(&prepared.report),
+                    scheduler_mailbox_start: prepared.scheduler_mailbox_start,
+                }
+            })
+            .collect::<Vec<_>>();
+        let saved =
+            crate::ai::history::record_task_collection_batch(&history_file, &session_id, &rows);
+        drop(rows);
+        match saved {
+            Ok(saved) => {
+                for (index, outcome) in indices.into_iter().zip(saved) {
+                    if let Err(error) = outcome {
+                        staged[index] = Err(format!(
+                            "failed to persist task evidence for {}: {error}",
+                            tracked[index].0
+                        ));
+                    }
+                }
+            }
+            Err(error) => {
+                for index in indices {
+                    staged[index] = Err(format!(
+                        "failed to persist task evidence for {}: {error}",
+                        tracked[index].0
+                    ));
+                }
+            }
+        }
+    }
+    // All group checkpoints have completed before any IPC consume or cleanup.
+    tracked
+        .iter()
+        .zip(staged)
+        .map(|((task_id, entry), prepared)| match prepared? {
+            PreparedTaskOutcome::Pending {
+                report,
+                observation_error,
+            } => {
+                record_report_task(report);
+                observation_error.map_or(Ok(None), Err)
+            }
+            PreparedTaskOutcome::Ready(prepared) => {
+                record_report_task(prepared.report);
+                if prepared.consume
+                    && read_task_result(os, entry.result_channel_id, true)?.is_none()
+                {
+                    return Err(format!(
+                        "task result for {task_id} disappeared after durable persistence"
+                    ));
+                }
+                mark_task_retry_status(task_id, &prepared.status);
+                lock_unpoisoned(&TASK_PROGRESS_REGISTRY).take(&task_id.to_string());
+                cleanup_collected_task(os, entry, cleanup_reason);
+                Ok(Some(CollectedTaskResult {
+                    result: prepared.result,
+                    status: prepared.status,
+                    rendered: prepared.rendered,
+                }))
+            }
+        })
+        .collect()
+}
+
+fn prepare_task_collection(
+    os: &mut dyn Kernel,
+    task_id: &str,
+    entry: &AsyncTaskEntry,
+    retain_result: bool,
+) -> Result<PreparedTaskOutcome, String> {
     let history_file = task_evidence_history_file(entry);
     let read_saved_report = |history_file: &std::path::Path| {
         crate::ai::history::read_task_collection_report(history_file, &entry.session_id, task_id)
@@ -363,41 +629,33 @@ pub(super) fn drain_task_result(
                 &mut rendered,
                 previous_mailbox_start,
             )?;
-            if !delivered || mailbox_start.is_some() {
-                persist_rendered_task_evidence_with_report(
-                    task_id,
-                    entry,
-                    &status,
-                    &rendered,
-                    &report,
-                    mailbox_start,
-                )?;
-            }
-            let verification = report.verification.clone();
-            let cancel_reason = report.cancel_reason.clone();
-            let partial_output = report.partial_output.clone();
-            record_report_task(report);
-            mark_task_retry_status(task_id, &status);
-            lock_unpoisoned(&TASK_PROGRESS_REGISTRY).take(&task_id.to_string());
-            cleanup_collected_task(os, entry, cleanup_reason);
-            return Ok(Some(DrainedTaskResult {
-                result: StoredTaskResult {
-                    status,
-                    output: rendered.clone(),
-                    error: None,
-                    cancel_reason,
-                    partial_output,
-                    progress: None,
-                    backend_session: None,
-                    verification,
-                },
+            let result = retain_result.then(|| StoredTaskResult {
+                status: status.clone(),
+                output: rendered.clone(),
+                error: None,
+                cancel_reason: report.cancel_reason.clone(),
+                partial_output: report.partial_output.clone(),
+                progress: None,
+                backend_session: None,
+                verification: report.verification.clone(),
+            });
+            return Ok(PreparedTaskOutcome::Ready(PreparedTaskCollection {
+                result,
+                status,
                 rendered,
+                report,
+                history_file: Some(history_file.to_path_buf()),
+                scheduler_mailbox_start: mailbox_start,
+                persist: !delivered || mailbox_start.is_some(),
+                consume: false,
             }));
         }
         if is_task_pending(os, entry.pid)? {
             let (status, active) = task_state_snapshot(os, entry.result_channel_id, entry.pid)?;
-            record_report_task(TaskReportTask::from_entry(task_id, entry, status, active));
-            return Ok(None);
+            return Ok(PreparedTaskOutcome::Pending {
+                report: TaskReportTask::from_entry(task_id, entry, status, active),
+                observation_error: None,
+            });
         }
         let result = StoredTaskResult {
             status: TaskTerminalStatus::Failed.as_str().to_string(),
@@ -427,19 +685,16 @@ pub(super) fn drain_task_result(
             None,
         )?;
         let report = TaskReportTask::terminal(task_id, entry, &result);
-        persist_rendered_task_evidence_with_report(
-            task_id,
-            entry,
-            &result.status,
-            &rendered,
-            &report,
-            mailbox_start,
-        )?;
-        record_report_task(report);
-        mark_task_retry_status(task_id, &result.status);
-        lock_unpoisoned(&TASK_PROGRESS_REGISTRY).take(&task_id.to_string());
-        cleanup_collected_task(os, entry, cleanup_reason);
-        return Ok(Some(DrainedTaskResult { result, rendered }));
+        return Ok(PreparedTaskOutcome::Ready(PreparedTaskCollection {
+            status: result.status.clone(),
+            result: retain_result.then_some(result),
+            rendered,
+            report,
+            history_file,
+            scheduler_mailbox_start: mailbox_start,
+            persist: true,
+            consume: false,
+        }));
     };
 
     // A checkpoint failure can leave the channel intact after the ledger committed.
@@ -469,24 +724,16 @@ pub(super) fn drain_task_result(
         &mut rendered,
         previous_mailbox_start,
     )?;
-    persist_rendered_task_evidence_with_report(
-        task_id,
-        entry,
-        &result.status,
-        &rendered,
-        &report,
-        mailbox_start,
-    )?;
-    record_report_task(report);
-    if read_task_result(os, entry.result_channel_id, true)?.is_none() {
-        return Err(format!(
-            "task result for {task_id} disappeared after durable persistence"
-        ));
-    }
-    mark_task_retry_status(task_id, &result.status);
-    lock_unpoisoned(&TASK_PROGRESS_REGISTRY).take(&task_id.to_string());
-    cleanup_collected_task(os, entry, cleanup_reason);
-    Ok(Some(DrainedTaskResult { result, rendered }))
+    Ok(PreparedTaskOutcome::Ready(PreparedTaskCollection {
+        status: result.status.clone(),
+        result: retain_result.then_some(result),
+        rendered,
+        report,
+        history_file,
+        scheduler_mailbox_start: mailbox_start,
+        persist: true,
+        consume: true,
+    }))
 }
 
 pub(super) enum OwnedTaskPoll {
@@ -506,63 +753,132 @@ pub(super) enum OwnedTaskPoll {
 /// graph executor does not build a second subagent result protocol and cannot
 /// bypass the durable evidence that context rebuild depends on.
 pub(super) fn poll_owned_task_result(task_id: &str) -> Result<OwnedTaskPoll, String> {
-    let current_session_id = crate::ai::driver::runtime_ctx::current_session_id_or_empty();
-    let current_owner_pid = current_task_owner_pid()?;
-    let entry = {
-        let registry = lock_task_registry();
-        registry.get_ref(&task_id.to_string()).cloned()
-    };
-    let Some(entry) = entry else {
-        // An earlier poll can persist evidence and remove the entry before a
-        // Team/Graph checkpoint is saved. Replay that terminal evidence so a
-        // later poll can rebuild the checkpoint; missing evidence remains an error.
-        if let Some((status, payload)) =
-            read_persisted_task_evidence_status(&current_session_id, task_id)?
-        {
-            return Ok(OwnedTaskPoll::Terminal {
-                result: StoredTaskResult {
-                    status,
-                    output: payload.clone(),
-                    error: None,
-                    cancel_reason: None,
-                    partial_output: None,
-                    progress: None,
-                    backend_session: None,
-                    verification: None,
-                },
-                rendered: payload,
-            });
+    poll_owned_task_results([task_id])
+        .pop()
+        .expect("one owned task outcome")
+}
+
+/// Poll independent tasks together, retaining input order and per-task errors.
+pub(super) fn poll_owned_task_results<'a>(
+    task_ids: impl IntoIterator<Item = &'a str>,
+) -> Vec<Result<OwnedTaskPoll, String>> {
+    let task_ids = task_ids.into_iter().collect::<Vec<_>>();
+    let mut outcomes = Vec::with_capacity(task_ids.len());
+    let mut start = 0;
+    while start < task_ids.len() {
+        let mut seen = FastSet::default();
+        let mut end = start;
+        while end < task_ids.len() && seen.insert(task_ids[end]) {
+            end += 1;
         }
-        return Err(format!("Unknown graph-managed task_id: {task_id}"));
+        // A repeated id must observe registry removal from its previous poll.
+        outcomes.extend(poll_owned_task_batch(&task_ids[start..end]));
+        start = end;
+    }
+    outcomes
+}
+
+fn poll_owned_task_batch(task_ids: &[&str]) -> Vec<Result<OwnedTaskPoll, String>> {
+    let current_session_id = crate::ai::driver::runtime_ctx::current_session_id_or_empty();
+    let current_owner_pid = match current_task_owner_pid() {
+        Ok(owner) => owner,
+        Err(error) => return task_ids.iter().map(|_| Err(error.clone())).collect(),
     };
-    if !task_entry_owned_by(&entry, &current_session_id, current_owner_pid) {
-        return Err(format!(
-            "Task {task_id} is not owned by the current process/session"
-        ));
+    let entries = {
+        let registry = lock_task_registry();
+        task_ids
+            .iter()
+            .map(|task_id| registry.get_ref(&task_id.to_string()).cloned())
+            .collect::<Vec<_>>()
+    };
+    let mut outcomes = task_ids.iter().map(|_| None).collect::<Vec<_>>();
+    let mut tracked = Vec::new();
+    for (index, (&task_id, entry)) in task_ids.iter().zip(entries).enumerate() {
+        let Some(entry) = entry else {
+            // A prior collection can remove the registry entry before the
+            // graph checkpoint is saved; durable terminal evidence is replayable.
+            outcomes[index] = Some(
+                read_persisted_task_evidence_status(&current_session_id, task_id).and_then(
+                    |saved| match saved {
+                        Some((status, payload)) => Ok(OwnedTaskPoll::Terminal {
+                            result: StoredTaskResult {
+                                status,
+                                output: payload.clone(),
+                                error: None,
+                                cancel_reason: None,
+                                partial_output: None,
+                                progress: None,
+                                backend_session: None,
+                                verification: None,
+                            },
+                            rendered: payload,
+                        }),
+                        None => Err(format!("Unknown graph-managed task_id: {task_id}")),
+                    },
+                ),
+            );
+            continue;
+        };
+        if !task_entry_owned_by(&entry, &current_session_id, current_owner_pid) {
+            outcomes[index] = Some(Err(format!(
+                "Task {task_id} is not owned by the current process/session"
+            )));
+            continue;
+        }
+        tracked.push((index, task_id, entry));
     }
-
-    let poll = with_os_kernel(|os| {
-        let collected = drain_task_result(
-            os,
-            task_id,
-            &entry,
-            "subagent result collected by agent graph",
-        )?;
-        Ok(match collected {
-            Some(collected) => OwnedTaskPoll::Terminal {
-                result: collected.result,
-                rendered: collected.rendered,
-            },
-            None => OwnedTaskPoll::Pending {
-                state: task_state_string(os, entry.result_channel_id, entry.pid)?,
-            },
-        })
-    });
-
-    if matches!(&poll, Ok(OwnedTaskPoll::Terminal { .. })) {
-        remove_task_entry(task_id);
+    if !tracked.is_empty() {
+        let polls = with_os_kernel(|os| {
+            let mut pending_states = Vec::new();
+            let collected = drain_task_results_with_observer(
+                os,
+                tracked.iter().map(|(_, task_id, entry)| (*task_id, entry)),
+                "subagent result collected by agent graph",
+                true,
+                |os, _, entry, stage| {
+                    if stage == TaskCollectionStage::Pending {
+                        pending_states.push(task_state_string(
+                            os,
+                            entry.result_channel_id,
+                            entry.pid,
+                        )?);
+                    }
+                    Ok(())
+                },
+            );
+            let mut pending_states = pending_states.into_iter();
+            Ok(collected
+                .into_iter()
+                .map(|collected| {
+                    collected.and_then(|collected| match collected {
+                        Some(collected) => Ok(OwnedTaskPoll::Terminal {
+                            result: collected.result.expect("full owned task result retained"),
+                            rendered: collected.rendered,
+                        }),
+                        None => Ok(OwnedTaskPoll::Pending {
+                            state: pending_states
+                                .next()
+                                .expect("every pending task was observed"),
+                        }),
+                    })
+                })
+                .collect::<Vec<_>>())
+        });
+        let polls = match polls {
+            Ok(polls) => polls,
+            Err(error) => tracked.iter().map(|_| Err(error.clone())).collect(),
+        };
+        for ((index, task_id, _), poll) in tracked.into_iter().zip(polls) {
+            if matches!(&poll, Ok(OwnedTaskPoll::Terminal { .. })) {
+                remove_task_entry(task_id);
+            }
+            outcomes[index] = Some(poll);
+        }
     }
-    poll
+    outcomes
+        .into_iter()
+        .map(|outcome| outcome.expect("every owned task has an outcome"))
+        .collect()
 }
 
 /// After collecting a terminal result, release all IPC and terminate and reap

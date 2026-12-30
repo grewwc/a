@@ -6,7 +6,7 @@
 //! leaf subagent, avoiding a second resident-process source of truth or breaking the depth guard.
 
 use super::{
-    OwnedTaskPoll, execute_task_cancel, poll_owned_task_result, prepare_subagent_task,
+    OwnedTaskPoll, execute_task_cancel, poll_owned_task_results, prepare_subagent_task,
     spawn_subagent_kernel_task,
 };
 use crate::ai::tools::registry::common::{
@@ -1051,9 +1051,10 @@ pub(super) fn collect_team_results(team: &mut TeamState) -> Result<Vec<String>, 
                 .flatten()
         })
         .collect::<Vec<_>>();
+    let polls = poll_owned_task_results(running.iter().map(|(_, runtime)| runtime.as_str()));
     let mut collected = Vec::new();
-    for (task_id, runtime_task_id) in running {
-        match poll_owned_task_result(&runtime_task_id) {
+    for ((task_id, runtime_task_id), poll) in running.into_iter().zip(polls) {
+        match poll {
             Ok(OwnedTaskPoll::Pending { state }) => {
                 update_team_runtime_state(team, &task_id, state);
             }

@@ -124,6 +124,13 @@ pub(super) fn content_sha256_hex(content: &[u8]) -> String {
 
 const BATCH_SEPARATOR: &str = "\n---\n\n";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArchiveBatchHint {
+    /// Byte offset of the payload, immediately after its separator.
+    offset: u64,
+    len: u64,
+}
+
 pub(super) struct OverflowSink {
     path: PathBuf,
     buffer: String,
@@ -131,8 +138,8 @@ pub(super) struct OverflowSink {
     /// `start_batch`; everything from here on is the stable batch payload used
     /// for sha256 fingerprint dedup in `flush`.
     payload_offset: usize,
-    /// The sidecar fingerprints select candidates for exact on-disk validation.
-    seen_payloads: rustc_hash::FxHashSet<String>,
+    /// Digests and optional ranges select candidates, never establish byte truth.
+    seen_payloads: rustc_hash::FxHashMap<String, Option<ArchiveBatchHint>>,
     seen_payloads_loaded: bool,
 }
 
@@ -143,13 +150,12 @@ impl OverflowSink {
             path,
             buffer: String::new(),
             payload_offset: 0,
-            seen_payloads: rustc_hash::FxHashSet::default(),
+            seen_payloads: rustc_hash::FxHashMap::default(),
             seen_payloads_loaded: false,
         }
     }
 
-    /// Sidecar next to the history file listing SHA-256 digests of known appended
-    /// payloads, one per line.
+    /// Append-only sidecar with legacy digest rows and versioned byte-range hints.
     fn fingerprint_index_path(&self) -> PathBuf {
         PathBuf::from(format!("{}.fingerprints", self.path.to_string_lossy()))
     }
@@ -266,28 +272,50 @@ impl OverflowSink {
         }
         if !self.seen_payloads_loaded {
             self.seen_payloads_loaded = true;
-            let index = fs::read(self.fingerprint_index_path()).unwrap_or_default();
-            self.seen_payloads.extend(
-                index
-                    .split(|byte| *byte == b'\n')
-                    .filter_map(|line| std::str::from_utf8(line).ok())
-                    .map(str::trim)
-                    .filter(|line| {
-                        line.len() == 64 && line.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    })
-                    .map(str::to_owned),
-            );
+            let index = read_fingerprints(&self.fingerprint_index_path()).unwrap_or_default();
+            for (digest, hint) in index
+                .split(|byte| *byte == b'\n')
+                .filter_map(parse_fingerprint)
+            {
+                // A damaged or legacy row must not erase an earlier range.
+                let entry = self.seen_payloads.entry(digest).or_insert(None);
+                if hint.is_some() {
+                    *entry = hint;
+                }
+            }
         }
+        let Ok(metadata) = archive.metadata() else {
+            return false;
+        };
+        let archive_len = metadata.len();
         let digest = content_sha256_hex(payload);
-        if self.seen_payloads.contains(&digest) {
-            match contains_archived_batch(&mut archive, payload) {
-                Ok(true) => return true,
+        if let Some(hint) = self.seen_payloads.get(&digest).copied() {
+            match find_archived_batch(&mut archive, archive_len, payload, hint) {
+                Ok(Some(found)) => {
+                    // A previous append could have failed during sync even if
+                    // all bytes are readable. Repair hints only after durability.
+                    if archive.sync_data().is_err() {
+                        return false;
+                    }
+                    if hint != Some(found) {
+                        self.seen_payloads.insert(digest.clone(), Some(found));
+                        let _ = append_fingerprint(&self.fingerprint_index_path(), &digest, found);
+                    }
+                    return true;
+                }
                 // The body may have been lost while the index survived. Append
                 // the complete batch, retaining every byte already on disk.
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(_) => return false,
             }
         }
+        let Some(offset) = archive_len.checked_add(payload_start as u64) else {
+            return false;
+        };
+        let hint = ArchiveBatchHint {
+            offset,
+            len: payload.len() as u64,
+        };
         if archive
             .write_all(self.buffer.as_bytes())
             .and_then(|()| archive.sync_data())
@@ -296,9 +324,8 @@ impl OverflowSink {
             return false;
         }
         // An index failure only loses a deduplication hint.
-        if self.seen_payloads.insert(digest.clone()) {
-            let _ = append_fingerprint(&self.fingerprint_index_path(), &digest);
-        }
+        self.seen_payloads.insert(digest.clone(), Some(hint));
+        let _ = append_fingerprint(&self.fingerprint_index_path(), &digest, hint);
         true
     }
 
@@ -322,7 +349,51 @@ fn open_append_archive(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn append_fingerprint(path: &Path, digest: &str) -> io::Result<()> {
+fn read_fingerprints(path: &Path) -> io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("index target must be a regular file"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut index = options.open(path)?;
+    if !index.metadata()?.is_file() {
+        return Err(io::Error::other("index target must be a regular file"));
+    }
+    let mut bytes = Vec::new();
+    index.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn parse_fingerprint(line: &[u8]) -> Option<(String, Option<ArchiveBatchHint>)> {
+    let mut fields = line
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let digest = fields.next()?;
+    if digest.len() != 64 || !digest.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let digest = std::str::from_utf8(digest).ok()?.to_ascii_lowercase();
+    let hint = (|| {
+        if fields.next()? != b"v1" {
+            return None;
+        }
+        let offset = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+        let len = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        Some(ArchiveBatchHint { offset, len })
+    })();
+    // Even a torn range can retain its digest as a legacy scan candidate.
+    Some((digest, hint))
+}
+
+fn append_fingerprint(path: &Path, digest: &str, hint: ArchiveBatchHint) -> io::Result<()> {
     let mut index = open_append_archive(path)?;
     let mut last = [b'\n'];
     if index.metadata()?.len() != 0 {
@@ -331,25 +402,82 @@ fn append_fingerprint(path: &Path, digest: &str) -> io::Result<()> {
     }
     // A torn or malformed final line must not absorb a valid new hint.
     let prefix = if last[0] == b'\n' { "" } else { "\n" };
-    index.write_all(format!("{prefix}{digest}\n").as_bytes())?;
+    // Keep a digest-only row readable by older writers as well as the v1 hint.
+    index.write_all(
+        format!(
+            "{prefix}{digest}\n{digest} v1 {} {}\n",
+            hint.offset, hint.len
+        )
+        .as_bytes(),
+    )?;
     index.sync_data()
 }
 
-/// Scan only after an index hit. Seek from a batch separator to compare the
-/// complete payload without allocating a copy of the growing archive.
-fn contains_archived_batch(archive: &mut File, payload: &[u8]) -> io::Result<bool> {
+/// A range is only a locator: validate its bounds, separator and payload bytes.
+fn matches_archived_batch<R: Read + Seek>(
+    archive: &mut R,
+    archive_len: u64,
+    payload: &[u8],
+    hint: ArchiveBatchHint,
+) -> io::Result<bool> {
     let separator = BATCH_SEPARATOR.as_bytes();
-    let archive_len = archive.metadata()?.len();
+    if hint.len != payload.len() as u64
+        || hint.offset < separator.len() as u64
+        || hint
+            .offset
+            .checked_add(hint.len)
+            .is_none_or(|end| end > archive_len)
+    {
+        return Ok(false);
+    }
+    archive.seek(SeekFrom::Start(hint.offset - separator.len() as u64))?;
+    let mut actual_separator = [0; BATCH_SEPARATOR.len()];
+    match archive.read_exact(&mut actual_separator) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    if actual_separator.as_slice() != separator {
+        return Ok(false);
+    }
+    let mut compare = [0; 8 * 1024];
+    for expected in payload.chunks(compare.len()) {
+        let actual = &mut compare[..expected.len()];
+        match archive.read_exact(actual) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        if &*actual != expected {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Valid hints read only one separator and the requested payload. Legacy or
+/// damaged hints scan for exact bytes and return a repairable range, not a digest.
+fn find_archived_batch<R: Read + Seek>(
+    archive: &mut R,
+    archive_len: u64,
+    payload: &[u8],
+    hint: Option<ArchiveBatchHint>,
+) -> io::Result<Option<ArchiveBatchHint>> {
+    if let Some(hint) = hint
+        && matches_archived_batch(archive, archive_len, payload, hint).unwrap_or(false)
+    {
+        return Ok(Some(hint));
+    }
+    let separator = BATCH_SEPARATOR.as_bytes();
     archive.seek(SeekFrom::Start(0))?;
     let mut scanned = 0;
     let mut retained = 0;
     let mut scan = [0; 8 * 1024];
-    let mut compare = [0; 8 * 1024];
     while scanned < archive_len {
         let limit = (archive_len - scanned).min((scan.len() - retained) as u64) as usize;
         let read = archive.read(&mut scan[retained..retained + limit])?;
         if read == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         let start = scanned - retained as u64;
         scanned += read as u64;
@@ -360,27 +488,21 @@ fn contains_archived_batch(archive: &mut File, payload: &[u8]) -> io::Result<boo
             }
             let offset = start + (i + separator.len()) as u64;
             if archive_len - offset < payload.len() as u64 {
-                return Ok(false);
+                return Ok(None);
             }
-            archive.seek(SeekFrom::Start(offset))?;
-            let mut matches = true;
-            for expected in payload.chunks(compare.len()) {
-                let actual = &mut compare[..expected.len()];
-                archive.read_exact(actual)?;
-                if &*actual != expected {
-                    matches = false;
-                    break;
-                }
-            }
-            if matches {
-                return Ok(true);
+            let found = ArchiveBatchHint {
+                offset,
+                len: payload.len() as u64,
+            };
+            if matches_archived_batch(archive, archive_len, payload, found)? {
+                return Ok(Some(found));
             }
             archive.seek(SeekFrom::Start(scanned))?;
         }
         retained = end.min(separator.len() - 1);
         scan.copy_within(end - retained..end, 0);
     }
-    Ok(false)
+    Ok(None)
 }
 
 pub(in crate::ai) fn archive_messages_to_overflow(
@@ -680,6 +802,275 @@ pub(super) fn build_overflow_placeholder(file_path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestOverflowDir(PathBuf);
+
+    impl TestOverflowDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("ai-overflow-byte-index-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestOverflowDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn pending_index_sink(dir: &Path) -> OverflowSink {
+        let mut sink = OverflowSink::new(dir);
+        sink.push_messages(&[Message {
+            role: "user".to_owned(),
+            content: serde_json::Value::String(
+                "Exact raw bytes: π and 🍵\n---\n\nstill inside the message".to_owned(),
+            ),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }]);
+        sink
+    }
+
+    fn pending_digest(sink: &OverflowSink) -> String {
+        content_sha256_hex(&sink.buffer.as_bytes()[sink.payload_offset..])
+    }
+
+    fn latest_index_hint(path: &Path) -> ArchiveBatchHint {
+        fs::read(path)
+            .unwrap()
+            .split(|byte| *byte == b'\n')
+            .filter_map(parse_fingerprint)
+            .filter_map(|(_, hint)| hint)
+            .last()
+            .expect("a repaired byte-range hint")
+    }
+
+    struct CountingArchive {
+        inner: io::Cursor<Vec<u8>>,
+        bytes_read: usize,
+        bytes_requested: usize,
+        max_request: usize,
+        seeks: Vec<u64>,
+    }
+
+    impl Read for CountingArchive {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.bytes_requested += buffer.len();
+            self.max_request = self.max_request.max(buffer.len());
+            let read = self.inner.read(buffer)?;
+            self.bytes_read += read;
+            Ok(read)
+        }
+    }
+
+    impl Seek for CountingArchive {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            let offset = self.inner.seek(position)?;
+            self.seeks.push(offset);
+            Ok(offset)
+        }
+    }
+
+    #[test]
+    fn overflow_index_valid_hint_reads_only_separator_and_payload() {
+        let payload = "bounded exact bytes: π and 🍵\n".repeat(2048).into_bytes();
+        for padding in [32 * 1024, 2 * 1024 * 1024] {
+            let mut bytes = vec![b'x'; padding];
+            bytes.extend_from_slice(BATCH_SEPARATOR.as_bytes());
+            let hint = ArchiveBatchHint {
+                offset: bytes.len() as u64,
+                len: payload.len() as u64,
+            };
+            bytes.extend_from_slice(&payload);
+            bytes.resize(bytes.len() + padding, b'z');
+            let archive_len = bytes.len() as u64;
+            let mut archive = CountingArchive {
+                inner: io::Cursor::new(bytes),
+                bytes_read: 0,
+                bytes_requested: 0,
+                max_request: 0,
+                seeks: Vec::new(),
+            };
+
+            assert_eq!(
+                find_archived_batch(&mut archive, archive_len, &payload, Some(hint)).unwrap(),
+                Some(hint)
+            );
+            let expected_read = BATCH_SEPARATOR.len() + payload.len();
+            assert_eq!(archive.bytes_read, expected_read);
+            assert_eq!(archive.bytes_requested, expected_read);
+            assert!(archive.max_request <= 8 * 1024);
+            assert_eq!(archive.seeks, [hint.offset - BATCH_SEPARATOR.len() as u64]);
+        }
+    }
+
+    #[test]
+    fn overflow_index_legacy_digest_is_verified_and_repaired() {
+        let dir = TestOverflowDir::new();
+        let mut initial = pending_index_sink(&dir.0);
+        assert!(initial.flush());
+        let archive_bytes = fs::read(initial.file_path()).unwrap();
+        let index_path = initial.fingerprint_index_path();
+        let legacy_row = format!("{}\n", pending_digest(&initial));
+        fs::write(&index_path, &legacy_row).unwrap();
+
+        let mut repeated = pending_index_sink(&dir.0);
+        assert!(repeated.flush());
+        assert_eq!(fs::read(initial.file_path()).unwrap(), archive_bytes);
+        let repaired_index = fs::read(&index_path).unwrap();
+        assert!(repaired_index.starts_with(legacy_row.as_bytes()));
+        assert_eq!(
+            latest_index_hint(&index_path),
+            ArchiveBatchHint {
+                offset: initial.payload_offset as u64,
+                len: (initial.buffer.len() - initial.payload_offset) as u64,
+            }
+        );
+
+        let mut indexed = pending_index_sink(&dir.0);
+        assert!(indexed.flush());
+        assert_eq!(fs::read(initial.file_path()).unwrap(), archive_bytes);
+        assert_eq!(fs::read(&index_path).unwrap(), repaired_index);
+    }
+
+    #[test]
+    fn overflow_index_corrupt_hints_fall_back_and_repair() {
+        let dir = TestOverflowDir::new();
+        let mut initial = pending_index_sink(&dir.0);
+        assert!(initial.flush());
+        let archive_bytes = fs::read(initial.file_path()).unwrap();
+        let index_path = initial.fingerprint_index_path();
+        let correct = latest_index_hint(&index_path);
+        let digest = pending_digest(&initial);
+        let mut rows: Vec<Vec<u8>> = [
+            format!("{digest} v1"),
+            format!("{digest} v1 not-an-offset {}", correct.len),
+            format!("{digest} v1 0 {}", correct.len),
+            format!("{digest} v1 {} {}", u64::MAX, correct.len),
+            format!("{digest} v1 {} {}", correct.offset, u64::MAX),
+            format!("{digest} v1 {} {}", correct.offset, correct.len + 1),
+            format!("{digest} v2 {} {}", correct.offset, correct.len),
+            format!("{digest} v1 {} {} extra", correct.offset, correct.len),
+        ]
+        .into_iter()
+        .map(String::into_bytes)
+        .collect();
+        let mut invalid_utf8 = format!("{digest} v1 ").into_bytes();
+        invalid_utf8.extend_from_slice(b"\xff broken");
+        rows.push(invalid_utf8);
+
+        for damaged_row in rows {
+            fs::write(&index_path, &damaged_row).unwrap();
+            let mut repeated = pending_index_sink(&dir.0);
+            assert!(repeated.flush());
+            assert_eq!(fs::read(initial.file_path()).unwrap(), archive_bytes);
+            let repaired = fs::read(&index_path).unwrap();
+            assert!(repaired.starts_with(&damaged_row));
+            assert_eq!(repaired[damaged_row.len()], b'\n');
+            assert_eq!(latest_index_hint(&index_path), correct);
+        }
+    }
+
+    #[test]
+    fn overflow_index_digest_and_length_are_not_byte_evidence() {
+        for legacy in [false, true] {
+            for damage in 0..3 {
+                let dir = TestOverflowDir::new();
+                let mut initial = pending_index_sink(&dir.0);
+                assert!(initial.flush());
+                let index_path = initial.fingerprint_index_path();
+                let hint = latest_index_hint(&index_path);
+                let digest = pending_digest(&initial);
+                let mut damaged = fs::read(initial.file_path()).unwrap();
+                match damage {
+                    0 => damaged[hint.offset as usize] ^= 1,
+                    1 => damaged[hint.offset as usize - BATCH_SEPARATOR.len()] = b'!',
+                    _ => damaged.truncate((hint.offset + hint.len / 2) as usize),
+                }
+                fs::write(initial.file_path(), &damaged).unwrap();
+                let row = if legacy {
+                    format!("{digest}\n")
+                } else {
+                    format!("{digest} v1 {} {}\n", hint.offset, hint.len)
+                };
+                fs::write(&index_path, row).unwrap();
+
+                let mut restored = pending_index_sink(&dir.0);
+                let pending_bytes = restored.buffer.clone();
+                assert!(restored.flush());
+                let restored_bytes = fs::read(initial.file_path()).unwrap();
+                assert!(restored_bytes.starts_with(&damaged));
+                assert_eq!(&restored_bytes[damaged.len()..], pending_bytes.as_bytes());
+                assert_eq!(
+                    latest_index_hint(&index_path).offset,
+                    damaged.len() as u64 + restored.payload_offset as u64
+                );
+
+                let mut replay = pending_index_sink(&dir.0);
+                assert!(replay.flush());
+                assert_eq!(fs::read(initial.file_path()).unwrap(), restored_bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_index_legacy_scan_handles_split_separator() {
+        let payload = "complete payload bytes".repeat(1024).into_bytes();
+        let mut bytes = BATCH_SEPARATOR.as_bytes().to_vec();
+        bytes.resize(8 * 1024 - 3, b'x');
+        bytes.extend_from_slice(BATCH_SEPARATOR.as_bytes());
+        let expected = ArchiveBatchHint {
+            offset: bytes.len() as u64,
+            len: payload.len() as u64,
+        };
+        bytes.extend_from_slice(&payload);
+        let archive_len = bytes.len() as u64;
+        assert_eq!(
+            find_archived_batch(&mut io::Cursor::new(bytes), archive_len, &payload, None).unwrap(),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn overflow_index_archive_failure_retains_buffer_for_retry() {
+        let dir = TestOverflowDir::new();
+        let mut sink = pending_index_sink(&dir.0);
+        let pending = sink.buffer.clone();
+        let payload_offset = sink.payload_offset;
+        fs::create_dir(sink.file_path()).unwrap();
+        assert!(!sink.flush());
+        assert_eq!(sink.buffer, pending);
+        assert_eq!(sink.payload_offset, payload_offset);
+
+        fs::remove_dir(sink.file_path()).unwrap();
+        assert!(sink.flush());
+        assert_eq!(fs::read(sink.file_path()).unwrap(), pending.as_bytes());
+    }
+
+    #[test]
+    fn overflow_index_write_failure_is_only_a_lost_hint() {
+        let dir = TestOverflowDir::new();
+        let mut sink = pending_index_sink(&dir.0);
+        fs::create_dir(sink.fingerprint_index_path()).unwrap();
+        let pending = sink.buffer.clone();
+        assert!(sink.flush());
+        let archived = fs::read(sink.file_path()).unwrap();
+        assert_eq!(archived, pending.as_bytes());
+        assert_eq!(sink.buffer, pending);
+        assert!(sink.flush());
+        assert_eq!(fs::read(sink.file_path()).unwrap(), archived);
+
+        // A fresh sink without a usable index safely appends another exact copy.
+        let mut fresh = pending_index_sink(&dir.0);
+        let fresh_pending = fresh.buffer.clone();
+        assert!(fresh.flush());
+        let replayed = fs::read(sink.file_path()).unwrap();
+        assert!(replayed.starts_with(&archived));
+        assert_eq!(&replayed[archived.len()..], fresh_pending.as_bytes());
+    }
 
     #[test]
     fn archive_notes_use_the_english_v2_protocol() {

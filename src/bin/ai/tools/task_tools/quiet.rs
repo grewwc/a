@@ -187,52 +187,76 @@ pub(super) fn execute_agent_team_task_status_filtered(
     let mut completed_outputs = Vec::new();
     let mut finished_ids = Vec::new();
     let kernel_result = with_os_kernel(|os| {
-        for (task_id, entry) in tracked {
-            let (state, queued) = task_state_label(os, entry)?;
-            // Snapshot before collection releases the progress slot. This read does not consume
-            // checkpoint excerpts, which remain available through the existing evidence path.
-            // A queued task has no progress and no running time to report.
-            let progress = (!queued)
-                .then(|| {
-                    task_progress_slot(task_id)
-                        .and_then(|slot| runtime_ctx::subagent_progress_state_snapshot(&slot))
-                })
-                .flatten();
-            let mut task = TaskDigest::new(
-                task_id,
-                state,
-                progress.as_ref(),
-                if queued {
-                    Duration::ZERO
-                } else {
-                    entry.started_at.elapsed()
-                },
-                pending_task_side_note_progress(task_id),
-            );
-            if let Some(collected) = drain_task_result(
-                os,
-                task_id,
-                entry,
-                "subagent result collected by task_status",
-            )? {
-                task.status = collected.result.status;
-                completed_outputs.push(collected.rendered);
-                finished_ids.push(task_id.clone());
+        let mut sampling_error: Option<String> = None;
+        let outcomes = drain_task_results_with_observer(
+            os,
+            tracked
+                .iter()
+                .map(|(task_id, entry)| (task_id.as_str(), entry)),
+            "subagent result collected by task_status",
+            false,
+            |os, _, _, stage| {
+                if stage != TaskCollectionStage::BeforePrepare {
+                    return Ok(());
+                }
+                if let Some(error) = &sampling_error {
+                    return Err(error.clone());
+                }
+                let (task_id, entry) = &tracked[tasks.len()];
+                let (state, queued) = match task_state_label(os, entry) {
+                    Ok(state) => state,
+                    Err(error) => {
+                        sampling_error = Some(error.clone());
+                        return Err(error);
+                    }
+                };
+                // Snapshot before collection releases the progress slot. This read does not consume
+                // checkpoint excerpts, which remain available through the existing evidence path.
+                // A queued task has no progress and no running time to report.
+                let progress = (!queued)
+                    .then(|| {
+                        task_progress_slot(task_id)
+                            .and_then(|slot| runtime_ctx::subagent_progress_state_snapshot(&slot))
+                    })
+                    .flatten();
+                let task = TaskDigest::new(
+                    task_id,
+                    state,
+                    progress.as_ref(),
+                    if queued {
+                        Duration::ZERO
+                    } else {
+                        entry.started_at.elapsed()
+                    },
+                    pending_task_side_note_progress(task_id),
+                );
+                tasks.push(task);
+                Ok(())
+            },
+        );
+        let mut collection_errors = Vec::new();
+        for (task, outcome) in tasks.iter_mut().zip(outcomes) {
+            match outcome {
+                Ok(Some(collected)) => {
+                    task.status = collected.status;
+                    completed_outputs.push(collected.rendered);
+                    finished_ids.push(task.task_id.clone());
+                }
+                Ok(None) => {}
+                Err(error) => collection_errors.push(error),
             }
-            tasks.push(task);
         }
-        Ok(())
+        collection_errors.extend(sampling_error);
+        if collection_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(collection_errors.join("\n"))
+        }
     });
     for task_id in &finished_ids {
         remove_task_entry(task_id);
     }
-    if let Err(mut error) = kernel_result {
-        if !completed_outputs.is_empty() {
-            error.push_str("\n\n[Task results collected before the error]\n");
-            error.push_str(&completed_outputs.join("\n\n---\n\n"));
-        }
-        return Err(error);
-    }
+    kernel_result.map_err(|error| collection_error_with_results(error, &completed_outputs))?;
 
     // Advance the cursor only after every fallible collection succeeds. Terminal result bodies
     // always bypass the digest/cursor and retain the existing durable collection format.
@@ -1341,9 +1365,8 @@ mod tests {
             });
             let error = output.unwrap_err();
             assert!(error.starts_with("Failed to decode stored task result from channel"));
-            if team {
-                assert!(error.contains("Task results collected before the error"));
-            }
+            assert!(error.contains("Task results collected before the error"));
+            assert_eq!(error.matches("exact result before error\n").count(), 1);
             let report = report.unwrap();
             assert!(!report.snapshot);
             assert_eq!(report.tasks.len(), 2);
@@ -1360,6 +1383,95 @@ mod tests {
             assert!(with_task_entry(&first, |_| ()).is_none());
             assert!(with_task_entry(&bad, |_| ()).is_some());
             assert!(with_task_entry(&unreported_pending, |_| ()).is_some());
+        }
+    }
+
+    #[test]
+    fn task_report_status_batch_keeps_later_successes_and_each_checkpoint_error() {
+        let _env_guard = lock_unpoisoned(&crate::ai::test_support::ENV_LOCK);
+        for team in [false, true] {
+            let mut fixture = RuntimeFixture::new();
+            let first = fixture.spawn();
+            let bad = fixture.spawn();
+            let later = fixture.spawn();
+            let other_bad = fixture.spawn();
+            let pending = fixture.spawn();
+            let failed_history = fixture.root.join("failed/history.sqlite");
+            let checkpoint = crate::ai::history::SessionStore::new(&failed_history)
+                .session_assets_dir(&fixture.context.app_proto.session_id)
+                .join("context-checkpoints/task-evidence.md");
+            // A directory at the checkpoint file path makes only this storage group fail.
+            fs::create_dir_all(&checkpoint).unwrap();
+            for task_id in [&bad, &other_bad] {
+                lock_task_registry()
+                    .get_mut(task_id)
+                    .unwrap()
+                    .evidence_history_file = Some(failed_history.clone());
+                fixture.publish(task_id, "completed", "retryable checkpoint payload", None);
+            }
+            fixture.publish(&first, "completed", "first batch payload\n", None);
+            fixture.publish(&later, "completed", "later batch payload\n", None);
+            let tracked = [&first, &bad, &later, &other_bad, &pending]
+                .iter()
+                .map(|id| ((*id).clone(), with_task_entry(id, Clone::clone).unwrap()))
+                .collect::<Vec<_>>();
+            let (output, report) = fixture.scope(|| {
+                capture_task_report("task_status", || {
+                    if team {
+                        execute_agent_team_task_status(&tracked)
+                    } else {
+                        super::super::dispatch::execute_full_task_status(tracked)
+                    }
+                })
+            });
+            let error = output.unwrap_err();
+            assert!(
+                error.contains(&format!("failed to persist task evidence for {bad}:")),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("failed to persist task evidence for {other_bad}:")),
+                "{error}"
+            );
+            assert_eq!(error.matches("first batch payload\n").count(), 1, "{error}");
+            assert_eq!(error.matches("later batch payload\n").count(), 1, "{error}");
+            assert!(
+                error.find("first batch payload").unwrap()
+                    < error.find("later batch payload").unwrap()
+            );
+            let report = report.unwrap();
+            assert!(!report.snapshot);
+            assert_eq!(report.tasks.len(), 3);
+            assert_eq!(report.tasks[0].task_id.as_deref(), Some(first.as_str()));
+            assert_eq!(
+                report.tasks[0].output.as_deref(),
+                Some("first batch payload\n")
+            );
+            assert_eq!(report.tasks[1].task_id.as_deref(), Some(later.as_str()));
+            assert_eq!(
+                report.tasks[1].output.as_deref(),
+                Some("later batch payload\n")
+            );
+            assert_eq!(report.tasks[2].task_id.as_deref(), Some(pending.as_str()));
+            assert!(report.tasks[2].active);
+            for task_id in [&first, &later] {
+                assert!(with_task_entry(task_id, |_| ()).is_none());
+            }
+            for task_id in [&bad, &other_bad] {
+                let entry = with_task_entry(task_id, Clone::clone).unwrap();
+                fixture
+                    .scope(|| {
+                        with_os_kernel(|os| {
+                            assert!(
+                                read_task_result(os, entry.result_channel_id, false)?.is_some()
+                            );
+                            Ok(())
+                        })
+                    })
+                    .unwrap();
+            }
+            assert!(with_task_entry(&pending, |_| ()).is_some());
+            assert!(lock_unpoisoned(&fixture.context.agent_team_task_status_cursor).is_empty());
         }
     }
 

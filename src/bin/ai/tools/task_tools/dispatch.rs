@@ -937,38 +937,73 @@ pub(super) fn execute_full_task_status(
     let mut finished_ids: Vec<String> = Vec::new();
     let mut printed_progress = false;
     let kernel_result = with_os_kernel(|os| {
-        for (tid, entry) in &tracked {
-            let (state_str, _queued) = task_state_label(os, entry)?;
-            let reasoning_effort = task_reasoning_effort(tid);
-            lines.push(format!(
-                "{:<37} {:<8} {:<14} {:<model_width$} {:<17} {:<11} {}",
-                tid,
-                entry.pid,
-                entry.agent_name,
-                entry.model,
-                reasoning_effort.as_deref().unwrap_or("-"),
-                state_str,
-                entry.description
-            ));
-            let progress = match (
-                current_task_parent_progress(os, tid),
-                pending_task_side_note_progress(tid),
-            ) {
-                (Some(progress), Some(pending)) => Some(format!("{progress} · {pending}")),
-                (progress, pending) => progress.or(pending),
-            };
-            if let Some(progress) = progress {
-                lines.push(format!("  progress[{tid}]: {progress}"));
-                printed_progress = true;
-            }
-            if let Some(collected) =
-                drain_task_result(os, tid, entry, "subagent result collected by task_status")?
-            {
-                completed_outputs.push(collected.rendered);
-                finished_ids.push(tid.clone());
+        let mut sampled_count = 0;
+        let mut sampling_error: Option<String> = None;
+        let outcomes = drain_task_results_with_observer(
+            os,
+            tracked.iter().map(|(tid, entry)| (tid.as_str(), entry)),
+            "subagent result collected by task_status",
+            false,
+            |os, _, _, stage| {
+                if stage != TaskCollectionStage::BeforePrepare {
+                    return Ok(());
+                }
+                if let Some(error) = &sampling_error {
+                    return Err(error.clone());
+                }
+                let (tid, entry) = &tracked[sampled_count];
+                let (state_str, _queued) = match task_state_label(os, entry) {
+                    Ok(state) => state,
+                    Err(error) => {
+                        sampling_error = Some(error.clone());
+                        return Err(error);
+                    }
+                };
+                let reasoning_effort = task_reasoning_effort(tid);
+                lines.push(format!(
+                    "{:<37} {:<8} {:<14} {:<model_width$} {:<17} {:<11} {}",
+                    tid,
+                    entry.pid,
+                    entry.agent_name,
+                    entry.model,
+                    reasoning_effort.as_deref().unwrap_or("-"),
+                    state_str,
+                    entry.description
+                ));
+                let progress = match (
+                    current_task_parent_progress(os, tid),
+                    pending_task_side_note_progress(tid),
+                ) {
+                    (Some(progress), Some(pending)) => Some(format!("{progress} · {pending}")),
+                    (progress, pending) => progress.or(pending),
+                };
+                if let Some(progress) = progress {
+                    lines.push(format!("  progress[{tid}]: {progress}"));
+                    printed_progress = true;
+                }
+                sampled_count += 1;
+                Ok(())
+            },
+        );
+        // A failed sample leaves later tasks untouched, while earlier samples still collect.
+        let sampled = &tracked[..sampled_count];
+        let mut collection_errors = Vec::new();
+        for ((tid, _), outcome) in sampled.iter().zip(outcomes) {
+            match outcome {
+                Ok(Some(collected)) => {
+                    completed_outputs.push(collected.rendered);
+                    finished_ids.push(tid.clone());
+                }
+                Ok(None) => {}
+                Err(error) => collection_errors.push(error),
             }
         }
-        Ok(())
+        collection_errors.extend(sampling_error);
+        if collection_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(collection_errors.join("\n"))
+        }
     });
     // Remove collected entries even when a later task failed mid-batch. Their channels and
     // futexes are already destroyed, so a stranded entry would make every later task_status /
@@ -976,7 +1011,7 @@ pub(super) fn execute_full_task_status(
     for task_id in &finished_ids {
         remove_task_entry(task_id);
     }
-    kernel_result?;
+    kernel_result.map_err(|error| collection_error_with_results(error, &completed_outputs))?;
 
     if printed_progress {
         lines.push(

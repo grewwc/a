@@ -276,11 +276,66 @@ pub(in crate::ai) fn record_task_collection(
     report: Option<&TaskReportTask>,
     scheduler_mailbox_start: Option<usize>,
 ) -> io::Result<()> {
-    let report = report_json(report, scheduler_mailbox_start)?;
+    record_task_collection_batch(
+        history_file,
+        session_id,
+        &[TaskCollection {
+            evidence,
+            report,
+            scheduler_mailbox_start,
+        }],
+    )?
+    .pop()
+    .expect("one collection outcome")
+}
+
+pub(in crate::ai) struct TaskCollection<'a> {
+    pub(in crate::ai) evidence: DeliveredTaskEvidence<'a>,
+    pub(in crate::ai) report: Option<&'a TaskReportTask>,
+    pub(in crate::ai) scheduler_mailbox_start: Option<usize>,
+}
+
+/// Save independent rows under one store lock and transaction. A common commit or
+/// checkpoint error leaves every caller's IPC result available for retry.
+pub(in crate::ai) fn record_task_collection_batch(
+    history_file: &Path,
+    session_id: &str,
+    collections: &[TaskCollection<'_>],
+) -> io::Result<Vec<io::Result<()>>> {
+    record_task_collection_batch_with_refresh(
+        history_file,
+        session_id,
+        collections,
+        refresh_task_evidence_checkpoint,
+    )
+}
+
+fn record_task_collection_batch_with_refresh(
+    history_file: &Path,
+    session_id: &str,
+    collections: &[TaskCollection<'_>],
+    refresh: impl FnOnce(&Connection, &Path, &str) -> io::Result<()>,
+) -> io::Result<Vec<io::Result<()>>> {
+    if collections.is_empty() {
+        return Ok(Vec::new());
+    }
     with_store_lock(history_file, session_id, || {
-        let connection = open_store(history_file, session_id)?;
-        let summary = task_result_summary(evidence.payload);
-        connection
+        let mut connection = open_store(history_file, session_id)?;
+        let mut transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| sqlite_error("begin task collection batch", error))?;
+        let mut outcomes = Vec::with_capacity(collections.len());
+        for collection in collections {
+            // Roll back a failed row, including trigger writes, without discarding
+            // earlier successes or preventing later rows from being attempted.
+            let outcome = (|| {
+                let report = report_json(collection.report, collection.scheduler_mailbox_start)?;
+                let evidence = &collection.evidence;
+                let summary = task_result_summary(evidence.payload);
+                let savepoint = transaction
+                    .savepoint()
+                    .map_err(|error| sqlite_error("begin task collection row", error))?;
+                savepoint
             .execute(
                 "INSERT INTO task_evidence (
                     task_id, description, agent_name, model, status, payload, summary,
@@ -308,7 +363,19 @@ pub(in crate::ai) fn record_task_collection(
                 ],
             )
             .map_err(|error| sqlite_error("record delivered task evidence", error))?;
-        refresh_task_evidence_checkpoint(&connection, history_file, session_id)
+                savepoint
+                    .commit()
+                    .map_err(|error| sqlite_error("commit task collection row", error))
+            })();
+            outcomes.push(outcome);
+        }
+        transaction
+            .commit()
+            .map_err(|error| sqlite_error("commit task collection batch", error))?;
+        if outcomes.iter().any(Result::is_ok) {
+            refresh(&connection, history_file, session_id)?;
+        }
+        Ok(outcomes)
     })
 }
 
@@ -1335,6 +1402,221 @@ fn refresh_task_evidence_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CollectionBatchFixture {
+        root: PathBuf,
+        history_file: PathBuf,
+        session_id: String,
+    }
+
+    impl CollectionBatchFixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("task-collection-batch-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            let root = fs::canonicalize(root).unwrap();
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let history_file = root.join(format!("{session_id}.json"));
+            let (database, checkpoint) = task_evidence_paths(&history_file, &session_id);
+            assert!(database.starts_with(&root));
+            assert!(checkpoint.starts_with(&root));
+            Self {
+                root,
+                history_file,
+                session_id,
+            }
+        }
+
+        fn rows(&self) -> Vec<(String, String)> {
+            let (database, _) = task_evidence_paths(&self.history_file, &self.session_id);
+            let connection = Connection::open(database).unwrap();
+            let mut query = connection
+                .prepare("SELECT task_id, payload FROM task_evidence ORDER BY task_id")
+                .unwrap();
+            query
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        }
+    }
+
+    impl Drop for CollectionBatchFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn collection<'a>(task_id: &'a str, payload: &'a str) -> TaskCollection<'a> {
+        TaskCollection {
+            evidence: DeliveredTaskEvidence {
+                task_id,
+                description: "batch collection",
+                agent_name: "build",
+                model: "fixture model",
+                status: "completed",
+                payload,
+            },
+            report: None,
+            scheduler_mailbox_start: None,
+        }
+    }
+
+    #[test]
+    fn collection_batch_refreshes_once_after_committing_all_rows() {
+        let fixture = CollectionBatchFixture::new();
+        assert!(
+            record_task_collection_batch_with_refresh(
+                &fixture.history_file,
+                &fixture.session_id,
+                &[],
+                |_, _, _| panic!("an empty batch must not open or refresh a store"),
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let (database, checkpoint) =
+            task_evidence_paths(&fixture.history_file, &fixture.session_id);
+        assert!(!database.exists());
+        let collections = [
+            collection("first", "  first payload\n"),
+            collection("second", "second payload"),
+            collection("third", "尾部\n"),
+        ];
+        let mut refreshes = 0;
+        let outcomes = record_task_collection_batch_with_refresh(
+            &fixture.history_file,
+            &fixture.session_id,
+            &collections,
+            |connection, history_file, session_id| {
+                refreshes += 1;
+                assert_eq!(history_file, fixture.history_file.as_path());
+                assert_eq!(session_id, fixture.session_id.as_str());
+                let reader = Connection::open_with_flags(
+                    &database,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                let count: i64 = reader
+                    .query_row(
+                        "SELECT COUNT(*) FROM task_evidence WHERE delivered_at_unix_ms > 0",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 3);
+                drop(reader);
+                refresh_task_evidence_checkpoint(connection, history_file, session_id)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcomes.len(), 3);
+        assert!(outcomes.iter().all(Result::is_ok));
+        assert_eq!(refreshes, 1);
+        assert_eq!(
+            fixture.rows(),
+            vec![
+                ("first".into(), "  first payload\n".into()),
+                ("second".into(), "second payload".into()),
+                ("third".into(), "尾部\n".into()),
+            ]
+        );
+        let checkpoint = fs::read_to_string(checkpoint).unwrap();
+        assert!(checkpoint.contains("first payload"));
+        assert!(checkpoint.contains("second payload"));
+        assert!(checkpoint.contains("尾部"));
+    }
+
+    #[test]
+    fn collection_batch_rolls_back_failed_row_and_keeps_other_successes() {
+        let fixture = CollectionBatchFixture::new();
+        with_store_lock(&fixture.history_file, &fixture.session_id, || {
+            let connection = open_store(&fixture.history_file, &fixture.session_id)?;
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER reject_bad BEFORE INSERT ON task_evidence
+                 WHEN NEW.task_id = 'bad' BEGIN
+                    INSERT INTO task_evidence (
+                        task_id, description, agent_name, model, status, payload, summary,
+                        delivered_at_unix_ms, integrated_at_unix_ms, disposition,
+                        integration_summary, report_json
+                    ) VALUES ('leaked', 'trigger', 'build', 'fixture model', 'completed',
+                        'must roll back', 'must roll back', 1, NULL, NULL, NULL, NULL);
+                    SELECT RAISE(FAIL, 'rejected collection');
+                 END;",
+                )
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let collections = [
+            collection("first", "first payload"),
+            collection("bad", "rejected payload"),
+            collection("last", "last payload"),
+        ];
+        let mut refreshes = 0;
+        let outcomes = record_task_collection_batch_with_refresh(
+            &fixture.history_file,
+            &fixture.session_id,
+            &collections,
+            |connection, history_file, session_id| {
+                refreshes += 1;
+                refresh_task_evidence_checkpoint(connection, history_file, session_id)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcomes.len(), 3);
+        assert!(outcomes[0].is_ok());
+        assert!(
+            outcomes[1]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("rejected collection")
+        );
+        assert!(outcomes[2].is_ok());
+        assert_eq!(refreshes, 1);
+        assert_eq!(
+            fixture.rows(),
+            vec![
+                ("first".into(), "first payload".into()),
+                ("last".into(), "last payload".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn collection_batch_checkpoint_failure_keeps_committed_evidence_replayable() {
+        let fixture = CollectionBatchFixture::new();
+        let collections = [
+            collection("first", "first payload"),
+            collection("second", "second payload"),
+        ];
+        let error = record_task_collection_batch_with_refresh(
+            &fixture.history_file,
+            &fixture.session_id,
+            &collections,
+            |_, _, _| Err(io::Error::other("checkpoint unavailable")),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("checkpoint unavailable"));
+        assert_eq!(
+            fixture.rows(),
+            vec![
+                ("first".into(), "first payload".into()),
+                ("second".into(), "second payload".into()),
+            ]
+        );
+        let outcomes =
+            record_task_collection_batch(&fixture.history_file, &fixture.session_id, &collections)
+                .unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(Result::is_ok));
+        let (_, checkpoint) = task_evidence_paths(&fixture.history_file, &fixture.session_id);
+        let checkpoint = fs::read_to_string(checkpoint).unwrap();
+        assert!(checkpoint.contains("first payload"));
+        assert!(checkpoint.contains("second payload"));
+    }
 
     #[test]
     fn sqlite_error_kind_matches_the_shared_history_classification() {
@@ -2409,31 +2691,36 @@ mod tests {
             "task_kind": "implementation",
             "checks": []
         });
-        let record = |task_id: &str,
-                      status: &str,
-                      payload: &str,
-                      evidence: Option<serde_json::Value>| {
-            record_delivered_task_evidence_with_report(
-                &history_file,
-                session_id,
-                DeliveredTaskEvidence {
-                    task_id,
-                    description: "check",
-                    agent_name: "build",
-                    model: "test-model",
-                    status,
-                    payload,
-                },
-                evidence
-                    .as_ref()
-                    .map(|value| verification_task_report(task_id, status, Some(value.clone())))
-                    .as_ref(),
-            )
-            .unwrap();
-        };
+        let record =
+            |task_id: &str, status: &str, payload: &str, evidence: Option<serde_json::Value>| {
+                record_delivered_task_evidence_with_report(
+                    &history_file,
+                    session_id,
+                    DeliveredTaskEvidence {
+                        task_id,
+                        description: "check",
+                        agent_name: "build",
+                        model: "test-model",
+                        status,
+                        payload,
+                    },
+                    evidence
+                        .as_ref()
+                        .map(|value| verification_task_report(task_id, status, Some(value.clone())))
+                        .as_ref(),
+                )
+                .unwrap();
+            };
 
-        record_task_spawn_audit(&history_file, session_id, "spawn-only", "spawn", "build", "m")
-            .unwrap();
+        record_task_spawn_audit(
+            &history_file,
+            session_id,
+            "spawn-only",
+            "spawn",
+            "build",
+            "m",
+        )
+        .unwrap();
         record(
             "clean",
             "completed",
@@ -2454,14 +2741,8 @@ mod tests {
             Some(gapped_verification),
         );
         assert!(
-            integrate_task_evidence(
-                &history_file,
-                session_id,
-                "integrated",
-                "accepted",
-                "used"
-            )
-            .unwrap()
+            integrate_task_evidence(&history_file, session_id, "integrated", "accepted", "used")
+                .unwrap()
         );
 
         let counts = read_pending_task_verification_counts(&history_file, session_id).unwrap();
@@ -2475,7 +2756,11 @@ mod tests {
         assert!(integrated_ids.contains("integrated"));
         let unintegrated = read_unintegrated_task_evidence(&history_file, session_id).unwrap();
         assert_eq!(unintegrated.len(), 3);
-        assert!(unintegrated.iter().all(|record| record.payload.contains("final answer")));
+        assert!(
+            unintegrated
+                .iter()
+                .all(|record| record.payload.contains("final answer"))
+        );
 
         let _ = fs::remove_dir_all(root);
     }

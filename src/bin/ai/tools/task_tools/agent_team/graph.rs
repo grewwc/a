@@ -24,8 +24,8 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use super::super::{
-    OwnedTaskPoll, execute_task_cancel, poll_owned_task_result, prepare_subagent_task,
-    spawn_subagent_kernel_task,
+    OwnedTaskPoll, execute_task_cancel, poll_owned_task_result, poll_owned_task_results,
+    prepare_subagent_task, spawn_subagent_kernel_task,
 };
 
 const GRAPH_STATE_VERSION: u32 = 1;
@@ -657,8 +657,9 @@ fn advance_static(
         .values()
         .filter_map(|node| node.runtime_task_id.clone())
         .collect();
-    for task_id in running_ids {
-        match poll_owned_task_result(&task_id) {
+    let polls = poll_owned_task_results(running_ids.iter().map(String::as_str));
+    for (task_id, poll) in running_ids.into_iter().zip(polls) {
+        match poll {
             Ok(OwnedTaskPoll::Pending { .. }) => {}
             Err(error) => {
                 // Settle poll failures in place and clear the task reference. Propagating
@@ -1068,8 +1069,8 @@ fn collect_dynamic_tasks(team: &mut TeamState, run: &mut DynamicGraphRun) -> Res
         .iter()
         .filter_map(|(id, candidate)| candidate.task_id.clone().map(|task| (id.clone(), task)))
         .collect();
-    for (candidate_id, task_id) in active {
-        let poll = poll_owned_task_result(&task_id);
+    let polls = poll_owned_task_results(active.iter().map(|(_, task)| task.as_str()));
+    for ((candidate_id, task_id), poll) in active.into_iter().zip(polls) {
         let OwnedTaskPoll::Terminal { result, .. } = (match poll {
             Ok(poll) => poll,
             Err(error) => {
@@ -1153,6 +1154,7 @@ fn collect_dynamic_tasks(team: &mut TeamState, run: &mut DynamicGraphRun) -> Res
         );
     }
 
+    // Pool fallback reads settled candidate outputs, so poll it only after their integration.
     if let Some(task_id) = run.pool_task_id.clone() {
         match poll_owned_task_result(&task_id) {
             Ok(OwnedTaskPoll::Pending { .. }) => {}
