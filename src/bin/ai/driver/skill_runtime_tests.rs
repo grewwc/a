@@ -1746,17 +1746,14 @@ fn system_prompt_forbids_guessing_without_sufficient_evidence() {
 
 #[test]
 fn system_prompt_requires_self_contained_comments() {
-    // The standard prompt carries the comment rule in correctness_guardrails,
-    // so non-pure agent and skill overlays inherit it.
     let available = SkipSet::new(16);
     let prompt = build_system_prompt(None, &[], &Box::new(available), &PromptContext::default())
         .render_system_prompt();
-    assert!(prompt.contains("<correctness_guardrails>"));
-    assert!(prompt.contains("Write code comments for a reader who only has the code"));
-    assert!(prompt.contains("in terms the code itself defines"));
-    // Task artifacts (problem files, ticket/session ids, review comments) are
-    // not code context: a later reader cannot open them.
-    assert!(prompt.contains("never referencing the task, ticket, session, or review shorthand"));
+    let (_, implementation) = prompt.split_once("### Implementation tasks\n").unwrap();
+    let (implementation, _) = implementation.split_once("</task_convergence>").unwrap();
+    let rule = "without referring to the task conversation or its working notes";
+    assert!(implementation.contains(rule));
+    assert_eq!(prompt.matches(rule).count(), 1);
 }
 
 #[test]
@@ -1803,7 +1800,7 @@ fn system_prompt_groups_guardrails_under_topic_headings() {
     for heading in [
         "### Scope and change impact",
         "### Evidence and verification",
-        "### Code comments and documentation",
+        "### Documentation",
     ] {
         assert!(
             prompt.contains(heading),

@@ -1207,8 +1207,9 @@ test("desktop contrast rules preserve the current shared and mobile CSS bytes", 
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(ruleValues(phoneApplicable, ".proxy-message-phase").color, "var(--dim)");
   assert.equal(ruleValues(phoneApplicable, "#sidequeuelist .side-note-actions")["flex-wrap"], "wrap");
+  // The mobile baseline includes wrapping cache values and soft-wrapped file previews.
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "fc1168abb8326eed5c3cf03b3ad5551aa812d53466151a885f3b0ff1bf72f08c",
+    "81ef4fbb9ad42c65beb63239cb3368616c30bf96f1f5226eed8329ca33c9e7f2",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -1218,7 +1219,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "fc1168abb8326eed5c3cf03b3ad5551aa812d53466151a885f3b0ff1bf72f08c",
+    "81ef4fbb9ad42c65beb63239cb3368616c30bf96f1f5226eed8329ca33c9e7f2",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1529,7 +1530,8 @@ test("desktop pastel, math, plan/task cards and warm side-note metadata pin ever
     // metadata, proxy activity and footer, Team backend columns, borderless
     // inline code, shared phase/queue actions, enlarged math, movable file
     // preview geometry, a visible resize grip, and link color for active links.
-    "fbde9fe4438b1707ed391f39b58445ae0087c60e1ca948cc6f2c5d8527df8946",
+    // Phone cache values wrap; file previews separate their title from actions and wrap source lines.
+    "9e3c9da4b3e49fc0848c21c0e87acec79e67f7dd775e9d3df4a60f8149e195f1",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

@@ -1401,8 +1401,8 @@ test("phone chrome and card spacing stay compact with viewport-scaled header geo
   assert.equal(header["flex-shrink"], "0");
   assert.equal(header.gap, "var(--header-gap)");
   // The header row keeps the 44px touch targets and scales only its gaps,
-  // inline padding and type with the viewport; the token badge is the
-  // flexible item that shrinks to an ellipsis before any control loses size.
+  // inline padding and type with the viewport; the token badge wraps its
+  // numeric total and cache rate before any control loses size.
   assert.equal(header["--header-gap"], "clamp(2px, 0.6vw, 5px)");
   assert.equal(header["--header-inline"], "clamp(4px, 1.6vw, 8px)");
   assert.equal(cssRule(phoneCss, "header b")["font-size"], "clamp(15px, 4.6vw, 18px)");
@@ -1411,7 +1411,10 @@ test("phone chrome and card spacing stay compact with viewport-scaled header geo
   assert.equal(tokens.flex, "0 1 auto");
   assert.equal(tokens["min-width"], "0");
   assert.equal(tokens.overflow, "hidden");
-  assert.equal(tokens["text-overflow"], "ellipsis");
+  assert.equal(tokens["text-overflow"], "clip");
+  assert.equal(tokens["white-space"], "normal");
+  assert.equal(tokens["overflow-wrap"], "anywhere");
+  assert.equal(tokens["line-height"], "1.15");
   assert.equal(tokens["font-size"], "clamp(10px, 2.8vw, 11px)");
   assert.equal(responsiveRule("header button", true)["min-width"], "44px");
   assert.equal(responsiveRule("header button", true)["min-height"], "44px");

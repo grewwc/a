@@ -1603,8 +1603,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
   /* The header row holds the menu, brand, daily token badge, download, theme,
      connection and new-session controls. Controls keep the 44px touch target;
      the gaps, inline padding and type follow the viewport width, and the token
-     badge is the flexible item that shrinks to an ellipsis before any control
-     loses its size, so the row fits every phone width without clipping. */
+     badge wraps its total and cache rate before any control loses its size. */
   header {
     --header-gap:clamp(2px, 0.6vw, 5px);
     --header-inline:clamp(4px, 1.6vw, 8px);
@@ -1613,7 +1612,14 @@ button:active:not(:disabled) { filter:brightness(.96); }
   }
   header b { font-size:clamp(15px, 4.6vw, 18px); }
   #info { font-size:clamp(10px, 2.8vw, 11px); }
-  #todaytokens { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:clamp(10px, 2.8vw, 11px); }
+  #todaytokens { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:clip; white-space:normal; overflow-wrap:anywhere; line-height:1.15; font-size:clamp(10px, 2.8vw, 11px); }
+  .file-preview-header { flex-wrap:wrap; gap:6px; padding:10px; }
+  #file-preview-title { flex:0 0 100%; font-size:12px; line-height:1.35; }
+  .file-preview-header button { min-height:44px; font-size:12px; }
+  #file-preview-code { font-size:12px; line-height:1.5; }
+  .file-preview-line { min-width:0; align-items:flex-start; }
+  .file-preview-number { padding:0 6px; }
+  .file-preview-text { flex:1 1 0; min-width:0; padding-right:8px; white-space:pre-wrap; overflow-wrap:anywhere; }
   header button { min-width:44px; min-height:44px; padding:0 clamp(4px, 1.4vw, 10px); }
   /* Give long paths the full width below the title and its buttons. */
   #sessbar { display:grid; grid-template-columns:minmax(0,1fr) auto auto auto auto; row-gap:2px; flex-shrink:0; padding:4px 10px; }
@@ -15064,11 +15070,13 @@ function updateTodayTokens(usage) {
   const input = Number(usage.input_tokens) || 0;
   const cached = Math.min(Number(usage.cached_input_tokens) || 0, input);
   const cacheKnown = usage.cache_ratio_known === true;
-  const cacheRate = cacheKnown && input > 0 ? ((cached / input) * 100).toFixed(2) : null;
-  const nextText = formatTokenCount(total) + (cacheRate === null ? "" : " · " + cacheRate + "%");
+  const cacheRate = input > 0 ? ((cached / input) * 100).toFixed(2) : null;
+  const displayedRate = cacheRate === null ? null : cacheRate + "%";
+  const nextText = formatTokenCount(total) + (displayedRate === null ? "" : " · " + displayedRate);
   const cacheLabel = cacheRate === null
     ? (cacheKnown ? "-" : "未知")
-    : cacheRate + "%（缓存 " + grouped(cached) + " / 输入 " + grouped(input) + "）";
+    : displayedRate + "（缓存 " + grouped(cached) + " / 输入 " + grouped(input)
+      + (cacheKnown ? "" : "；按已上报数值计算，数据不完整，仅供参考") + "）";
   const nextTitle = "今日 token 消耗（" + (usage.day || "") + "）：总计 " + grouped(total)
     + " · 缓存命中率 " + cacheLabel
     + " · 输入 " + grouped(usage.input_tokens) + " · 输出 " + grouped(usage.output_tokens)

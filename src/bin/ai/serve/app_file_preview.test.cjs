@@ -217,6 +217,42 @@ test("file preview uses an accessible native dialog, constrained viewport and re
   assert.match(html, /#file-preview-resize \{[^}]*z-index:2[^}]*width:40px; height:40px[^}]*border:2px solid var\(--acc\)/);
   assert.match(script, /dialog\.oncancel = \(event\) => \{ event\.preventDefault\(\); closeFilePreview\(\); \}/);
 });
+test("phone file previews separate the path from actions and wrap source without changing desktop rules", () => {
+  const phone = html.match(/@media \(max-width:700px\) \{([\s\S]*?)\n\}/)?.[1];
+  assert.ok(phone, "phone media rules must exist");
+  assert.match(phone, /\.file-preview-header \{[^}]*flex-wrap:wrap[^}]*gap:6px[^}]*padding:10px/);
+  assert.match(phone, /#file-preview-title \{[^}]*flex:0 0 100%[^}]*font-size:12px[^}]*line-height:1\.35/);
+  assert.match(phone, /\.file-preview-header button \{[^}]*min-height:44px[^}]*font-size:12px/);
+  assert.match(phone, /#file-preview-code \{[^}]*font-size:12px[^}]*line-height:1\.5/);
+  assert.match(phone, /\.file-preview-line \{[^}]*min-width:0[^}]*align-items:flex-start/);
+  assert.match(phone, /\.file-preview-number \{[^}]*padding:0 6px/);
+  assert.match(phone, /\.file-preview-text \{[^}]*flex:1 1 0[^}]*min-width:0[^}]*white-space:pre-wrap[^}]*overflow-wrap:anywhere/);
+  assert.match(html, /\.file-preview-line \{ display:flex; min-width:max-content; \}/);
+  assert.match(html, /\.file-preview-text \{ padding-right:16px; white-space:pre; \}/);
+});
+
+test("phone preview keeps the complete path, long source and selected line in the existing DOM", async () => {
+  const h = harness();
+  h.context.window.innerWidth = 360;
+  h.context.window.innerHeight = 800;
+  const file = "/data00/home/wangwenchao.129/rust_tools/src/bin/ai/driver/system_prompts/task_convergence.md";
+  const longLine = "x".repeat(400);
+  const pending = h.context.openFilePreview(trigger(file, "12", "12"));
+  h.reads[0].resolve({ path: file, content: "before\n" + longLine + "\nafter", start_line: 11, end_line: 13 });
+  await pending;
+  assert.equal(h.get("file-preview-title").textContent, file);
+  const rows = h.get("file-preview-code").children;
+  assert.equal(rows.length, 3);
+  assert.equal(rows[1].children[0].textContent, "12");
+  const source = rows[1].children[1];
+  const text = source.children.length
+    ? source.children.map((token) => token.textContent).join("") : source.textContent;
+  assert.equal(text, longLine);
+  assert.match(rows[1].className, /selected/);
+  assert.ok(parseFloat(h.get("file-preview").style.width) <= 336, "phone window stays inside viewport margins");
+  h.context.closeFilePreview();
+});
+
 test("moving and resizing stay within the viewport including narrow phones", () => {
   const h = harness();
   const rect = h.context.clampFilePreviewGeometry({ left: 9000, top: -100, width: 5000, height: 1 }, 1200, 900);

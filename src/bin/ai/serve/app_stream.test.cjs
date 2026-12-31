@@ -8130,7 +8130,29 @@ test("the header badge reports today's tokens from /info and hides when unavaila
       cache_ratio_known: false },
   }));
   await h.c.loadInfo();
-  assert.equal(badge.textContent, "1.5K", "an unknown cache ratio keeps the bare total");
+  assert.equal(badge.textContent, "1.5K · 0.00%", "unreported cache fields retain a numeric value with a reference tooltip");
+  assert.doesNotMatch(badge.textContent, /≈/);
+  assert.match(badge.title, /缓存命中率 0\.00%（缓存 0 \/ 输入 1,200/);
+  assert.match(badge.title, /按已上报数值计算，数据不完整，仅供参考/);
+  h.c.updateTodayTokens({ day: "2026-12-28", calls: 3, input_tokens: 1200, output_tokens: 345,
+    cached_input_tokens: 900, reasoning_tokens: 45, total_tokens: 1545, incomplete: true,
+    cache_ratio_known: false });
+  assert.equal(badge.textContent, "1.5K · 75.00%");
+  assert.match(badge.title, /部分计数字段未上报/);
+  assert.match(badge.title, /数据不完整，仅供参考/);
+  h.c.updateTodayTokens({ day: "2026-12-28", calls: 3, input_tokens: 1200, output_tokens: 345,
+    cached_input_tokens: 900, reasoning_tokens: 45, total_tokens: 1545, incomplete: true,
+    cache_ratio_known: true });
+  assert.equal(badge.textContent, "1.5K · 75.00%", "other missing fields do not make known cache fields approximate");
+  assert.doesNotMatch(badge.title, /仅供参考/);
+  h.c.updateTodayTokens({ day: "2026-12-28", calls: 3, input_tokens: 1200, output_tokens: 345,
+    cached_input_tokens: 1500, reasoning_tokens: 45, total_tokens: 1545, incomplete: true,
+    cache_ratio_known: false });
+  assert.equal(badge.textContent, "1.5K · 100.00%", "reported cache tokens remain capped at input tokens");
+  h.c.updateTodayTokens({ day: "2026-12-28", calls: 3, input_tokens: 0, output_tokens: 345,
+    cached_input_tokens: 0, reasoning_tokens: 45, total_tokens: 345, incomplete: true,
+    cache_ratio_known: false });
+  assert.equal(badge.textContent, "345", "zero input has no numeric cache ratio");
   assert.match(badge.title, /缓存命中率 未知/);
   h.route("/info", () => h.reply({ model: "fixture", today_tokens: null }));
   await h.c.loadInfo();

@@ -269,11 +269,12 @@ test("CSS snapshot pins readable inline/display math, plan/task cards and mobile
   // Inline code uses a borderless fill.
   // The header carries the secondary-weight today-token badge, and the phone
   // header keeps its 44px touch targets while gaps, padding and type follow
-  // the viewport width and the badge shrinks to fit narrow phones.
+  // the viewport width and the badge wraps its numeric total and cache rate.
   // Proxy phase labels use muted metadata typography. Side-note actions wrap on narrow screens.
-  // File previews leave movement space and keep a visible resize grip above scrollable code.
+  // File previews leave movement space and keep a visible resize grip above scrollable code;
+  // phone previews put the path above the actions and soft-wrap complete source lines.
   // Only anchors with destinations use the link color.
-  assert.equal(Buffer.byteLength(css), 128188);
+  assert.equal(Buffer.byteLength(css), 128656);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "be9fa97a98af345fc734f3d657374b8a8afc09caede6356c7e407c9d37dcb602");
+    "2692a2aa32274152006dde4a7490297e8de202ac75ab560053a720b8b390b654");
 });
