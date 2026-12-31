@@ -4,10 +4,6 @@
 
 Runtime-wide contracts for `src/bin/ai/**`.
 
-## Session inspection & sessionid debugging
-
-Session IDs are opaque and independent of cwd. Inspect history through `session_list`, `session_read`, and `session_search`; follow exact runtime-returned evidence locators for full content. Never edit session storage directly. The user controls lifecycle through `/sessions`; authorized collaboration tools own mailbox delivery and creation of member sessions. A top-level UUID reference preloads only the three inspection tools (`session_id_referenced` in `driver/skill_runtime.rs`). Other references get guidance only. Session guidance follows the driver's prompt-residency contract. `history.sessions/` at repo root is gitignored test data.
-
 ## Runtime-wide invariants
 
 1. **Configuration & tests (`a` only).** Config keys go in `AiConfig` (`config_schema.rs`); serial tests use `test_support::ENV_LOCK` (`mod.rs`); not for standalone crates.

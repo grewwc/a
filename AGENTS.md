@@ -7,7 +7,7 @@ Rust 2024 workspace: utility library + CLI binaries. Primary product is `a`, an 
 ## Instruction hierarchy
 
 - Read this guide and scoped guides on the path to the target directory, root-to-deep. Child guides own local mechanisms and explicitly scoped gates; sibling guides apply only through an explicit reference.
-- Scoped rules cannot weaken the Build / Test prohibitions, English code-comment rule, protection of others' Git changes, AGENTS.md maintenance rules, or the runtime-session inspection boundary linked below. Other refinements must stay within their scope and any exception stated by the owning rule.
+- Scoped rules cannot weaken the Build / Test prohibitions, English code-comment rule, protection of others' Git changes, or AGENTS.md maintenance rules. Other refinements must stay within their scope and any exception stated by the owning rule.
 - The root verification ladder selects Cargo checks. Local gates add targeted integration evidence only for the behavior changes they name; they do not replace required checks or apply to docs-only changes. Command examples are scoped targets, not unconditional gates. Release builds and installation are deployment steps.
 
 ## Layout
@@ -53,7 +53,3 @@ To deploy changes to the server-capable `a`, build and install all release featu
 6. **AGENTS.md maintenance**: update only superseded nearby rules, in place; never append history. Keep injected instructions concise and delete stale rules. Reference code by symbol + file, never by line number (line refs rot on any edit); keep tuning numbers in code, only structure and invariants in docs.
 7. **Git safety**: never `stash`/`stash drop` others' uncommitted changes. Use a temporary branch/worktree or stash only your own.
 8. **Architecture-first**: many fallbacks = wrong data flow — refactor the happy path instead.
-
-## Runtime-session inspection
-
-Inspect runtime sessions only through the `session` tools; the full boundary is in [the AI guide](src/bin/ai/AGENTS.md#session-inspection--sessionid-debugging).
