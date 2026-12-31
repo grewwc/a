@@ -1200,13 +1200,15 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // and the phone header keeps its 44px touch targets while gaps, padding and
 // type follow the viewport width and the badge shrinks to fit.
 // Proxy phase labels use muted metadata, and queue actions wrap at narrow widths.
+// The shared baseline includes dotted file citations and a movable, resizable
+// read-only source dialog without changes to existing palette tokens.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(ruleValues(phoneApplicable, ".proxy-message-phase").color, "var(--dim)");
   assert.equal(ruleValues(phoneApplicable, "#sidequeuelist .side-note-actions")["flex-wrap"], "wrap");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "0bd80b84b0afa20dea85ee96dec826db7c7abcd1b04c158bba42d2a8a79d0e51",
+    "fbe06b07d1753e7dcf2d29ee45ac29137fbd0e4323b5dffeeb498530a4058e9b",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -1216,7 +1218,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "0bd80b84b0afa20dea85ee96dec826db7c7abcd1b04c158bba42d2a8a79d0e51",
+    "fbe06b07d1753e7dcf2d29ee45ac29137fbd0e4323b5dffeeb498530a4058e9b",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1525,8 +1527,8 @@ test("desktop pastel, math, plan/task cards and warm side-note metadata pin ever
     // Includes the header token-usage badge and its viewport-scaled phone
     // header geometry, sidebar group dividers, phone user cards, warm side-note
     // metadata, proxy activity and footer, Team backend columns, borderless
-    // inline code, shared phase/queue actions and enlarged math.
-    "dd91de9df85e2278c4bb1e60d7e03721b34bc3101d2b56e75057b566b314cc6f",
+    // inline code, shared phase/queue actions, enlarged math and file previews.
+    "0130edabe914a7f1590cb54289837acf45386e73625cd4f6ce9001dad446c354",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

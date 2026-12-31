@@ -76,6 +76,8 @@ pub(super) mod commit_message;
 mod compression;
 #[cfg(feature = "serve")]
 mod files;
+#[cfg(all(feature = "serve", unix))]
+mod file_preview;
 #[cfg(feature = "serve")]
 mod history;
 #[cfg(feature = "serve")]
@@ -2816,7 +2818,10 @@ pub(in crate::ai) async fn run_serve(
             get(get_session_cd_candidates),
         );
     #[cfg(unix)]
-    let app = commit_message::routes(changes::routes(app));
+    let app = commit_message::routes(changes::routes(app)).route(
+        "/sessions/{id}/file-preview",
+        get(file_preview::get_session_file_preview),
+    );
     let shutdown_state = state.clone();
     let app = app
         .with_state(state)

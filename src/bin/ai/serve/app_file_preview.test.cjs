@@ -1,0 +1,191 @@
+// Run with: node --test src/bin/ai/serve/app_file_preview.test.cjs
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { test } = require("node:test");
+const html = fs.readFileSync(path.join(__dirname, "app.html"), "utf8");
+const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+const markdown = script.slice(script.indexOf("// --- markdown"), script.indexOf("function sessionTitle("));
+class Node {
+  constructor() { this.children = []; this.dataset = {}; this.attributes = {}; this.style = {}; this.className = ""; this.open = false; this.isConnected = true; }
+  get textContent() { return this.text || this.children.map((child) => child.textContent).join(""); }
+  set textContent(value) { this.text = value; this.children = []; }
+  get classList() { return { add: (name) => { this.className += " " + name; } }; }
+  setAttribute(key, value) { this.attributes[key] = value; }
+  append(...nodes) { for (const node of nodes) this.appendChild(node); }
+  appendChild(node) { if (node.fragment) this.children.push(...node.children); else this.children.push(node); return node; }
+  focus() { this.focused = true; }
+  scrollIntoView(options) { this.scrolled = options; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  closest() { return null; }
+  setPointerCapture(id) { this.pointerId = id; }
+  getBoundingClientRect() { return { left: parseFloat(this.style.left) || 100, top: parseFloat(this.style.top) || 80,
+    width: parseFloat(this.style.width) || 900, height: parseFloat(this.style.height) || 600 }; }
+}
+function harness() {
+  const nodes = new Map(), reads = [], copied = [], connection = {};
+  const get = (id) => { if (!nodes.has(id)) nodes.set(id, new Node()); return nodes.get(id); };
+  const context = vm.createContext({
+    console, AbortController, URLSearchParams, sessionId: "session-a", NETWORK_READ_TIMEOUT_MS: 5000,
+    esc: (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]),
+    $: get, currentSessionConnection: () => connection,
+    window: { innerWidth: 1200, innerHeight: 900, matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
+    document: { documentElement: { getAttribute: () => "light" }, createElement: () => new Node(),
+      createDocumentFragment: () => Object.assign(new Node(), { fragment: true }) },
+    copyCodeText: async (text) => { copied.push(text); return true; },
+    readJsonWithDeadline: (url, timeout, signal) => new Promise((resolve, reject) => reads.push({ url, timeout, signal, resolve, reject })),
+  });
+  vm.runInContext(markdown, context);
+  // Exercise the modal with the clipboard boundary substituted, not the DOM fallback.
+  context.copyCodeText = async (text) => { copied.push(text); return true; };
+  return { context, get, reads, copied, render: (text, preserve = false) => context.renderMarkdown(text, false, false, preserve) };
+}
+function trigger(path = "/workspace/src/main.rs", line = "12", end = line, sid = null) {
+  const node = new Node();
+  node.dataset = { filePath: path, fileLine: line, fileEnd: end };
+  node.closest = () => sid ? { dataset: { messageSession: sid } } : null;
+  return node;
+}
+test("local Markdown citations render compact links and line ranges", () => {
+  const h = harness();
+  const rendered = h.render("[main.rs](/workspace/src/main.rs:12-14) and [guide](src/guide.md#L3-L5)");
+  assert.match(rendered, /class="file-reference"/);
+  assert.match(rendered, /data-file-path="\/workspace\/src\/main.rs" data-file-line="12" data-file-end="14"/);
+  assert.match(rendered, />main.rs:12-14<\/a>/);
+  assert.match(rendered, /data-file-path="src\/guide.md" data-file-line="3" data-file-end="5"/);
+  assert.match(rendered, />guide:3-5<\/a>/);
+});
+test("inline path citations are clickable, but ordinary code and fenced code stay literal", () => {
+  const h = harness();
+  assert.match(h.render("`main.rs:2`"), />main.rs:2<\/a>/);
+  assert.match(h.render("`src/under_score.rs:4`"), /data-file-path="src\/under_score.rs"/);
+  assert.doesNotMatch(h.render("`main.rs` and `let x = 1;`"), /file-reference/);
+  assert.doesNotMatch(h.render("```rust\n[main.rs](/workspace/main.rs:2)\n```"), /file-reference/);
+});
+test("path attributes and labels escape HTML, quotes, ampersands and angle destinations", () => {
+  const h = harness();
+  const rendered = h.render('[<img>](/workspace/a"&b.rs:2) [space](</workspace/a b.rs:3>)');
+  assert.match(rendered, /data-file-path="\/workspace\/a&quot;&amp;b.rs"/);
+  assert.match(rendered, /&lt;img&gt;:2<\/a>/);
+  assert.match(rendered, /data-file-path="\/workspace\/a b.rs"/);
+  assert.doesNotMatch(rendered, /<img/);
+  assert.match(h.render("[under_score.rs](/workspace/under_score.rs:4)"), />under_score.rs:4<\/a>/);
+});
+test("ordinary URLs and media stay browser links; unsafe schemes and invalid lines are not file links", () => {
+  const h = harness();
+  assert.match(h.render("[web](https://example.org/a_(b))"), /href="https:\/\/example.org\/a_\(b\)" target="_blank"/);
+  assert.match(h.render("[audio](https://example.org/a.mp3)"), /<audio/);
+  for (const destination of ["javascript:alert(1)", "file:///etc/passwd", "//host/a.rs:2", "/a.rs:0", "/a.rs:4-2", "/a.rs:9007199254740992", "mailto:a@b.rs"]) {
+    assert.doesNotMatch(h.render(`[file](${destination})`), /file-reference/, destination);
+  }
+  assert.doesNotMatch(h.render("\\[file](/workspace/main.rs:2)"), /file-reference/);
+  assert.doesNotMatch(h.render("![image](/workspace/image.png)"), /file-reference/);
+});
+test("composer source-preserving rendering does not compact references or change code spans", () => {
+  const h = harness();
+  const rendered = h.render("[main.rs](/workspace/main.rs:2) `main.rs:2`", true);
+  assert.doesNotMatch(rendered, /file-reference/);
+  assert.match(rendered, /\[main.rs\]\(\/workspace\/main.rs:2\)/);
+  assert.match(rendered, /<code>main.rs:2<\/code>/);
+});
+test("preview reads the cited session endpoint and highlights the requested range as text", async () => {
+  const h = harness(), link = trigger("/workspace/main.rs", "12", "13", "source-session");
+  const pending = h.context.openFilePreview(link);
+  assert.equal(h.get("file-preview").open, true);
+  const url = new URL(h.reads[0].url, "https://host");
+  assert.equal(url.pathname, "/sessions/source-session/file-preview");
+  assert.equal(url.searchParams.get("path"), "/workspace/main.rs");
+  assert.equal(url.searchParams.get("line"), "12");
+  h.reads[0].resolve({ path: "/workspace/main.rs", content: "// context\nlet x = \"<script>\";\n\n", start_line: 11, truncated: true });
+  await pending;
+  const rows = h.get("file-preview-code").children;
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].children[0].textContent, "11");
+  assert.match(rows[1].className, /selected/);
+  assert.match(rows[2].className, /selected/);
+  assert.equal(rows[1].scrolled.block, "center");
+  assert.equal(rows[1].children[1].textContent, 'let x = "<script>";');
+  assert.match(h.get("file-preview-status").textContent, /Current file · read-only · excerpt/);
+  await h.get("file-preview-copy").onclick();
+  assert.deepEqual(h.copied, ["/workspace/main.rs"]);
+  h.context.closeFilePreview();
+  assert.equal(h.reads[0].signal.aborted, true);
+  assert.equal(link.focused, true);
+});
+test("a newer request, a closed modal or a switched session cannot receive a stale file", async () => {
+  const h = harness();
+  const first = h.context.openFilePreview(trigger("/workspace/old.rs"));
+  const second = h.context.openFilePreview(trigger("/workspace/new.rs"));
+  assert.equal(h.reads[0].signal.aborted, true);
+  h.get("file-preview").onclose(); // A queued close event must not close the reopened modal.
+  assert.equal(h.get("file-preview").open, true);
+  h.reads[0].resolve({ path: "old.rs", content: "old", start_line: 1 });
+  await first;
+  assert.equal(h.get("file-preview-code").textContent, "");
+  h.context.sessionId = "session-b";
+  h.reads[1].resolve({ path: "new.rs", content: "new", start_line: 1 });
+  await second;
+  assert.equal(h.get("file-preview-code").textContent, "");
+  h.context.closeFilePreview();
+});
+test("missing files, denied access and out-of-range lines produce visible messages", async () => {
+  const h = harness();
+  const pending = h.context.openFilePreview(trigger());
+  h.reads[0].reject(new Error("403 File is outside the session directories"));
+  await pending;
+  assert.match(h.get("file-preview-status").textContent, /Cannot preview file: 403/);
+  const retry = h.context.openFilePreview(trigger());
+  h.reads[1].resolve({ path: "/workspace/main.rs", content: "short", start_line: 1 });
+  await retry;
+  assert.match(h.get("file-preview-status").textContent, /cited line is outside/);
+});
+test("click routing intercepts file references without changing ordinary links", () => {
+  const h = harness(), calls = [], link = trigger();
+  h.context.openFilePreview = (node) => calls.push(node);
+  let prevented = 0;
+  h.context.handlePreviewClick({ target: { closest: (selector) => selector === "[data-file-path]" ? link : null }, preventDefault: () => prevented++ });
+  h.context.handlePreviewClick({ target: { closest: () => null }, preventDefault: () => prevented++ });
+  assert.equal(prevented, 1);
+  assert.deepEqual(calls, [link]);
+});
+test("file preview uses an accessible native dialog, constrained viewport and read-only source", () => {
+  assert.match(html, /<dialog id="file-preview" aria-labelledby="file-preview-title">/);
+  assert.match(html, /id="file-preview-code" tabindex="0" aria-label="Read-only file contents"/);
+  assert.match(html, /#file-preview::backdrop/);
+  assert.match(html, /height:min\(840px,calc\(100dvh - 32px\)\)/);
+  assert.match(script, /dialog\.oncancel = \(event\) => \{ event\.preventDefault\(\); closeFilePreview\(\); \}/);
+});
+test("moving and resizing stay within the viewport including narrow phones", () => {
+  const h = harness();
+  const rect = h.context.clampFilePreviewGeometry({ left: 9000, top: -100, width: 5000, height: 1 }, 1200, 900);
+  assert.deepEqual(JSON.parse(JSON.stringify(rect)), { left: 12, top: 12, width: 1176, height: 240 });
+  const phone = h.context.clampFilePreviewGeometry({ left: -10, top: 10000, width: 900, height: 600 }, 320, 200);
+  assert.deepEqual(JSON.parse(JSON.stringify(phone)), { left: 12, top: 12, width: 296, height: 176 });
+});
+test("header dragging, corner resizing and arrow keys share bounded geometry and clean up", async () => {
+  const h = harness(), pending = h.context.openFilePreview(trigger());
+  const header = h.get("file-preview-header"), resize = h.get("file-preview-resize"), dialog = h.get("file-preview");
+  let prevented = 0;
+  header.onpointerdown({ button: 0, target: header, pointerId: 1, clientX: 100, clientY: 80, preventDefault: () => prevented++ });
+  header.onpointermove({ pointerId: 2, clientX: 0, clientY: 0 });
+  assert.equal(dialog.style.left, "100px");
+  header.onpointermove({ pointerId: 1, clientX: 9000, clientY: 9000 });
+  assert.equal(dialog.style.left, "288px");
+  assert.equal(dialog.style.top, "288px");
+  header.onpointerup();
+  assert.equal(header.onpointermove, null);
+  resize.onpointerdown({ button: 0, target: resize, pointerId: 3, clientX: 1000, clientY: 680, preventDefault: () => prevented++ });
+  resize.onpointermove({ pointerId: 3, clientX: 9000, clientY: 9000 });
+  assert.equal(dialog.style.width, "1176px");
+  assert.equal(dialog.style.height, "876px");
+  resize.onpointercancel();
+  resize.onkeydown({ target: resize, key: "ArrowLeft", preventDefault: () => prevented++ });
+  assert.equal(dialog.style.width, "1160px");
+  assert.equal(prevented, 3);
+  h.context.closeFilePreview();
+  assert.equal(resize.onpointerdown, null);
+  h.reads[0].resolve({ path: "ignored", content: "ignored" });
+  await pending;
+});

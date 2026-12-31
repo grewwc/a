@@ -271,7 +271,8 @@ test("CSS snapshot pins readable inline/display math, plan/task cards and mobile
   // header keeps its 44px touch targets while gaps, padding and type follow
   // the viewport width and the badge shrinks to fit narrow phones.
   // Proxy phase labels use muted metadata typography. Side-note actions wrap on narrow screens.
-  assert.equal(Buffer.byteLength(css), 126029);
+  // Local file citations and the bounded, draggable source dialog share theme tokens.
+  assert.equal(Buffer.byteLength(css), 128037);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "1a24b6d8973e6e26b91871968e26c2fabcaccf84d4e3fb9c8e440818a194e8aa");
+    "a5a1aa3fc3f97664827fb3d211600f8946176a6198fc9ef6595d246689cfef6d");
 });

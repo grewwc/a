@@ -1601,7 +1601,7 @@ fn build_system_prompt(
     // Render convergence rules unconditionally; add the plan bridge only when
     // the tool is available so guidance never refers to an unavailable plan tool.
     let plan_criteria_bridge = if has_tool(available_tools, "plan") {
-        "- After any orientation reads, if the remaining work has dependent stages, multiple independent deliverables, a handoff, or multiple verification rounds, call `plan` before the first mutation or before starting a multi-stage read-only investigation. If one step meets the criteria without a handoff, do it without a plan. State what/why/tool per step and check the outcome against the criteria in the final step. Carry material unresolved concerns in the affected step, recording closure evidence before marking it done; skipping a blocked step does not verify its outcome.\n"
+        "- After orientation, call `plan` before the first mutation only when the remaining work has dependent stages or a handoff; a single-step task or read-only question needs no plan. Keep steps focused on outcomes and close only verified steps.\n"
     } else {
         ""
     };
@@ -2685,7 +2685,7 @@ mod pure_prompt_tests {
     #[test]
     fn default_profile_prompt_bytes_are_unchanged() {
         // Update this golden value only for deliberate prompt changes.
-        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 11_184_500_890_830_226_074;
+        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 10_122_745_281_341_230_282;
         let prompt = render_turn(None, &[], &tools(FULL_TOOL_SET), &PromptContext::default());
         assert_eq!(
             stable_hash(without_environment_block(&prompt).as_bytes()),

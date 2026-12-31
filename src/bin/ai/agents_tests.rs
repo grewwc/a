@@ -270,6 +270,11 @@ fn builtin_build_agent_prompt_preserves_end_to_end_behavior_tracing() {
     ] {
         assert!(agent.prompt.contains(behavior), "{behavior}");
     }
+    // General reasoning and tool-use rules live in the shared system prompt,
+    // not in the build agent prompt.
+    assert!(!agent.prompt.contains("Reason in proportion to the task"));
+    assert!(!agent.prompt.contains("Batch independent lookups"));
+    assert!(!agent.prompt.contains("<thinking_scope>"));
     // The standard builder supplies agreement and evidence rules for this role.
     assert!(!agent.pure);
     assert!(!agent.prompt.contains("Agreement"));
