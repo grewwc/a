@@ -7,6 +7,23 @@ const { test } = require("node:test");
 const html = fs.readFileSync(path.join(__dirname, "app.html"), "utf8");
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const markdown = script.slice(script.indexOf("// --- markdown"), script.indexOf("function sessionTitle("));
+class EventSource {
+  constructor() { this.listeners = new Map(); }
+  addEventListener(type, listener) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(listener);
+  }
+  removeEventListener(type, listener) {
+    const listeners = this.listeners.get(type);
+    listeners?.delete(listener);
+    if (!listeners?.size) this.listeners.delete(type);
+  }
+  emit(type, event = {}) {
+    event.type = type;
+    event.preventDefault ??= () => {};
+    for (const listener of [...(this.listeners.get(type) || [])]) listener(event);
+  }
+}
 class Node {
   constructor() { this.children = []; this.dataset = {}; this.attributes = {}; this.style = {}; this.className = ""; this.open = false; this.isConnected = true; }
   get textContent() { return this.text || this.children.map((child) => child.textContent).join(""); }
@@ -21,8 +38,10 @@ class Node {
   close() { this.open = false; }
   closest() { return null; }
   setPointerCapture(id) { this.pointerId = id; }
-  getBoundingClientRect() { return { left: parseFloat(this.style.left) || 100, top: parseFloat(this.style.top) || 80,
-    width: parseFloat(this.style.width) || 900, height: parseFloat(this.style.height) || 600 }; }
+  getBoundingClientRect() {
+    const base = this.initialRect || { left: 100, top: 80, width: 900, height: 600 };
+    return Object.fromEntries(Object.entries(base).map(([key, value]) => [key, parseFloat(this.style[key]) || value]));
+  }
 }
 function harness() {
   const nodes = new Map(), reads = [], copied = [], connection = {};
@@ -31,9 +50,9 @@ function harness() {
     console, AbortController, URLSearchParams, sessionId: "session-a", NETWORK_READ_TIMEOUT_MS: 5000,
     esc: (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]),
     $: get, currentSessionConnection: () => connection,
-    window: { innerWidth: 1200, innerHeight: 900, matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
-    document: { documentElement: { getAttribute: () => "light" }, createElement: () => new Node(),
-      createDocumentFragment: () => Object.assign(new Node(), { fragment: true }) },
+    window: Object.assign(new EventSource(), { innerWidth: 1200, innerHeight: 900, matchMedia: () => ({ matches: false }) }),
+    document: Object.assign(new EventSource(), { documentElement: { getAttribute: () => "light" }, createElement: () => new Node(),
+      createDocumentFragment: () => Object.assign(new Node(), { fragment: true }) }),
     copyCodeText: async (text) => { copied.push(text); return true; },
     readJsonWithDeadline: (url, timeout, signal) => new Promise((resolve, reject) => reads.push({ url, timeout, signal, resolve, reject })),
   });
@@ -154,7 +173,10 @@ test("file preview uses an accessible native dialog, constrained viewport and re
   assert.match(html, /<dialog id="file-preview" aria-labelledby="file-preview-title">/);
   assert.match(html, /id="file-preview-code" tabindex="0" aria-label="Read-only file contents"/);
   assert.match(html, /#file-preview::backdrop/);
-  assert.match(html, /height:min\(840px,calc\(100dvh - 32px\)\)/);
+  // The default desktop frame leaves room to move, and its grip stays above the scrollable source.
+  assert.match(html, /height:min\(840px,80dvh\)/);
+  assert.match(html, /width:min\(1100px,85vw\)/);
+  assert.match(html, /#file-preview-resize \{[^}]*z-index:2[^}]*width:40px; height:40px[^}]*border:2px solid var\(--acc\)/);
   assert.match(script, /dialog\.oncancel = \(event\) => \{ event\.preventDefault\(\); closeFilePreview\(\); \}/);
 });
 test("moving and resizing stay within the viewport including narrow phones", () => {
@@ -169,23 +191,69 @@ test("header dragging, corner resizing and arrow keys share bounded geometry and
   const header = h.get("file-preview-header"), resize = h.get("file-preview-resize"), dialog = h.get("file-preview");
   let prevented = 0;
   header.onpointerdown({ button: 0, target: header, pointerId: 1, clientX: 100, clientY: 80, preventDefault: () => prevented++ });
-  header.onpointermove({ pointerId: 2, clientX: 0, clientY: 0 });
-  assert.equal(dialog.style.left, "100px");
-  header.onpointermove({ pointerId: 1, clientX: 9000, clientY: 9000 });
-  assert.equal(dialog.style.left, "288px");
-  assert.equal(dialog.style.top, "288px");
-  header.onpointerup();
+  h.context.document.emit("pointermove", { pointerId: 2, clientX: 0, clientY: 0 });
+  assert.equal(dialog.style.left, "90px");
+  h.context.document.emit("pointermove", { pointerId: 1, clientX: 9000, clientY: 9000 });
+  assert.equal(dialog.style.left, "168px");
+  assert.equal(dialog.style.top, "168px");
+  h.context.document.emit("pointerup", { pointerId: 1 });
   assert.equal(header.onpointermove, null);
   resize.onpointerdown({ button: 0, target: resize, pointerId: 3, clientX: 1000, clientY: 680, preventDefault: () => prevented++ });
-  resize.onpointermove({ pointerId: 3, clientX: 9000, clientY: 9000 });
+  h.context.document.emit("pointermove", { pointerId: 3, clientX: 9000, clientY: 9000 });
   assert.equal(dialog.style.width, "1176px");
   assert.equal(dialog.style.height, "876px");
-  resize.onpointercancel();
+  h.context.document.emit("pointercancel", { pointerId: 3 });
   resize.onkeydown({ target: resize, key: "ArrowLeft", preventDefault: () => prevented++ });
   assert.equal(dialog.style.width, "1160px");
   assert.equal(prevented, 3);
   h.context.closeFilePreview();
   assert.equal(resize.onpointerdown, null);
+  h.reads[0].resolve({ path: "ignored", content: "ignored" });
+  await pending;
+});
+
+test("initial preview geometry leaves room to move in both directions", async () => {
+  const h = harness(), dialog = h.get("file-preview");
+  dialog.initialRect = { left: 12, top: 16, width: 1176, height: 868 };
+  const pending = h.context.openFilePreview(trigger());
+  assert.deepEqual(dialog.getBoundingClientRect(), { left: 90, top: 90, width: 1020, height: 720 });
+  h.context.closeFilePreview();
+  h.reads[0].resolve({ path: "ignored", content: "ignored" });
+  await pending;
+});
+
+test("document drag and resize track the pointer outside handles and end on release, cancel or blur", async () => {
+  const h = harness(), pending = h.context.openFilePreview(trigger());
+  const header = h.get("file-preview-header"), resize = h.get("file-preview-resize"), dialog = h.get("file-preview");
+  const before = dialog.getBoundingClientRect();
+  // Tracking must not depend on a handle retaining native pointer capture.
+  header.setPointerCapture = () => { throw new Error("pointer capture unavailable"); };
+  assert.doesNotThrow(() => header.onpointerdown({ button: 0, target: header, pointerId: 7, clientX: 100, clientY: 80, preventDefault() {} }));
+  h.context.document.emit("pointermove", { pointerId: 8, clientX: 120, clientY: 95 });
+  assert.deepEqual(dialog.getBoundingClientRect(), before);
+  h.context.document.emit("pointermove", { pointerId: 7, clientX: 120, clientY: 95, target: h.get("file-preview-code") });
+  assert.equal(dialog.getBoundingClientRect().left, before.left + 20);
+  assert.equal(dialog.getBoundingClientRect().top, before.top + 15);
+  h.context.document.emit("pointerup", { pointerId: 8 });
+  assert.ok(h.context.document.listeners.size);
+  h.context.document.emit("pointerup", { pointerId: 7, clientX: 130, clientY: 100 });
+  assert.equal(dialog.getBoundingClientRect().left, before.left + 30);
+  assert.equal(h.context.document.listeners.size, 0);
+  const moved = dialog.getBoundingClientRect();
+  resize.onpointerdown({ button: 0, target: resize, pointerId: 9, clientX: 1000, clientY: 700, preventDefault() {} });
+  h.context.document.emit("pointermove", { pointerId: 9, clientX: 980, clientY: 670 });
+  assert.equal(dialog.getBoundingClientRect().width, moved.width - 20);
+  assert.equal(dialog.getBoundingClientRect().height, moved.height - 30);
+  h.context.document.emit("pointercancel", { pointerId: 9 });
+  assert.equal(h.context.document.listeners.size, 0);
+  resize.onpointerdown({ button: 0, target: resize, pointerId: 10, clientX: 980, clientY: 670, preventDefault() {} });
+  h.context.window.emit("blur");
+  assert.equal(h.context.document.listeners.size, 0);
+  header.onpointerdown({ button: 0, target: header, pointerId: 11, clientX: 100, clientY: 80, preventDefault() {} });
+  h.context.closeFilePreview();
+  assert.equal(h.context.document.listeners.size, 0);
+  assert.equal(h.context.window.listeners.size, 0);
+  assert.equal(header.onpointerdown, null);
   h.reads[0].resolve({ path: "ignored", content: "ignored" });
   await pending;
 });
