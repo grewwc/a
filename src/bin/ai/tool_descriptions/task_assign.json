@@ -1,6 +1,6 @@
 {
   "name": "task_assign",
-  "description": "Assign (or rework) one worker's slice of the goal: sets its file boundary and acceptance bar and delivers the task card. The first dispatch keeps the round; every re-dispatch is rework and bumps the round, refused once max_rounds is reached.",
+  "description": "Assign or rework one worker's file scope and acceptance bar and deliver its task card. First dispatch keeps the round; re-dispatch bumps it and is refused at max_rounds.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -15,7 +15,7 @@
       "scope_files": {
         "type": "array",
         "items": { "type": "string" },
-        "description": "File boundary: the only files this worker may touch (at least one)."
+        "description": "Only files the worker may touch (at least one); an instruction, not a filesystem sandbox."
       },
       "acceptance": {
         "type": "string",

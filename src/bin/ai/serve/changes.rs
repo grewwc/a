@@ -3129,6 +3129,8 @@ impl Entry {
 #[derive(Serialize)]
 struct FileRow {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action_id: Option<String>,
     path: String,
     old_path: Option<String>,
     status: &'static str,
@@ -3635,8 +3637,23 @@ fn update_index(
         layout.verify_root()
     };
     let snapshot = Snapshot::read(scope, &layout, session_id, probe)?;
-    snapshot.require_revision(Some(&input.revision))?;
     let (list, visible) = snapshot.list(true);
+    if input.revision != snapshot.revision {
+        // A per-file credential binds the session, checkout and exact target
+        // state. Unrelated edits may invalidate the list without changing the
+        // selected files. Legacy paths and read IDs still need the full revision.
+        if !matches!(key, IndexKey::Id)
+            || !is_git_revision(&input.revision)
+            || requested.iter().any(|id| {
+                !list
+                    .files
+                    .iter()
+                    .any(|row| row.action_id.as_ref() == Some(id))
+            })
+        {
+            return Err(Failure::Stale);
+        }
+    }
     // Bind every path to the pinned checkout, not the browsed directory's
     // name when Git eventually starts resolving pathspecs.
     let prefix = scope
@@ -3753,7 +3770,7 @@ fn matching_entry<'a>(
     }
     let mut matching = visible.iter().zip(rows).filter_map(|((entry, _), row)| {
         let matches = match key {
-            IndexKey::Id => row.id == *value,
+            IndexKey::Id => row.id == *value || row.action_id.as_deref() == Some(value),
             IndexKey::Path => entry.path.as_os_str() == OsStr::new(value),
         };
         matches.then_some(*entry)
@@ -6314,6 +6331,7 @@ impl ListReply {
             let binary = probe.text().is_none();
             let row = FileRow {
                 id: file_id(scope_key, path),
+                action_id: None,
                 path: name,
                 old_path: None,
                 status: "file",
@@ -6477,6 +6495,7 @@ struct Snapshot<'a> {
     scope: &'a Scope,
     repo: Repo,
     revision: String,
+    action_scope: Vec<u8>,
     entries: Vec<Entry>,
     comparison: Option<Comparison>,
 }
@@ -6491,6 +6510,22 @@ impl<'a> Snapshot<'a> {
         hash_piece(&mut digest, scope.id.as_bytes());
         scope.hash_directory(&mut digest)?;
         hash_piece(&mut digest, &repo.head);
+        let mut action_scope = digest.clone();
+        hash_piece(&mut action_scope, b"file-action-v1");
+        for path in [&layout.root, &layout.git_dir, &layout.common, &layout.index] {
+            hash_piece(&mut action_scope, path.as_os_str().as_bytes());
+        }
+        for meta in [
+            layout.root_directory.metadata()?,
+            fs::metadata(&layout.git_dir)?,
+        ] {
+            action_scope.update(meta.dev().to_le_bytes());
+            action_scope.update(meta.ino().to_le_bytes());
+        }
+        for setting in &repo.settings {
+            hash_piece(&mut action_scope, setting);
+        }
+        let action_scope = action_scope.finalize().to_vec();
         let mut entries = Vec::new();
         let mut incoming = None;
         let mut records = status.bytes.split_inclusive(|b| *b == 0);
@@ -6653,6 +6688,7 @@ impl<'a> Snapshot<'a> {
             scope,
             repo,
             revision: URL_SAFE_NO_PAD.encode(digest.finalize()),
+            action_scope,
             entries,
             comparison: None,
         })
@@ -6901,11 +6937,60 @@ impl<'a> Snapshot<'a> {
             .map_or(LineStats::Text(0, 0), |row| row.stats))
     }
 
+    fn action_id(&self, entry: &Entry) -> Option<String> {
+        // Unsupported targets keep the strict list policy. In particular an
+        // unmerged row does not carry every index stage, and symlink targets do
+        // not have a regular-file stamp to bind their state.
+        if self.comparison.is_some()
+            || entry.unmerged
+            || entry.redacted_source
+            || !matches!(entry.kind, Kind::Regular(_) | Kind::Missing)
+            || entry
+                .source
+                .as_ref()
+                .is_some_and(|source| !matches!(source.kind, Kind::Regular(_) | Kind::Missing))
+        {
+            return None;
+        }
+        let mut digest = Sha256::new();
+        hash_piece(&mut digest, &self.action_scope);
+        hash_piece(&mut digest, entry.path.as_os_str().as_bytes());
+        entry.kind.hash(&mut digest);
+        hash_piece(&mut digest, entry.status.as_bytes());
+        for status in [
+            entry.staged_status,
+            entry.worktree_status,
+            entry.worktree_mode,
+        ] {
+            hash_piece(&mut digest, status.unwrap_or("").as_bytes());
+        }
+        digest.update([u8::from(entry.untracked)]);
+        for blob in [entry.head.as_ref(), entry.index.as_ref()] {
+            hash_piece(
+                &mut digest,
+                blob.map_or(b"".as_slice(), |blob| blob.mode.as_bytes()),
+            );
+            hash_piece(
+                &mut digest,
+                blob.map_or(b"".as_slice(), |blob| blob.oid.as_slice()),
+            );
+        }
+        if let Some(source) = &entry.source {
+            hash_piece(&mut digest, source.path.as_os_str().as_bytes());
+            source.kind.hash(&mut digest);
+        }
+        Some(format!(
+            "action:{}",
+            URL_SAFE_NO_PAD.encode(digest.finalize())
+        ))
+    }
+
     fn row(&self, entry: &Entry, stats: SideStats) -> FileRow {
         let (additions, deletions) = LineStats::counts(stats.worktree);
         let (staged_additions, staged_deletions) = LineStats::counts(stats.staged);
         FileRow {
             id: file_id(self.revision.as_bytes(), &entry.path),
+            action_id: self.action_id(entry),
             path: entry.display.clone(),
             old_path: entry
                 .source

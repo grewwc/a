@@ -465,6 +465,12 @@ def serve_fixture():
             return
 
     if resumed:
+        if scenario == "serve-continuation" and persisted.exists():
+            lookup = read("thread/read")
+            history = thread_result("fixture-model")
+            history["thread"]["turns"] = [json.loads(persisted.read_text())]
+            persisted.unlink()
+            reply(lookup, history)
         start = read("turn/start")
         turn_id = "resumed-turn"
         reply(start, {"turn": turn(turn_id, "inProgress")})
@@ -518,6 +524,63 @@ def serve_fixture():
         reply(start, {"turn": turn(active, "interrupted")})
         event("item/completed", item={"type": "agentMessage", "id": "preview", "text": "Preview 🧭"})
         sys.stdin.read()
+        return
+    if scenario == "serve-continuation":
+        for index, step in enumerate(json.loads((root / "turns.json").read_text())):
+            turn_id = f"follow-up-{index}" if index else active
+            request = read("turn/start") if index else start
+            terminal = turn(turn_id, step["status"])
+            if step["status"] == "failed":
+                terminal["error"] = {"message": f"Fixture failure {index}"}
+            terminal_ack = step.get("terminalAck")
+            result = {"turn": terminal if terminal_ack else turn(turn_id, "inProgress")}
+            note = None
+            if {"submissionId", "clientUserMessageId"} & request["params"].keys():
+                note = {"type": "userMessage", "id": f"note-{index}", "content": request["params"]["input"]}
+                admission = serve_ok(request, note, turn_id)
+                if trae:
+                    result["submissionResult"] = {**admission["submissionResult"], "outcome": "started"}
+            if terminal_ack != "beforeItems":
+                turn_event("turn/started", turn_id, "inProgress")
+            if terminal_ack != "afterItems":
+                reply(request, result)
+            if note:
+                notify("item/started", threadId=thread_id, turnId=turn_id, item=note)
+            for method, params in step["events"]:
+                notify(method, threadId=thread_id, turnId=turn_id, **params)
+            if "steer" in step:
+                steer, steered_note, admission = read_steer(turn_id)
+                reply(steer, admission)
+                if step["steer"] == "live":
+                    notify("item/started", threadId=thread_id, turnId=turn_id, item=steered_note)
+                for method, params in step["afterSteer"]:
+                    notify(method, threadId=thread_id, turnId=turn_id, **params)
+            if step.get("waitForInterrupt"):
+                (root / f"interruptible-{index}").touch()
+                interrupt = read("turn/interrupt")
+                assert interrupt["params"] == {"threadId": thread_id, "turnId": turn_id}
+                reply(interrupt, {})
+            if terminal_ack == "afterItems":
+                reply(request, result)
+            elif not terminal_ack:
+                notify("turn/completed", threadId=thread_id, turn=terminal)
+            (root / f"turn-ended-{index}").touch()
+            if step.get("steer") in ("history", "summary"):
+                lookup = read("thread/read")
+                before, after = (
+                    [params["item"] for method, params in events if method in ("item/started", "item/completed")]
+                    for events in (step["events"], step["afterSteer"])
+                )
+                prefix = [*before, steered_note]
+                saved_turn = {**terminal, "itemsView": "full", "items": [*prefix, *after]}
+                if step["steer"] == "summary":
+                    persisted.write_text(json.dumps(saved_turn))
+                    saved_turn = {**saved_turn, "itemsView": "summary", "items": prefix}
+                history = thread_result("fixture-model")
+                history["thread"]["turns"] = [saved_turn]
+                reply(lookup, history)
+        for line in sys.stdin:
+            fail(record(json.loads(line)), "Unexpected request")
         return
     turn_event("turn/started", active, "inProgress")
     start_result = {"turn": turn(active, "inProgress")}
@@ -581,6 +644,13 @@ def serve_fixture():
             message["phase"] = "commentary"
         event("item/completed", item=message)
         turn_event("turn/completed", active, "completed")
+        if scenario == "serve-phased-steer-repeat":
+            follow_up = read("turn/start")
+            reply(follow_up, {"turn": turn("continued", "inProgress")})
+            turn_event("turn/started", "continued", "inProgress")
+            notify("item/completed", threadId=thread_id, turnId="continued",
+                   item={"type": "agentMessage", "id": "done", "text": "Done"})
+            turn_event("turn/completed", "continued", "completed")
         sys.stdin.read()
         return
 
@@ -668,27 +738,28 @@ def serve_fixture():
             sys.stdin.read()
         return
 
-    if unwritten or scenario in ("serve-race", "serve-auth", "serve-deferred-disconnect",
+    if unwritten or scenario in ("serve-race", "serve-race-failed", "serve-auth", "serve-deferred-disconnect",
                                  "serve-follow-up-steer", "serve-follow-up-history"):
         steer, _, result = read_steer()
         if scenario == "serve-auth":
             fail(steer, "Cannot obtain login state", status=401, reason="noActiveTurn")
             turn_event("turn/completed", active, "completed")
         else:
-            turn_event("turn/completed", active, "completed")
+            status = "failed" if scenario == "serve-race-failed" else "completed"
+            turn_event("turn/completed", active, status)
             if trae:
                 result["submissionResult"].update(outcome="rejected", rejectionKind="expectedTurnMismatch")
             reply(steer, result)
             if paginated:
                 turns = read("thread/turns/list")
-                reply(turns, {"data": [turn(active, "completed")], "nextCursor": None})
+                reply(turns, {"data": [turn(active, status)], "nextCursor": None})
                 page = read("thread/items/list")
                 assert page["params"]["turnId"] == active
                 reply(page, {"data": [], "nextCursor": None})
             elif not trae:
                 lookup = read("thread/read")
                 history = thread_result("fixture-model")
-                history["thread"]["turns"] = [{**turn(active, "completed"), "itemsView": "full"}]
+                history["thread"]["turns"] = [{**turn(active, status), "itemsView": "full"}]
                 reply(lookup, history)
             request = read("turn/start")
             next_turn = "queued-turn"

@@ -1,6 +1,6 @@
 {
   "name": "knowledge_list",
-  "description": "List recent knowledge base entries. Shows id, category, and content preview.",
+  "description": "List recent visible current-file entries, excluding tool_cache and rotation archives. Shows ID, category and note preview.",
   "parameters": {
     "type": "object",
     "properties": {

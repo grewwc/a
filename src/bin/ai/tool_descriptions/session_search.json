@@ -1,6 +1,6 @@
 {
   "name": "session_search",
-  "description": "Find quoted snippets in one session (read-only). Search canonical messages newest first. If slots remain under `max_results`, scan size- and depth-bounded text assets such as overflow archives. Each quoted JSON record names its session and canonical index and role, or its asset path. A reasoning match is reported when the message body does not match.",
+  "description": "Search one session's canonical messages newest first (read-only). Scan size/depth-bounded text assets only if hit slots remain and canonical output is not truncated. Quoted JSON records identify session/index/role or asset path; reasoning matches require no body match. Check `output_truncated`/`asset_scan_truncated` before absence claims.",
   "parameters": {
     "type": "object",
     "properties": {

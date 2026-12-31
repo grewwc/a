@@ -833,6 +833,69 @@ test("a live image bubble resolves its canonical rewind anchor after interruptio
   }
 });
 
+test("a committed live bubble rewinds its own row even when a later prompt repeats", async () => {
+  const start = script.indexOf("function attachUserRewind(");
+  const end = script.indexOf("async function rewindTo(", start);
+  assert.ok(start >= 0 && end > start);
+  const { actions, bubble, createElement } = rewindDomFixture();
+  const rewinds = [];
+  const notes = [];
+  const messages = [
+    { role: "user", content: "repeat", message_id: 41 },
+    { role: "assistant", content: "old" },
+    { role: "user", content: "repeat", message_id: 55 },
+    { role: "assistant", content: "new" },
+    { role: "user", content: "repeat", message_id: 70 },
+    { role: "assistant", content: "latest" },
+  ];
+  const context = vm.createContext({
+    document: { createElement },
+    addMsg: () => bubble,
+    textOf: (value) => String(value),
+    api: async () => ({ headers: { get: () => "10" }, json: async () => messages }),
+    note: (message) => notes.push(message),
+    rewindTo: (...args) => rewinds.push(args),
+  });
+  vm.runInContext(script.slice(start, end), context);
+  vm.runInContext(userOriginHelpers, context);
+  vm.runInContext(skillCommandHelpers, context);
+  context.addLiveUserBubble("repeat", "repeat", "session-1", 4);
+  bubble.dataset.messageId = "55";
+  await actions[0].onclick({ stopPropagation() {} });
+  assert.deepEqual(rewinds, [[6, "repeat", "session-1"]], "the committed row wins over a later duplicate");
+  assert.deepEqual(notes, []);
+});
+
+test("an uncommitted live bubble never rewinds an older repeated prompt", async () => {
+  const start = script.indexOf("function attachUserRewind(");
+  const end = script.indexOf("async function rewindTo(", start);
+  assert.ok(start >= 0 && end > start);
+  const { actions, bubble, createElement } = rewindDomFixture();
+  const rewinds = [];
+  const notes = [];
+  const messages = [
+    { role: "user", content: "repeat", message_id: 41 },
+    { role: "assistant", content: "old" },
+    { role: "user", content: "repeat", message_id: 55 },
+    { role: "assistant", content: "new" },
+  ];
+  const context = vm.createContext({
+    document: { createElement },
+    addMsg: () => bubble,
+    textOf: (value) => String(value),
+    api: async () => ({ headers: { get: () => "12" }, json: async () => messages }),
+    note: (message) => notes.push(message),
+    rewindTo: (...args) => rewinds.push(args),
+  });
+  vm.runInContext(script.slice(start, end), context);
+  vm.runInContext(userOriginHelpers, context);
+  vm.runInContext(skillCommandHelpers, context);
+  context.addLiveUserBubble("repeat", "repeat", "session-1", 8);
+  await actions[0].onclick({ stopPropagation() {} });
+  assert.deepEqual(rewinds, [], "an older repeated prompt must not become the anchor");
+  assert.deepEqual(notes, ["rewind is available once this input reaches history"]);
+});
+
 test("rewind action is visible on both layouts", () => {
   assert.match(html, /\.rewind-action \{\s*display:inline-flex;/);
   assert.match(html, /@media \(max-width:700px\) \{[\s\S]*?\.user-msg-row > \.rewind-action \{[\s\S]*?display:inline-flex;/);

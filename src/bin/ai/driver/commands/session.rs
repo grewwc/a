@@ -136,7 +136,11 @@ pub(in crate::ai) fn restore_session_local_runtime_state(app: &mut App) -> std::
         load_stale_patch_targets(&store, &app.session_id, &app.session_history_file)?;
     restore_session_model_agent_effort(app, &store);
     remember_session_cwd(app);
-    restore_prune_marks_for_history(app)
+    restore_prune_marks_for_history(app)?;
+    if !crate::ai::background::is_serve_child() {
+        crate::ai::driver::proxy::restore_local_proxy_mode(app)?;
+    }
+    Ok(())
 }
 
 /// Persist the process's effective working directory as the session's cwd so a
@@ -359,6 +363,9 @@ fn switch_app_to_session(
     // delete the target session during the switch window.
     let stale_patch_targets = load_stale_patch_targets(store, &session_id, &history_file)?;
     clear_session_local_runtime_state(app);
+    // A session switch replaces the proxy target as well as its thread;
+    // clearing history in the same session only invalidates the thread.
+    app.proxy_mode = None;
     app.session_id = session_id.to_string();
     app.session_history_file = history_file;
     // Decision logs follow the active session; a stale target would either
@@ -366,6 +373,9 @@ fn switch_app_to_session(
     crate::ai::driver::decision_log::sync_persist_path_for_history_file(&app.session_history_file);
     app.stale_patch_targets = stale_patch_targets;
     restore_session_model_agent_effort(app, store);
+    if !crate::ai::background::is_serve_child() {
+        crate::ai::driver::proxy::restore_local_proxy_mode(app)?;
+    }
     restore_prune_marks_for_history(app)?;
     app.sync_persona_session_binding();
     Ok(())

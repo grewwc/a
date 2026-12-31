@@ -207,6 +207,39 @@ fn restore_serve_mode(app: &mut App) -> io::Result<()> {
     Ok(())
 }
 
+/// Restore a saved proxy mode when the local terminal opens a session.
+///
+/// A missing or incompatible record leaves `proxy_mode` untouched: local
+/// terminal proxy sessions keep their transcript in the backend CLI, so the
+/// saved record must survive even when the session is opened from another
+/// directory or with another subagent backend.
+pub(super) fn restore_local_proxy_mode(app: &mut App) -> io::Result<()> {
+    if app.proxy_mode.is_some() {
+        return Ok(());
+    }
+    let store = SessionStore::new(&app.config.history_file);
+    let Some(proxy) = store.read_session_serve_proxy(&app.session_id)? else {
+        return Ok(());
+    };
+    if proxy
+        .target
+        .backend(app.session_default_subagent_backend)
+        .is_none()
+    {
+        return Ok(());
+    }
+    let thread = proxy.thread_backend_binding().map(|(_, id)| ProxyThread {
+        id,
+        cwd: proxy.cwd.clone(),
+        session_id: proxy.session_id.clone(),
+    });
+    app.proxy_mode = Some(ProxyMode {
+        target: proxy.target,
+        thread,
+    });
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ProxyCommand<'a> {
     Enter {
@@ -258,12 +291,7 @@ fn parse_command(input: &str) -> Option<Result<ProxyCommand<'_>, String>> {
     })
 }
 
-fn enter_mode(
-    app: &mut App,
-    backend: Option<BackendId>,
-    model: Option<&str>,
-    serve_child: bool,
-) -> io::Result<()> {
+fn enter_mode(app: &mut App, backend: Option<BackendId>, model: Option<&str>) -> io::Result<()> {
     if app.proxy_mode.is_some() && backend.is_none() && model.is_none() {
         notice("[proxy] Already active. Use /proxy off to exit.");
         return Ok(());
@@ -312,22 +340,22 @@ fn enter_mode(
         .and_then(|mode| mode.thread.as_ref())
         .filter(|thread| thread.cwd == cwd && thread.session_id == app.session_id)
         .cloned();
-    if serve_child {
-        // Live threads come from host-sandbox launches or validated restores.
-        let proxy = SessionServeProxy {
-            session_id: app.session_id.clone(),
-            cwd,
-            thread_id: thread
-                .as_ref()
-                .map(|thread| format!("{}:{}", backend.as_str(), thread.id)),
-            thread_sandbox: thread.as_ref().map(|_| HOST_SANDBOX.to_owned()),
-            target: target.clone(),
-        };
-        if let Err(error) = SessionStore::new(&app.config.history_file)
-            .write_session_serve_proxy(&app.session_id, Some(&proxy))
-        {
-            return report_error(format!("[proxy] Could not save proxy mode ({error})."));
-        }
+    // Save the mode for local and serve sessions alike: local terminal proxy
+    // keeps its transcript in the backend CLI, so this record is what keeps the
+    // session non-empty and resumable across process restarts.
+    let proxy = SessionServeProxy {
+        session_id: app.session_id.clone(),
+        cwd,
+        thread_id: thread
+            .as_ref()
+            .map(|thread| format!("{}:{}", backend.as_str(), thread.id)),
+        thread_sandbox: thread.as_ref().map(|_| HOST_SANDBOX.to_owned()),
+        target: target.clone(),
+    };
+    if let Err(error) = SessionStore::new(&app.config.history_file)
+        .write_session_serve_proxy(&app.session_id, Some(&proxy))
+    {
+        return report_error(format!("[proxy] Could not save proxy mode ({error})."));
     }
     app.proxy_mode = Some(ProxyMode { target, thread });
     let identity = identity(app).expect("selection resolved a supported backend");
@@ -350,23 +378,27 @@ pub(super) fn try_handle_command(app: &mut App, input: &str) -> io::Result<bool>
         return Ok(true);
     }
     match command {
-        Ok(ProxyCommand::Enter { backend, model }) => enter_mode(app, backend, model, serve_child)?,
-        Ok(ProxyCommand::Off) => {
-            if app.proxy_mode.is_none() {
-                notice("[proxy] Proxy mode is already off.");
-            } else if serve_child
-                && let Err(error) = SessionStore::new(&app.config.history_file)
-                    .write_session_serve_proxy(&app.session_id, None)
-            {
-                report_error(format!("[proxy] Could not clear proxy mode ({error})."))?;
-            } else {
-                app.proxy_mode = None;
-                notice("[proxy] Exited proxy mode.");
-            }
-        }
+        Ok(ProxyCommand::Enter { backend, model }) => enter_mode(app, backend, model)?,
+        Ok(ProxyCommand::Off) => exit_mode(app)?,
         Err(error) => report_error(format!("[proxy] {error}"))?,
     }
     Ok(true)
+}
+
+fn exit_mode(app: &mut App) -> io::Result<()> {
+    // An unsupported saved target can be inactive in memory but still persisted.
+    // Clear the record before dropping the active mode so a failed write is retryable.
+    if let Err(error) =
+        SessionStore::new(&app.config.history_file).write_session_serve_proxy(&app.session_id, None)
+    {
+        return report_error(format!("[proxy] Could not clear proxy mode ({error})."));
+    }
+    if app.proxy_mode.take().is_some() {
+        notice("[proxy] Exited proxy mode.");
+    } else {
+        notice("[proxy] Proxy mode is already off.");
+    }
+    Ok(())
 }
 
 pub(super) fn has_local_terminal() -> bool {
@@ -665,13 +697,10 @@ fn save_proxy_thread(
     cwd: &Path,
     identity: &ExecutionIdentity,
     session: Option<&str>,
-    serve_child: bool,
 ) -> io::Result<()> {
     let mode = app.proxy_mode.as_mut().expect("proxy is active");
     let Some(session) = session else {
-        if serve_child {
-            clear_missing_serve_proxy_thread(&app.session_history_file)?;
-        }
+        clear_missing_serve_proxy_thread(&app.session_history_file)?;
         mode.thread = None;
         return Ok(());
     };
@@ -681,18 +710,16 @@ fn save_proxy_thread(
         model: identity.worker_model_override.clone(),
         inherit_session_backend: mode.target.follows_session_backend(),
     };
-    if serve_child {
-        SessionStore::new(&app.config.history_file).write_session_serve_proxy(
-            &app.session_id,
-            Some(&SessionServeProxy {
-                session_id: app.session_id.clone(),
-                cwd: cwd.to_path_buf(),
-                thread_id: Some(format!("{backend}:{session}")),
-                thread_sandbox: Some(HOST_SANDBOX.to_owned()),
-                target: target.clone(),
-            }),
-        )?;
-    }
+    SessionStore::new(&app.config.history_file).write_session_serve_proxy(
+        &app.session_id,
+        Some(&SessionServeProxy {
+            session_id: app.session_id.clone(),
+            cwd: cwd.to_path_buf(),
+            thread_id: Some(format!("{backend}:{session}")),
+            thread_sandbox: Some(HOST_SANDBOX.to_owned()),
+            target: target.clone(),
+        }),
+    )?;
     mode.target = target;
     mode.thread = Some(ProxyThread {
         id: session.to_owned(),
@@ -762,7 +789,7 @@ async fn relay_exec(
                 return Ok(false);
             }
             session = None;
-            save_proxy_thread(app, cwd, identity, None, serve_child)?;
+            save_proxy_thread(app, cwd, identity, None)?;
             if !cancel.load(Ordering::Acquire) {
                 notice(&format!(
                     "[proxy] The {name} session could not be resumed. Starting a new session."
@@ -793,7 +820,7 @@ async fn relay_exec(
                 && session.as_ref() != Some(id)
                 && outcome.thread_confirmed
             {
-                if let Err(error) = save_proxy_thread(app, cwd, identity, Some(id), serve_child) {
+                if let Err(error) = save_proxy_thread(app, cwd, identity, Some(id)) {
                     report_error(format!(
                         "[proxy] Could not save the {name} thread ({error})."
                     ))?;
@@ -912,6 +939,161 @@ mod tests {
     use super::*;
     use crate::ai::{history::SessionServeConfig, provider::ReasoningEffort};
 
+    fn local_proxy_app(root: &Path, session_id: &str) -> App {
+        let mut app = super::super::tests::test_app("build");
+        app.config.history_file = root.join("history.sqlite");
+        app.session_id = session_id.to_owned();
+        app.session_history_file =
+            SessionStore::new(&app.config.history_file).session_history_file(session_id);
+        app
+    }
+
+    #[test]
+    fn local_proxy_session_switch_to_unconfigured_session_disables_proxy() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root =
+            std::env::temp_dir().join(format!("a-proxy-switch-empty-{}", uuid::Uuid::new_v4()));
+        let mut app = local_proxy_app(&root, "source");
+        let store = SessionStore::new(&app.config.history_file);
+        enter_mode(&mut app, Some(BackendId::TRAECLI), Some("source-model")).unwrap();
+        let cwd = runtime_ctx::effective_cwd().unwrap();
+        let source_identity = identity(&app).unwrap();
+        save_proxy_thread(&mut app, &cwd, &source_identity, Some("source-thread")).unwrap();
+        let source = store.read_session_serve_proxy("source").unwrap().unwrap();
+        assert!(app.proxy_mode.as_ref().unwrap().thread.is_some());
+        store
+            .write_session_serve_config("destination", &SessionServeConfig::default())
+            .unwrap();
+
+        assert!(
+            commands::session::try_handle_session_command(&mut app, "/sessions use destination",)
+                .unwrap()
+        );
+
+        assert_eq!(app.session_id, "destination");
+        assert_eq!(
+            app.session_history_file,
+            store.session_history_file("destination")
+        );
+        assert!(app.proxy_mode.is_none());
+        assert!(identity(&app).is_none());
+        assert!(
+            store
+                .read_session_serve_proxy("destination")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.read_session_serve_proxy("source").unwrap(),
+            Some(source)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_proxy_session_switch_restores_destination_proxy() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root =
+            std::env::temp_dir().join(format!("a-proxy-switch-saved-{}", uuid::Uuid::new_v4()));
+        let mut app = local_proxy_app(&root, "source");
+        let store = SessionStore::new(&app.config.history_file);
+        enter_mode(&mut app, Some(BackendId::TRAECLI), Some("source-model")).unwrap();
+        let cwd = runtime_ctx::effective_cwd().unwrap();
+        let source_identity = identity(&app).unwrap();
+        save_proxy_thread(&mut app, &cwd, &source_identity, Some("source-thread")).unwrap();
+        let source = store.read_session_serve_proxy("source").unwrap().unwrap();
+        let destination_thread = uuid::Uuid::new_v4().to_string();
+        let destination = SessionServeProxy {
+            session_id: "destination".to_owned(),
+            cwd: cwd.clone(),
+            thread_id: Some(format!("codex:{destination_thread}")),
+            thread_sandbox: Some(HOST_SANDBOX.to_owned()),
+            target: SessionProxyTarget::Selected {
+                backend: BackendId::CODEX.as_str().to_owned(),
+                model: Some("destination-model".to_owned()),
+                inherit_session_backend: false,
+            },
+        };
+        store
+            .write_session_serve_proxy("destination", Some(&destination))
+            .unwrap();
+
+        assert!(
+            commands::session::try_handle_session_command(&mut app, "/sessions use destination",)
+                .unwrap()
+        );
+
+        assert_eq!(app.session_id, "destination");
+        let restored_identity = identity(&app).unwrap();
+        assert_eq!(restored_identity.backend, BackendId::CODEX);
+        assert_eq!(restored_identity.model, "destination-model");
+        let mode = app.proxy_mode.as_ref().unwrap();
+        assert_eq!(mode.target, destination.target);
+        let thread = mode.thread.as_ref().unwrap();
+        assert_eq!(thread.id, destination_thread);
+        assert_eq!(thread.cwd, cwd);
+        assert_eq!(thread.session_id, "destination");
+        assert_eq!(
+            store.read_session_serve_proxy("source").unwrap(),
+            Some(source)
+        );
+        assert_eq!(
+            store.read_session_serve_proxy("destination").unwrap(),
+            Some(destination)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_proxy_off_clears_inactive_saved_mode_without_creating_empty_sessions() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root =
+            std::env::temp_dir().join(format!("a-proxy-off-inactive-{}", uuid::Uuid::new_v4()));
+        let mut app = local_proxy_app(&root, "inactive");
+        let store = SessionStore::new(&app.config.history_file);
+        let saved = SessionServeProxy {
+            session_id: app.session_id.clone(),
+            cwd: runtime_ctx::effective_cwd().unwrap(),
+            thread_id: None,
+            thread_sandbox: None,
+            target: SessionProxyTarget::Selected {
+                backend: BackendId::KERNEL.as_str().to_owned(),
+                model: None,
+                inherit_session_backend: false,
+            },
+        };
+        store
+            .write_session_serve_proxy(&app.session_id, Some(&saved))
+            .unwrap();
+        restore_local_proxy_mode(&mut app).unwrap();
+        assert!(app.proxy_mode.is_none());
+        assert_eq!(
+            store.read_session_serve_proxy(&app.session_id).unwrap(),
+            Some(saved)
+        );
+
+        exit_mode(&mut app).unwrap();
+
+        assert!(app.proxy_mode.is_none());
+        assert!(
+            store
+                .read_session_serve_proxy(&app.session_id)
+                .unwrap()
+                .is_none()
+        );
+        exit_mode(&mut app).unwrap();
+        let mut empty = local_proxy_app(&root, "never-created");
+        exit_mode(&mut empty).unwrap();
+        assert!(!empty.session_history_file.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn proxy_command_parses_both_entry_forms_and_rejects_invalid_arguments() {
         assert_eq!(
@@ -999,11 +1181,16 @@ mod tests {
 
     #[test]
     fn explicit_proxy_uses_main_effort_and_bypasses_native_input() {
+        let root = std::env::temp_dir().join(format!("a-proxy-routing-{}", uuid::Uuid::new_v4()));
         let mut app = super::super::tests::test_app("build");
+        app.config.history_file = root.join("history.sqlite");
+        app.session_id = "explicit-routing".to_string();
+        app.session_history_file =
+            SessionStore::new(&app.config.history_file).session_history_file(&app.session_id);
         app.cli.reasoning_effort_override = Some(Some(ReasoningEffort::High));
         assert_eq!(app.session_default_subagent_backend, BackendId::KERNEL);
         assert!(app.worker_model(BackendId::TRAECLI).is_none());
-        enter_mode(&mut app, None, None, false).unwrap();
+        enter_mode(&mut app, None, None).unwrap();
         assert!(app.proxy_mode.is_none());
 
         let ProxyCommand::Enter { backend, model } = parse_command("/proxy traecli explicit-model")
@@ -1012,7 +1199,7 @@ mod tests {
         else {
             panic!("expected explicit proxy target");
         };
-        enter_mode(&mut app, backend, model, false).unwrap();
+        enter_mode(&mut app, backend, model).unwrap();
         exit_if_backend_changed(&mut app);
         let identity = identity(&app).unwrap();
         assert_eq!(identity.backend, BackendId::TRAECLI);
@@ -1028,6 +1215,7 @@ mod tests {
         assert!(app.forced_skills.is_empty());
         assert!(app.attached_image_files.is_empty());
         assert!(app.forced_question.is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1049,13 +1237,7 @@ mod tests {
 
         let mut first = make_app();
         first.cli.reasoning_effort_override = Some(Some(ReasoningEffort::High));
-        enter_mode(
-            &mut first,
-            Some(BackendId::TRAECLI),
-            Some("explicit-model"),
-            true,
-        )
-        .unwrap();
+        enter_mode(&mut first, Some(BackendId::TRAECLI), Some("explicit-model")).unwrap();
         let mut saved = store.read_session_serve_proxy(session_id).unwrap().unwrap();
         saved.thread_id = Some("traecli:thread-id".to_owned());
         saved.thread_sandbox = Some(HOST_SANDBOX.to_owned());
@@ -1095,7 +1277,7 @@ mod tests {
         app.session_id = "queued-proxy".into();
         let store = SessionStore::new(&app.config.history_file);
         app.session_history_file = store.session_history_file(&app.session_id);
-        enter_mode(&mut app, Some(BackendId::TRAECLI), Some("fixture"), true).unwrap();
+        enter_mode(&mut app, Some(BackendId::TRAECLI), Some("fixture")).unwrap();
         app.proxy_mode = None;
         super::super::side_note::push_side_note(
             &app.session_history_file,
@@ -1262,7 +1444,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                 app.session_history_file = SessionStore::new(&app.config.history_file)
                     .session_history_file(&app.session_id);
                 app.cli.reasoning_effort_override = Some(Some(ReasoningEffort::High));
-                enter_mode(&mut app, Some(self.backend), Some("fixture-model"), true).unwrap();
+                enter_mode(&mut app, Some(self.backend), Some("fixture-model")).unwrap();
                 app
             }
 
@@ -1328,6 +1510,63 @@ printf '%s\n' '{"type":"turn.completed"}'
         }
 
         #[test]
+        fn local_proxy_session_persists_mode_and_restores_its_thread() {
+            let _guard = crate::ai::test_support::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let fixture = FakeProxyExec::new("");
+            let history_file = fixture.root.join("local-history.sqlite");
+            let session_id = "local-proxy-persisted";
+            let store = SessionStore::new(&history_file);
+            let make_app = || {
+                let mut app = super::super::super::tests::test_app("build");
+                app.config.history_file = history_file.clone();
+                app.session_id = session_id.to_string();
+                app.session_history_file = store.session_history_file(session_id);
+                app
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut app = make_app();
+            enter_mode(&mut app, Some(BackendId::TRAECLI), Some("fixture-model")).unwrap();
+            let queue = async {
+                fixture.wait_for_exec(1).await;
+                fixture.release(1);
+            };
+            let (result, ()) = runtime.block_on(async {
+                tokio::join!(
+                    submit_with_transport(
+                        &mut app,
+                        "local proxy prompt",
+                        false,
+                        &[],
+                        ProxyTransport::Exec,
+                    ),
+                    queue
+                )
+            });
+            result.unwrap();
+            assert!(
+                store
+                    .read_stored_messages(session_id, 0)
+                    .unwrap()
+                    .is_empty(),
+                "local proxy leaves its transcript with the CLI"
+            );
+            assert!(!store.is_empty_session(session_id).unwrap());
+            let saved = store.read_session_serve_proxy(session_id).unwrap().unwrap();
+            assert_eq!(saved.thread_id.as_deref(), Some("traecli:fixture-thread"));
+
+            let mut reopened = make_app();
+            commands::session::restore_session_local_runtime_state(&mut reopened).unwrap();
+            let mode = reopened.proxy_mode.as_ref().unwrap();
+            assert_eq!(mode.thread.as_ref().unwrap().id, "fixture-thread");
+            assert_eq!(identity(&reopened).unwrap().backend, BackendId::TRAECLI);
+        }
+
+        #[test]
         fn proxy_local_inline_image_rejects_missing_and_empty_paths_before_startup() {
             use crate::ai::background::{capture_serve_frames, with_serve_live_streaming_for_test};
 
@@ -1379,7 +1618,7 @@ printf '%s\n' '{"type":"turn.completed"}'
             let Some(Ok(ProxyCommand::Enter { backend, model })) = parse_command(&prompt) else {
                 panic!("expected a proxy target selection");
             };
-            enter_mode(&mut app, backend, model, true).unwrap();
+            enter_mode(&mut app, backend, model).unwrap();
             assert_eq!(
                 app.proxy_mode.as_ref().unwrap().thread.as_ref().unwrap().id,
                 id
@@ -1444,7 +1683,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                     backend == BackendId::TRAECLI
                 );
 
-                enter_mode(&mut app, Some(backend), Some("replacement-model"), true).unwrap();
+                enter_mode(&mut app, Some(backend), Some("replacement-model")).unwrap();
                 assert_eq!(identity(&app).unwrap().backend, backend);
                 assert!(app.proxy_mode.as_ref().unwrap().thread.is_none());
                 let saved = store
@@ -1470,7 +1709,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                 ("codex".to_owned(), "codex-original".to_owned()),
                 ("traecli".to_owned(), "traecli-only".to_owned()),
             ]);
-            enter_mode(&mut app, None, None, true).unwrap();
+            enter_mode(&mut app, None, None).unwrap();
             app.session_default_subagent_worker_models
                 .insert("codex".into(), "codex-new".into());
             app.proxy_mode = None;
@@ -2095,7 +2334,7 @@ printf '%s\n' '{"type":"turn.completed"}'
         app.config.history_file = history_file;
         app.session_id = session_id.to_string();
         app.session_history_file = store.session_history_file(session_id);
-        enter_mode(&mut app, Some(BackendId::TRAECLI), Some("fixture"), true).unwrap();
+        enter_mode(&mut app, Some(BackendId::TRAECLI), Some("fixture")).unwrap();
         app.proxy_mode.as_mut().unwrap().thread = Some(ProxyThread {
             id: "stale-thread".into(),
             cwd: runtime_ctx::effective_cwd().unwrap(),

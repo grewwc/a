@@ -46,6 +46,7 @@ use crate::ai::{
     history::{Message, SessionStore, is_runtime_synthetic_user_message},
     model_names,
     persona::SERVE_SESSION_HISTORY_ENV,
+    provider::ReasoningEffort,
 };
 
 pub(in crate::ai) const MAX_MESSAGE_BYTES: usize = 4 * 1024;
@@ -59,6 +60,7 @@ const CHANGES_REPLY_LIMIT: usize = 128 * 1024;
 static GENERATION_CAPACITY: Semaphore = Semaphore::const_new(2);
 const AGENT_TOOL: &str = "commit";
 const AGENT_INLINE: &str = "pure";
+const GENERATION_MODEL_FILE: &str = "models/main-opencode-free.json";
 const PROMPT: &str =
     "Generate a Conventional Commit message for the staged Git changes in this repository.";
 const MAX_INLINE_DIFF_BYTES: usize = 64 * 1024;
@@ -73,6 +75,7 @@ Diff:\n";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CommitMessageError {
     InvalidModel,
+    ModelConfigUnavailable,
     SpawnFailed,
     Timeout,
     ChildFailed,
@@ -84,6 +87,7 @@ impl CommitMessageError {
     pub(super) fn kind(self) -> &'static str {
         match self {
             Self::InvalidModel => "invalid_model",
+            Self::ModelConfigUnavailable => "model_config_unavailable",
             Self::SpawnFailed => "spawn_failed",
             Self::Timeout => "timeout",
             Self::ChildFailed => "child_failed",
@@ -95,6 +99,9 @@ impl CommitMessageError {
     pub(super) fn message(self) -> &'static str {
         match self {
             Self::InvalidModel => "Commit-message generation requires a registered model handle.",
+            Self::ModelConfigUnavailable => {
+                "Could not load a registered model from models/main-opencode-free.json."
+            }
             Self::SpawnFailed => "Could not start the temporary commit-message session.",
             Self::Timeout => "Commit-message generation timed out.",
             Self::ChildFailed => "The temporary commit-message session failed.",
@@ -191,29 +198,6 @@ async fn commit_message_reply(
             "Commit-message generation is busy.",
         )
     })?;
-    let history_file = state.history_file.clone();
-    let model_id = id.to_owned();
-    let model = tokio::task::spawn_blocking(move || {
-        SessionStore::new(&history_file)
-            .read_session_serve_config(&model_id)
-            .map(|settings| {
-                settings
-                    .model
-                    .as_deref()
-                    .map(crate::ai::models::determine_model)
-                    .unwrap_or_else(super::default_turn_model)
-            })
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .ok_or_else(|| {
-        api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "session_config_unavailable",
-            "Could not read the session model.",
-        )
-    })?;
     let service = changes_service(state.clone());
     let path = format!("/sessions/{id}/changes");
     let snapshot: IndexSnapshot = tokio::time::timeout(
@@ -241,6 +225,10 @@ async fn commit_message_reply(
     } else {
         PathBuf::from(&snapshot.scope.path)
     };
+    let model = tokio::task::spawn_blocking(generation_model)
+        .await
+        .map_err(|_| generation_error(CommitMessageError::ModelConfigUnavailable))?
+        .map_err(generation_error)?;
     validate_generation_model(&model).map_err(generation_error)?;
     let diff_directory = directory.clone();
     let inline_diff = tokio::time::timeout(
@@ -390,6 +378,7 @@ fn changes_unavailable() -> Response {
 
 fn generation_error(error: CommitMessageError) -> Response {
     let status = match error {
+        CommitMessageError::ModelConfigUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         CommitMessageError::InvalidModel | CommitMessageError::SpawnFailed => {
             StatusCode::SERVICE_UNAVAILABLE
         }
@@ -422,6 +411,28 @@ fn no_store(mut response: Response) -> Response {
 
 const STREAM_CHANNEL_DEPTH: usize = 32;
 const FIFO_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+fn generation_model() -> Result<String, CommitMessageError> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(GENERATION_MODEL_FILE);
+    generation_model_from_file(&path)
+}
+
+fn generation_model_from_file(path: &std::path::Path) -> Result<String, CommitMessageError> {
+    let content =
+        std::fs::read_to_string(path).map_err(|_| CommitMessageError::ModelConfigUnavailable)?;
+    let selection: model_names::ModelDef =
+        serde_json::from_str(&content).map_err(|_| CommitMessageError::ModelConfigUnavailable)?;
+    let key = selection.key.trim();
+    if key.is_empty() {
+        return Err(CommitMessageError::ModelConfigUnavailable);
+    }
+    // Resolve the file's key through the refreshed registry so user overrides
+    // and canonical handles stay consistent with the temporary turn's lookup.
+    let model = model_names::find_by_key(key).ok_or(CommitMessageError::ModelConfigUnavailable)?;
+    let handle = model_names::model_handle(model);
+    validate_generation_model(&handle).map_err(|_| CommitMessageError::ModelConfigUnavailable)?;
+    Ok(handle)
+}
 
 fn validate_generation_model(model: &str) -> Result<(), CommitMessageError> {
     if model.is_empty()
@@ -806,6 +817,10 @@ impl Drop for RunningChild {
     }
 }
 
+fn generation_reasoning_effort(supported: &[ReasoningEffort]) -> Option<&'static str> {
+    supported.iter().copied().min().map(ReasoningEffort::as_str)
+}
+
 fn commit_message_command(
     exe: &std::path::Path,
     session: &str,
@@ -814,17 +829,14 @@ fn commit_message_command(
     prompt: &str,
 ) -> Command {
     let mut command = Command::new(exe);
-    command.args([
-        "--session",
-        session,
-        "--model",
-        model,
-        "--agent",
-        agent,
-        "--reasoning-effort",
-        "low",
-        prompt,
-    ]);
+    command.args(["--session", session, "--model", model, "--agent", agent]);
+    // Do not invent an override when the registry declares no supported tiers.
+    if let Some(effort) =
+        generation_reasoning_effort(crate::ai::models::supported_reasoning_efforts(model))
+    {
+        command.args(["--reasoning-effort", effort]);
+    }
+    command.arg(prompt);
     command
 }
 
@@ -1016,33 +1028,203 @@ mod tests {
     }
 
     #[test]
-    fn commit_message_command_overrides_reasoning_for_every_model_and_agent() {
+    fn commit_message_reads_the_configured_model_with_none_reasoning() {
         use std::ffi::OsStr;
 
+        let _env_lock = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(GENERATION_MODEL_FILE);
+        let definition: model_names::ModelDef =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let handle = model_names::model_handle(&definition);
+        let model = generation_model().unwrap();
+        assert_eq!(model, handle);
+        assert!(
+            model_names::all()
+                .iter()
+                .any(|model| model_names::model_handle(model) == handle)
+        );
+        assert_eq!(validate_generation_model(&model), Ok(()));
+        assert_eq!(
+            crate::ai::models::request_model_name(&model),
+            definition.name
+        );
+        assert_eq!(
+            crate::ai::models::endpoint_for_model(&model, ""),
+            definition.endpoint.as_deref().unwrap()
+        );
+        for alias in &definition.aliases {
+            assert_eq!(
+                model_names::find_by_identifier(alias).map(model_names::model_handle),
+                Some(handle.clone()),
+                "{alias} must resolve to the configured model"
+            );
+        }
+        assert_eq!(
+            generation_reasoning_effort(&definition.supported_reasoning_efforts),
+            Some("none")
+        );
+        assert_eq!(
+            ReasoningEffort::wire_for_levels(Some("none"), &definition.supported_reasoning_efforts),
+            Some("none")
+        );
+
+        for agent in [AGENT_INLINE, AGENT_TOOL] {
+            let command = commit_message_command(
+                std::path::Path::new("/usr/bin/a"),
+                "test-session",
+                &model,
+                agent,
+                PROMPT,
+            );
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [
+                    "--session",
+                    "test-session",
+                    "--model",
+                    handle.as_str(),
+                    "--agent",
+                    agent,
+                    "--reasoning-effort",
+                    "none",
+                    PROMPT,
+                ]
+                .map(OsStr::new),
+            );
+        }
+    }
+
+    #[test]
+    fn commit_message_model_file_changes_select_the_current_registered_handle() {
+        let _env_lock = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let scratch = TemporarySession::new().unwrap();
+        let path = scratch.directory.join("model.json");
+        let configured = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(GENERATION_MODEL_FILE);
+        let mut document: Value =
+            serde_json::from_str(&std::fs::read_to_string(configured).unwrap()).unwrap();
+        let first = model_names::find_by_key(document["key"].as_str().unwrap()).unwrap();
+        let first_handle = model_names::model_handle(first);
+        let second = model_names::all()
+            .into_iter()
+            .find(|model| model_names::model_handle(model) != first_handle)
+            .expect("the registry must contain two distinct handles");
+
+        for model in [first, second] {
+            document["key"] = json!(model.key);
+            std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            assert_eq!(
+                generation_model_from_file(&path),
+                Ok(model_names::model_handle(model))
+            );
+        }
+
+        document["key"] = json!(first.key);
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let mut overridden = first.clone();
+        overridden.name = format!("{}-commit-config-test", overridden.name);
+        let overridden_handle = model_names::model_handle(&overridden);
+        model_names::with_test_user_models(vec![overridden], || {
+            assert_eq!(generation_model_from_file(&path), Ok(overridden_handle));
+        });
+    }
+
+    #[test]
+    fn commit_message_model_file_errors_fail_without_a_fallback() {
+        let _env_lock = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let scratch = TemporarySession::new().unwrap();
+        let path = scratch.directory.join("model.json");
+        let error = CommitMessageError::ModelConfigUnavailable;
+        assert_eq!(generation_model_from_file(&path), Err(error));
+        for content in [
+            "{",
+            "{}",
+            r#"{"key":""}"#,
+            r#"{"key":"commit-config-unknown-model"}"#,
+        ] {
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(generation_model_from_file(&path), Err(error), "{content}");
+        }
+        let configured = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(GENERATION_MODEL_FILE);
+        let mut document: Value =
+            serde_json::from_str(&std::fs::read_to_string(configured).unwrap()).unwrap();
+        let unknown = "commit-config-unregistered-model-fixture";
+        assert!(model_names::find_by_key(unknown).is_none());
+        document["key"] = json!(unknown);
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(generation_model_from_file(&path), Err(error));
+        assert_eq!(error.kind(), "model_config_unavailable");
+        assert_eq!(
+            generation_error(error).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn commit_message_command_uses_lowest_supported_reasoning_for_every_model_and_agent() {
+        use std::ffi::OsStr;
+
+        let _env_lock = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let exe = std::path::Path::new("/usr/bin/a");
         let models = crate::ai::model_names::all();
         assert!(!models.is_empty());
         for model in models {
+            let effort = model
+                .supported_reasoning_efforts
+                .iter()
+                .min()
+                .map(|effort| effort.as_str());
             for agent in [AGENT_INLINE, AGENT_TOOL] {
                 let model = model.key.as_str();
                 let command = commit_message_command(exe, "test-session", model, agent, PROMPT);
                 assert_eq!(command.get_program(), exe.as_os_str());
+                let mut expected = vec![
+                    "--session",
+                    "test-session",
+                    "--model",
+                    model,
+                    "--agent",
+                    agent,
+                ];
+                if let Some(effort) = effort {
+                    expected.extend(["--reasoning-effort", effort]);
+                }
+                expected.push(PROMPT);
                 assert_eq!(
                     command.get_args().collect::<Vec<_>>(),
-                    [
-                        "--session",
-                        "test-session",
-                        "--model",
-                        model,
-                        "--agent",
-                        agent,
-                        "--reasoning-effort",
-                        "low",
-                        PROMPT,
-                    ]
-                    .map(OsStr::new),
+                    expected.into_iter().map(OsStr::new).collect::<Vec<_>>(),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn commit_message_reasoning_effort_selects_the_lowest_declared_tier() {
+        use ReasoningEffort as Effort;
+
+        let cases: &[(&[Effort], Option<&str>)] = &[
+            (&[Effort::High, Effort::None], Some("none")),
+            (&[Effort::Max, Effort::Medium, Effort::Low], Some("low")),
+            (
+                &[Effort::High, Effort::Low, Effort::Minimal],
+                Some("minimal"),
+            ),
+            (&[Effort::High], Some("high")),
+            (
+                &[Effort::XHigh, Effort::Medium, Effort::Medium],
+                Some("medium"),
+            ),
+            (&[], None),
+        ];
+        for &(supported, expected) in cases {
+            assert_eq!(generation_reasoning_effort(supported), expected);
         }
     }
 

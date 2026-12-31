@@ -3248,6 +3248,220 @@ async fn changes_index_rejects_unknown_and_hidden_paths_without_partial_changes(
 }
 
 #[tokio::test]
+async fn changes_actions_ignore_unrelated_edits_and_preserve_staged_files() {
+    for operation in ["stage", "unstage", "revert"] {
+        let fixture = Fixture::new();
+        fixture.file("tracked.txt", "base\n");
+        fixture.file("keep.txt", "keep base\n");
+        fixture.commit();
+        fixture.file("keep.txt", "keep staged\n");
+        fixture.git(&["add", "--", "keep.txt"]);
+        fixture.file("tracked.txt", "selected edit\n");
+        fixture.file("loose.txt", "selected untracked\n");
+        if operation == "unstage" {
+            fixture.git(&["add", "--", "tracked.txt", "loose.txt"]);
+        }
+        fixture.session("one", fixture.repo.clone());
+        let (listed, _) = fixture.list("one").await;
+        let names = ["tracked.txt", "loose.txt"];
+        let ids: Vec<_> = names
+            .iter()
+            .map(|name| row(&listed, name)["action_id"].clone())
+            .collect();
+        assert!(
+            ids.iter()
+                .all(|id| id.as_str().is_some_and(|id| id.starts_with("action:")))
+        );
+
+        // A background writer changes both the worktree and an unrelated index
+        // entry after the user saw the list or opened a delete confirmation.
+        fixture.file("keep.txt", "keep worktree\n");
+        fixture.file("background.txt", "background staged\n");
+        fixture.git(&["add", "--", "background.txt"]);
+        let (fresh, _) = fixture.list("one").await;
+        assert_ne!(listed["revision"], fresh["revision"]);
+        for name in names {
+            assert_eq!(
+                row(&listed, name)["action_id"],
+                row(&fresh, name)["action_id"]
+            );
+            assert_ne!(row(&listed, name)["id"], row(&fresh, name)["id"]);
+        }
+
+        // Read IDs and the legacy path API do not authorize a newer snapshot.
+        let before = fs::read(fixture.repo.join(".git/index")).unwrap();
+        for selector in [
+            serde_json::json!({"paths": names}),
+            serde_json::json!({"ids": [row(&listed, "tracked.txt")["id"]]}),
+        ] {
+            let mut input = selector;
+            input["revision"] = listed["revision"].clone();
+            let (status, body, _) = fixture
+                .request(
+                    "POST",
+                    &format!("/sessions/one/changes/{operation}"),
+                    true,
+                    Some(input),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{operation}: {body}");
+            assert_eq!(body["code"], "changes_stale");
+            assert_eq!(fs::read(fixture.repo.join(".git/index")).unwrap(), before);
+            assert_eq!(
+                fs::read_to_string(fixture.repo.join("tracked.txt")).unwrap(),
+                "selected edit\n"
+            );
+            assert!(fixture.repo.join("loose.txt").exists());
+        }
+        let uri = format!(
+            "/sessions/one/changes/{}?revision={}",
+            row(&listed, "tracked.txt")["id"].as_str().unwrap(),
+            listed["revision"].as_str().unwrap()
+        );
+        assert_eq!(fixture.get(&uri, true).await.0, StatusCode::CONFLICT);
+
+        let (status, body, _) = fixture
+            .request(
+                "POST",
+                &format!("/sessions/one/changes/{operation}"),
+                true,
+                Some(serde_json::json!({"revision": listed["revision"], "ids": ids})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{operation}: {body}");
+        assert_eq!(
+            fs::read_to_string(fixture.repo.join("keep.txt")).unwrap(),
+            "keep worktree\n"
+        );
+        assert_eq!(
+            Fixture::git_at(&fixture.repo, &[], &["show", ":keep.txt"]),
+            b"keep staged\n"
+        );
+        assert_eq!(
+            Fixture::git_at(&fixture.repo, &[], &["show", ":background.txt"]),
+            b"background staged\n"
+        );
+        match operation {
+            "stage" => assert_eq!(
+                Fixture::git_at(&fixture.repo, &[], &["show", ":tracked.txt"]),
+                b"selected edit\n"
+            ),
+            "unstage" => assert_eq!(
+                Fixture::git_at(&fixture.repo, &[], &["show", ":tracked.txt"]),
+                b"base\n"
+            ),
+            "revert" => {
+                assert_eq!(
+                    fs::read_to_string(fixture.repo.join("tracked.txt")).unwrap(),
+                    "base\n"
+                );
+                assert!(!fixture.repo.join("loose.txt").exists());
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn changes_actions_reject_changed_targets_before_any_batch_write() {
+    for operation in ["stage", "unstage", "revert"] {
+        for changed_index in [false, true] {
+            let fixture = Fixture::new();
+            fixture.file("first.txt", "base first\n");
+            fixture.file("second.txt", "base second\n");
+            fixture.commit();
+            fixture.file("first.txt", "selected first\n");
+            fixture.file("second.txt", "selected second\n");
+            fixture.git(&["add", "--", "second.txt"]);
+            if operation == "unstage" {
+                fixture.git(&["add", "--", "first.txt"]);
+            }
+            fixture.session("one", fixture.repo.clone());
+            let (listed, _) = fixture.list("one").await;
+            let ids = [
+                row(&listed, "first.txt")["action_id"].clone(),
+                row(&listed, "second.txt")["action_id"].clone(),
+            ];
+            if changed_index {
+                fixture.git(&["reset", "--quiet", "HEAD", "--", "second.txt"]);
+            } else {
+                fixture.file("second.txt", "newer edit with unchanged Git status\n");
+            }
+            let before_index = fs::read(fixture.repo.join(".git/index")).unwrap();
+            let before_file = fs::read(fixture.repo.join("second.txt")).unwrap();
+            let (status, body, _) = fixture
+                .request(
+                    "POST",
+                    &format!("/sessions/one/changes/{operation}"),
+                    true,
+                    Some(serde_json::json!({"revision": listed["revision"], "ids": ids})),
+                )
+                .await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "{operation} {changed_index}: {body}"
+            );
+            assert_eq!(body["code"], "changes_stale");
+            assert_eq!(
+                fs::read(fixture.repo.join(".git/index")).unwrap(),
+                before_index
+            );
+            assert_eq!(
+                fs::read(fixture.repo.join("second.txt")).unwrap(),
+                before_file
+            );
+            assert_eq!(
+                fs::read_to_string(fixture.repo.join("first.txt")).unwrap(),
+                "selected first\n"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn changes_actions_bind_session_worktree_head_and_browsed_directory() {
+    let fixture = Fixture::new();
+    fixture.file("alpha/note.txt", "base\n");
+    fixture.file("beta/note.txt", "base\n");
+    fixture.commit();
+    fixture.file("alpha/note.txt", "alpha edit\n");
+    fixture.file("beta/note.txt", "beta edit\n");
+    fixture.session("one", fixture.repo.clone());
+    fixture.session("two", fixture.repo.clone());
+    let (status, listed, _) = fixture.get("/sessions/one/changes?dir=alpha", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let input = serde_json::json!({"dir": "alpha", "revision": listed["revision"], "ids": [row(&listed, "note.txt")["action_id"]]});
+    let linked = fixture.worktree(fixture.scratch.0.join("linked"));
+    fs::write(linked.join("alpha/note.txt"), "alpha edit\n").unwrap();
+    fixture.session("linked", linked);
+    for (session, dir) in [("two", "alpha"), ("one", "beta"), ("linked", "alpha")] {
+        let mut request = input.clone();
+        request["dir"] = dir.into();
+        let (status, body, _) = fixture
+            .request(
+                "POST",
+                &format!("/sessions/{session}/changes/stage"),
+                true,
+                Some(request),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{session} {dir}: {body}");
+        assert_eq!(body["code"], "changes_stale");
+    }
+    fixture.git(&["commit", "--allow-empty", "--quiet", "-m", "new head"]);
+    let (status, body, _) = fixture
+        .request("POST", "/sessions/one/changes/revert", true, Some(input))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "changes_stale");
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("alpha/note.txt")).unwrap(),
+        "alpha edit\n"
+    );
+}
+
+#[tokio::test]
 async fn changes_index_rejects_stale_revisions() {
     let fixture = Fixture::new();
     fixture.file("note.txt", "before\n");

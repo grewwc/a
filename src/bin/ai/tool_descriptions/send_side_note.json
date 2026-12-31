@@ -10,7 +10,7 @@
       },
       "note": {
         "type": "string",
-        "description": "Guidance content (keep concise, 1-3 sentences, max 8000 chars)."
+        "description": "Guidance (1-3 concise sentences; max 32000 Unicode characters)."
       }
     },
     "required": [

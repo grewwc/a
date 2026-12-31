@@ -1284,7 +1284,7 @@ impl SessionStore {
     /// Whether the session is empty (no user messages or persisted checkpoint state).
     /// Used to clean up empty sessions when the user exits with Ctrl+C in
     /// interactive mode. No-user-message sessions are empty only when they
-    /// carry neither checkpoint state nor directory grants.
+    /// carry neither checkpoint state, saved proxy mode, nor directory grants.
     pub(in crate::ai) fn is_empty_session(&self, session_id: &str) -> io::Result<bool> {
         Self::validate_session_id(session_id)?;
         let path = self.session_history_file(session_id);
@@ -1304,7 +1304,8 @@ impl SessionStore {
             return Ok(false);
         }
         let config = self.read_session_serve_config(session_id)?;
-        Ok(config.additional_write_roots.is_empty()
+        Ok(self.read_session_serve_proxy(session_id)?.is_none()
+            && config.additional_write_roots.is_empty()
             && config.additional_write_root_warnings.is_empty())
     }
 

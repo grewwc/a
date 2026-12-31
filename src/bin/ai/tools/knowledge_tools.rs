@@ -594,8 +594,7 @@ fn execute_consolidation(args: &Value) -> Result<String, String> {
             (result.deleted, result.appended)
         }
         Err(e) => {
-            report.push_str(&format!("   Consolidation error: {}\n", e));
-            (0, 0)
+            return Err(format!("Consolidation failed: {e}"));
         }
     };
 
@@ -984,6 +983,63 @@ mod tests {
         unsafe {
             std::env::remove_var("RUST_TOOLS_MEMORY_FILE");
         }
+    }
+
+    #[test]
+    fn test_execute_consolidation_propagates_batch_failure() {
+        let _guard = env_lock_guard();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("rt_knowledge_consolidate_failure_{ts}.jsonl"));
+        let archive = path.with_file_name(format!(
+            "{}.rotated",
+            path.file_name().unwrap().to_str().unwrap()
+        ));
+        let config = path.with_extension("cfg");
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&archive, [0xff]).unwrap();
+        std::fs::write(&config, "ai.memory.search_archives.enable = false\n").unwrap();
+
+        let old_memory = std::env::var_os("RUST_TOOLS_MEMORY_FILE");
+        let old_config = std::env::var_os("CONFIGW_PATH");
+        unsafe {
+            std::env::set_var("RUST_TOOLS_MEMORY_FILE", &path);
+            std::env::set_var("CONFIGW_PATH", &config);
+        }
+        crate::commonw::configw::refresh();
+
+        // Ordinary reads exclude archives; a deletion batch still scans them.
+        let initial_entries = MemoryStore::from_env_or_config().all();
+        let result = execute_consolidation(&serde_json::json!({
+            "delete_ids": ["archive_id"],
+            "save_entries": [{"content": "merged memo"}]
+        }));
+        let head_after = std::fs::read(&path);
+
+        for (name, value) in [
+            ("RUST_TOOLS_MEMORY_FILE", old_memory),
+            ("CONFIGW_PATH", old_config),
+        ] {
+            match value {
+                Some(value) => unsafe { std::env::set_var(name, value) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+        crate::commonw::configw::refresh();
+        cleanup_memory_artifacts(&path);
+        let _ = std::fs::remove_file(&archive);
+        let _ = std::fs::remove_file(&config);
+
+        assert!(initial_entries.unwrap().is_empty());
+        let error = result.expect_err("batch failure must not become a success report");
+        assert!(error.starts_with("Consolidation failed: "), "{error}");
+        assert!(error.contains("Invalid UTF-8 in memory file"), "{error}");
+        assert!(error.contains(&archive.display().to_string()), "{error}");
+        assert!(!error.contains("No changes were made."), "{error}");
+        assert!(head_after.unwrap().is_empty());
     }
 
     #[test]

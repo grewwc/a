@@ -1,6 +1,6 @@
 {
   "name": "knowledge_consolidate",
-  "description": "Review available entries with `action=read_all`, then apply `delete_ids`, `save_entries`, or both with `action=execute`. For merges, list each source in `save_entries[].source_ids`. In one batch, the tool appends each known source's original nonblank note text to the merged note, with surrounding whitespace trimmed, and removes the source entries. Only `delete_ids` and known `source_ids` target deletions. Do not rely on `read_all`, `knowledge_list`, or `knowledge_search` previews as backups; they can truncate notes.",
+  "description": "Use `read_all` to review, then `execute` with `delete_ids` and/or `save_entries`. Merges append known `save_entries[].source_ids`' nonblank original notes (outer whitespace trimmed) and delete those sources; only `delete_ids` and known source IDs are deleted. Success reports actual counts; errors may leave partial changes if rollback fails. Preview notes can truncate: back up full content, not read_all/list/search output.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -54,7 +54,7 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 255,
-              "description": "0-255. 255=permanent."
+              "description": "0-255; 255=permanent. Default 150 for every category, unlike knowledge_save."
             }
           },
           "required": [

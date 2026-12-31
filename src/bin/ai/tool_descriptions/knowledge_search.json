@@ -1,6 +1,6 @@
 {
   "name": "knowledge_search",
-  "description": "Search saved knowledge by keywords (BM25 + lexical similarity), including entries distilled from session archives (session-distill source tag).",
+  "description": "Keyword search with BM25 ranking and a priority boost, including session-distilled knowledge (session-distill source tag).",
   "parameters": {
     "type": "object",
     "properties": {
@@ -10,7 +10,7 @@
       },
       "category": {
         "type": "string",
-        "description": "Filter by category."
+        "description": "Exact result category filter. Defaults to excluding tool_cache; set tool_cache explicitly to select it."
       },
       "limit": {
         "type": "integer",

@@ -2549,6 +2549,50 @@ for (const phone of [false, true]) {
     assert.equal(c.pendingUserInputs.has("s"), false);
   });
 
+  test(`rewind does not conceal kept history below a stale pending input (phone=${phone})`, async () => {
+    const messages = [
+      { role: "user", content: "keep this" },
+      { role: "assistant", content: "kept answer" },
+      { role: "user", content: "rewind here" },
+      { role: "assistant", content: "erased answer" },
+    ];
+    const h = sessionIsolationHarness(messages, phone), c = h.c;
+    await c.loadHistory();
+    const stale = c.document.createElement("div");
+    stale.className = "user-msg-row";
+    stale.textContent = "stale pending row";
+    h.root.insertBefore(stale, h.root.children[1]);
+    const input = { row: stale, prompt: "stale pending row", minIndex: 0, settled: true };
+    c.pendingUserInputs.set("s", [input]);
+    c.askRewind = async () => true;
+    c.loadSessions = async () => {};
+    c.removeDisplayedNode = (node) => node.remove();
+    c.revokePreviews = () => {};
+    let finishRewind;
+    const kept = messages.slice(0, 2);
+    c.api = (url) => {
+      if (url.endsWith("/rewind")) {
+        return new Promise((resolve) => { finishRewind = () => resolve({ json: async () => ({ removed: 2 }) }); });
+      }
+      assert.match(url, /\/history\?limit=/);
+      return Promise.resolve({ headers: { get: () => String(kept.length) }, json: async () => kept });
+    };
+    const notices = [];
+    c.addMsg = (role, text, cls) => { notices.push([role, text, cls]); };
+    const start = script.indexOf("function retireRewoundView(");
+    vm.runInContext(script.slice(start, script.indexOf("// The reply to a turn", start)), c);
+    const rewinding = c.rewindTo(2, "rewind here");
+    await h.settle();
+    assert.notEqual(stale.hidden, true, "a pending row before the anchor is not concealed");
+    assert.notEqual(stale.style.getPropertyValue("display"), "none");
+    assertTranscriptVisibility(h.root, ["keep this", "kept answer", "stale pending row"],
+      ["rewind here", "erased answer"]);
+    finishRewind();
+    await rewinding;
+    assertTranscriptVisibility(h.root, ["keep this", "kept answer"],
+      ["rewind here", "erased answer", "stale pending row"]);
+  });
+
   test(`rewind retires a finished turn's box outside the loaded history (phone=${phone})`, async () => {
     const messages = [
       { role: "user", content: "keep this" },

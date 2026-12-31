@@ -1,26 +1,29 @@
 {
-  "key": "beam-contributor",
+  "key": "hy4-flash",
   "aliases": [
+    "hy4-1-flash",
+    "hy4-1-flash-opencode",
     "beam",
+    "beam-contributor",
+    "beam-contributor-opencode",
     "hy4-flash-free",
     "hy4-flash-free-opencode",
     "subq-savant-1.4-free",
     "subq-savant-1.4-free-opencode"
   ],
-  "name": "beam-contributor",
+  "name": "hy4-flash",
   "adapter": "opencode",
   "quality_tier": "basic",
-  "is_vl": false,
+  "is_vl": true,
   "search_enabled": false,
   "tools_default_enabled": true,
   "enable_thinking": true,
-  "default_reasoning_effort": "max",
-  "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+  "default_reasoning_effort": "high",
+  "supported_reasoning_efforts": ["none", "high"],
   "reasoning_effort_wire": "top_level",
-  "reasoning_content_replay": true,
   "subagent_priority": 80,
   "context_window_tokens": 1048576,
-  "max_output_tokens": 131072,
+  "max_output_tokens": 65536,
   "endpoint": "https://opencode.ai/inference/go/openai/v1/chat/completions",
-  "_comment": "OpenCode Go model (https://opencode.ai/v2/docs/console/go): Beam Contributor (id beam-contributor, canonical reflection/beam-1.0-501b-a23b), free under contributor terms: Reflection may use prompts and outputs to improve its models. Per models.dev: 1M-token context, 128K output limit, reasoning effort low/medium/high/xhigh/max, tool calling, interleaved reasoning_content, text-only input (not VL)."
+  "_comment": "OpenCode Go Hy4.1 flash, the non-free model (id hy4-flash, canonical tencent/hy4-flash). The official /inference/go/openai/v1/models catalog declares text/image input, tools, 1M-token context, 64K output, and reasoning efforts none/high. The legacy filename preserves registry load order; legacy aliases now resolve to this non-free model."
 }

@@ -15,7 +15,7 @@
       },
       "prompt": {
         "type": "string",
-        "description": "Full skill prompt body (Markdown). Saved after the YAML front matter. Required when creating a new skill; omitted on update keeps the existing prompt."
+        "description": "Markdown body saved after YAML front matter. Required for new skills or `overwrite=true`; omitted on partial updates keeps the existing prompt."
       },
       "system_prompt": {
         "type": "string",

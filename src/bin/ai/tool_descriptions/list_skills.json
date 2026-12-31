@@ -1,12 +1,12 @@
 {
   "name": "list_skills",
-  "description": "Browse installed skill names and descriptions without activating anything. Use proactively when the user asks about available skills, or after identifying a concrete, genuinely specialized need for domain context, an established workflow, bundled resources, or dedicated tools. Do not browse merely because a task contains technical keywords or involves a routine source-code, repository, file, or terminal investigation.",
+  "description": "Browse model-invocable installed skills without activation. Use when asked about available skills or for a concrete specialized need: domain context, an established workflow, bundled resources, or dedicated tools. Technical keywords or routine code/repo/file/terminal investigation alone do not justify browsing.",
   "parameters": {
     "type": "object",
     "properties": {
       "query": {
         "type": "string",
-        "description": "Optional concise keyword or phrase to filter skill names and descriptions. Omit to browse the installed catalog."
+        "description": "Optional keyword or phrase filtering skill names/descriptions; omit to browse the catalog."
       },
       "limit": {
         "type": "integer",

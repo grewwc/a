@@ -190,7 +190,7 @@ impl AppServerEvents {
             "item/started" | "item/completed" => {
                 let item = &params["item"];
                 let started = method == "item/started";
-                match item_event(item, started, self.protocol)? {
+                match item_event(item, started, self.protocol, self.track_items)? {
                     Some(event) => event,
                     None if self.track_items => match item_lifecycle(item, started)? {
                         Some(event) => event,
@@ -235,6 +235,7 @@ fn item_event(
     item: &Value,
     started: bool,
     protocol: AppServerProtocol,
+    track_items: bool,
 ) -> Result<Option<AppServerEventKind>, AppServerError> {
     use AppServerEventKind::*;
     let id = || required_string(item, "id").map(str::to_owned);
@@ -309,7 +310,7 @@ fn item_event(
             let failed = !started
                 && (matches!(item["status"].as_str(), Some("failed" | "declined"))
                     || item["exitCode"].as_i64().is_some_and(|code| code != 0));
-            if !started && !failed {
+            if track_items && !started && !failed {
                 return Ok(None);
             }
             let text = match kind {
@@ -403,10 +404,10 @@ mod tests {
                 let item =
                     json!({"type": "agentMessage", "id": "reply", "text": "Hello", "phase": value});
                 assert!(matches!(
-                    item_event(&item, false, protocol).unwrap(),
+                    item_event(&item, false, protocol, false).unwrap(),
                     Some(AppServerEventKind::MessageCompleted { phase: actual, .. }) if actual == phase
                 ));
-                let started = item_event(&item, true, protocol).unwrap();
+                let started = item_event(&item, true, protocol, false).unwrap();
                 if let Some(phase) = phase {
                     assert!(matches!(
                         started,
@@ -423,10 +424,14 @@ mod tests {
     fn proxy_previews_search_action_and_dynamic_tool_failures() {
         let protocol = AppServerProtocol::Codex;
         let mut search = json!({"type": "webSearch", "id": "search", "query": ""});
-        assert!(item_event(&search, true, protocol).unwrap().is_none());
+        assert!(
+            item_event(&search, true, protocol, false)
+                .unwrap()
+                .is_none()
+        );
         search["action"] = json!({"type": "search", "queries": ["fixture query"]});
         assert!(matches!(
-            item_event(&search, false, protocol).unwrap(),
+            item_event(&search, false, protocol, false).unwrap(),
             Some(AppServerEventKind::Activity { text, failed: false, .. })
                 if text == "web search: fixture query"
         ));
@@ -440,7 +445,7 @@ mod tests {
                 "status": status, "success": success, "arguments": {"secret": "not displayed"},
             });
             assert!(matches!(
-                item_event(&tool, false, protocol).unwrap(),
+                item_event(&tool, false, protocol, false).unwrap(),
                 Some(AppServerEventKind::Activity { text, failed: actual, .. })
                     if text == "tool fixture.lookup" && actual == failed
             ));
@@ -459,7 +464,7 @@ mod tests {
                 "type": "commandExecution", "id": "cmd", "command": command,
             });
             assert!(matches!(
-                item_event(&started, true, protocol).unwrap(),
+                item_event(&started, true, protocol, false).unwrap(),
                 Some(AppServerEventKind::Activity { text, failed: false, .. })
                     if text == format!("command: {command}")
             ));
@@ -468,7 +473,7 @@ mod tests {
                 "status": "failed", "exitCode": 2,
             });
             assert!(matches!(
-                item_event(&failed, false, protocol).unwrap(),
+                item_event(&failed, false, protocol, false).unwrap(),
                 Some(AppServerEventKind::Activity { text, failed: true, .. })
                     if text == format!("command: {command}")
             ));
@@ -476,7 +481,16 @@ mod tests {
                 "type": "commandExecution", "id": "cmd", "command": command,
                 "status": "completed", "exitCode": 0,
             });
-            assert!(item_event(&completed, false, protocol).unwrap().is_none());
+            assert!(matches!(
+                item_event(&completed, false, protocol, false).unwrap(),
+                Some(AppServerEventKind::Activity { text, failed: false, started: false, .. })
+                    if text == format!("command: {command}")
+            ));
+            assert!(
+                item_event(&completed, false, protocol, true)
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 }

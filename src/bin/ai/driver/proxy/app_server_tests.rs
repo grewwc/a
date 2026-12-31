@@ -127,7 +127,7 @@ fn fixture_app(root: &Path, backend: BackendId, serve_child: bool) -> App {
         restore_serve_mode(&mut app).unwrap();
     }
     if app.proxy_mode.is_none() {
-        enter_mode(&mut app, Some(backend), Some("fixture-model"), serve_child).unwrap();
+        enter_mode(&mut app, Some(backend), Some("fixture-model")).unwrap();
     }
     app
 }
@@ -603,6 +603,599 @@ finally:
     );
 }
 
+fn continuation_fixture(backend: BackendId, turns: Value) -> Fixture {
+    let fixture = Fixture::new(backend, "serve-continuation");
+    fs::write(fixture.root.join("turns.json"), turns.to_string()).unwrap();
+    fixture
+}
+
+fn message_event(text: &str, phase: Option<&str>) -> Value {
+    let mut item = json!({"type": "agentMessage", "id": "message", "text": text});
+    if let Some(phase) = phase {
+        item["phase"] = json!(phase);
+    }
+    json!(["item/completed", {"item": item}])
+}
+
+fn assert_proxy_transcript(fixture: &Fixture, app: &App, expected: &[&str]) {
+    let rows = fixture.rows(app);
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.message.content.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    for pair in rows.chunks_exact(2) {
+        assert_eq!(pair[0].message.role, "user");
+        assert_eq!(pair[1].message.role, "assistant");
+        assert_eq!(pair[1].proxy_input_message_id, Some(pair[0].message_id));
+    }
+}
+
+#[test]
+fn proxy_app_server_continuation_combines_failed_progress_and_same_thread_reply() {
+    for backend in BACKENDS {
+        let fixture = continuation_fixture(
+            backend,
+            json!([
+                {"status": "failed", "events": [
+                    ["item/agentMessage/delta", {"itemId": "message", "delta": "Draft 🧭"}]
+                ]},
+                {"status": "completed", "events": [message_event("Done", Some("final_answer"))]}
+            ]),
+        );
+        let mut app = fixture.app();
+        let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+        result.unwrap();
+        let starts = fixture.wire("turn/start");
+        assert_eq!(starts.len(), 2);
+        assert_eq!(
+            starts[1]["params"]["threadId"],
+            starts[0]["params"]["threadId"]
+        );
+        assert_eq!(starts[1]["params"]["effort"], "high");
+        assert_eq!(starts[1]["params"]["input"].as_array().unwrap().len(), 1);
+        assert_ne!(starts[1]["params"]["input"][0]["text"], INITIAL);
+        assert!(
+            !frames
+                .iter()
+                .any(|(kind, _)| *kind == ServeLiveKind::RequestError)
+        );
+        assert_proxy_transcript(&fixture, &app, &[INITIAL, "Draft 🧭\n\nDone"]);
+    }
+}
+
+#[test]
+fn proxy_app_server_continuation_replay_empty_item_keeps_failed_draft() {
+    for with_command in [false, true] {
+        let mut events = vec![
+            json!(["item/agentMessage/delta", {"itemId": "message", "delta": "Draft 🧭"}]),
+            message_event("", None),
+        ];
+        if with_command {
+            events.push(json!(["item/completed", {"item": {"id":"cmd", "type":"commandExecution", "command":"pwd", "exitCode":0}}]));
+        }
+        let fixture = continuation_fixture(
+            BackendId::CODEX,
+            json!([
+                {"status":"failed", "events":events},
+                {"status":"completed", "events":[message_event("Done", None)]}
+            ]),
+        );
+        let mut app = fixture.app();
+        run(submit_in_mode(&mut app, INITIAL, true, &[])).0.unwrap();
+        assert_eq!(fixture.wire("turn/start").len(), 2);
+        assert_proxy_transcript(&fixture, &app, &[INITIAL, "Draft 🧭\n\nDone"]);
+        if with_command {
+            assert_eq!(fixture.rows(&app)[1].proxy_activity_offsets, Some(vec![8]));
+        }
+    }
+}
+
+#[test]
+fn proxy_app_server_continuation_replay_persists_the_successful_items_body() {
+    for (completion, with_command, expected, succeeds) in [
+        (Some(""), false, "Draft 🧭\n\nDone", true),
+        (Some("Corrected"), false, "Draft 🧭\n\nCorrected", true),
+        (None, false, "Draft 🧭\n\nDone", false),
+        (None, true, "Draft 🧭\n\nDone", true),
+    ] {
+        let mut events = Vec::new();
+        if with_command {
+            events.push(json!(["item/completed", {"item":{
+                "type":"commandExecution", "id":"pwd", "command":"pwd", "status":"completed", "exitCode":0
+            }}]));
+        }
+        events.push(json!(["item/agentMessage/delta", {"itemId":"message", "delta":"Done"}]));
+        if let Some(body) = completion {
+            events.push(message_event(body, None));
+        }
+        let fixture = continuation_fixture(
+            BackendId::CODEX,
+            json!([
+                {"status":"failed", "events":[["item/agentMessage/delta", {"itemId":"message", "delta":"Draft 🧭"}]]},
+                {"status":"completed", "events":events}
+            ]),
+        );
+        let mut app = fixture.app();
+        let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+        result.unwrap();
+        assert_eq!(fixture.wire("turn/start").len(), 2);
+        assert_proxy_transcript(&fixture, &app, &[INITIAL, expected]);
+        if with_command {
+            let reply = &fixture.rows(&app)[1];
+            assert_eq!(reply.proxy_activity, ["[codex] command: pwd"]);
+            assert_eq!(reply.proxy_activity_offsets, Some(vec![8]));
+        }
+        let errors: Vec<_> = frames
+            .iter()
+            .filter(|(kind, _)| *kind == ServeLiveKind::RequestError)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        if succeeds {
+            assert!(errors.is_empty(), "{errors:?}");
+        } else {
+            assert_eq!(errors, ["[proxy] codex: Fixture failure 0"]);
+        }
+    }
+}
+
+#[test]
+fn proxy_app_server_continuation_replay_terminal_start_ack_owns_the_outcome() {
+    for (ack, status, events, continues) in [
+        (
+            "beforeItems",
+            "failed",
+            vec![message_event("Part", None)],
+            true,
+        ),
+        (
+            "afterItems",
+            "failed",
+            vec![message_event("Part", None)],
+            true,
+        ),
+        ("afterItems", "failed", vec![], false),
+        (
+            "afterItems",
+            "completed",
+            vec![message_event("Part", Some("commentary"))],
+            true,
+        ),
+        (
+            "beforeItems",
+            "completed",
+            vec![message_event("Part", None)],
+            false,
+        ),
+        (
+            "beforeItems",
+            "interrupted",
+            vec![message_event("Part", Some("commentary"))],
+            false,
+        ),
+    ] {
+        let mut turns = vec![json!({"terminalAck":ack, "status":status, "events":events})];
+        let mut expected = vec![INITIAL];
+        if continues {
+            turns.push(json!({"status":"completed", "events":[message_event("Done", None)]}));
+            expected.push("Part\n\nDone");
+        } else if !events.is_empty() {
+            expected.push("Part");
+        }
+        let fixture = continuation_fixture(BackendId::CODEX, json!(turns));
+        let mut app = fixture.app();
+        let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+        result.unwrap();
+        assert_eq!(
+            fixture.wire("turn/start").len(),
+            turns.len(),
+            "{ack} {status}"
+        );
+        assert_proxy_transcript(&fixture, &app, &expected);
+        let errors: Vec<_> = frames
+            .iter()
+            .filter(|(kind, _)| *kind == ServeLiveKind::RequestError)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        if status == "failed" && !continues {
+            assert_eq!(errors, ["[proxy] codex: Fixture failure 0"]);
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn proxy_app_server_continuation_replay_empty_success_reports_original_failure() {
+    for serve_child in [true, false] {
+        let fixture = continuation_fixture(
+            BackendId::CODEX,
+            json!([
+                {"status":"failed", "events":[message_event("Draft", None)]},
+                {"status":"completed", "events":[]}
+            ]),
+        );
+        let mut app = fixture_app(&fixture.root, fixture.backend, serve_child);
+        let (result, frames) = run(submit_in_mode(&mut app, INITIAL, serve_child, &[]));
+        result.unwrap();
+        assert_eq!(fixture.wire("turn/start").len(), 2);
+        let errors: Vec<_> = frames
+            .iter()
+            .filter(|(kind, _)| *kind == ServeLiveKind::RequestError)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(errors, ["[proxy] codex: Fixture failure 0"]);
+        if serve_child {
+            assert_proxy_transcript(&fixture, &app, &[INITIAL, "Draft"]);
+        }
+    }
+}
+
+#[test]
+fn proxy_app_server_continuation_replay_terminal_retries_delta_only_progress() {
+    let fixture = continuation_fixture(
+        BackendId::CODEX,
+        json!([
+            {"status":"failed", "events":[
+                ["item/agentMessage/delta", {"itemId":"message", "delta":"Draft "}],
+                ["item/agentMessage/delta", {"itemId":"message", "delta":"🧭"}]
+            ]},
+            {"status":"completed", "events":[message_event("Done", None)]}
+        ]),
+    );
+    let mut app = fixture_app(&fixture.root, fixture.backend, false);
+    let (result, frames) = run(submit_in_mode(&mut app, INITIAL, false, &[]));
+    result.unwrap();
+    assert_eq!(fixture.wire("turn/start").len(), 2);
+    let text: Vec<_> = frames
+        .iter()
+        .filter(|(kind, _)| *kind == ServeLiveKind::Delta)
+        .map(|(_, text)| text.as_str())
+        .collect();
+    assert_eq!(text, ["Draft 🧭", "\n\n", "Done"]);
+}
+
+#[test]
+fn proxy_app_server_continuation_replay_steer_uses_only_the_notes_own_output() {
+    for receipt in ["history", "live"] {
+        for (status, after_phase, continues) in [
+            ("failed", None, false),
+            ("completed", None, false),
+            ("failed", Some("final_answer"), true),
+            ("completed", Some("commentary"), true),
+            ("completed", Some("final_answer"), false),
+        ] {
+            let after: Vec<_> = after_phase
+                .into_iter()
+                .map(|phase| {
+                    json!(["item/completed", {"item": {
+                        "type":"agentMessage", "id":"after-note", "text":"After", "phase":phase
+                    }}])
+                })
+                .collect();
+            let mut turns = vec![json!({"status":status, "steer":receipt,
+                "events":[message_event("Before", Some("commentary"))], "afterSteer":after})];
+            if continues {
+                turns.push(json!({"status":"completed", "events":[message_event("Done", None)]}));
+            }
+            let fixture = continuation_fixture(BackendId::CODEX, json!(turns));
+            let mut app = fixture.app();
+            queue(&app.session_history_file, NOTE);
+            let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+            result.unwrap();
+            assert_eq!(
+                fixture.wire("thread/read").len(),
+                usize::from(receipt == "history")
+            );
+            assert_eq!(
+                fixture.wire("turn/start").len(),
+                turns.len(),
+                "{receipt} {status} {after_phase:?}"
+            );
+            let mut expected = vec![INITIAL, "Before", NOTE];
+            if after_phase.is_some() {
+                expected.push(if continues { "After\n\nDone" } else { "After" });
+            }
+            assert_proxy_transcript(&fixture, &app, &expected);
+            let errors: Vec<_> = frames
+                .iter()
+                .filter(|(kind, _)| *kind == ServeLiveKind::RequestError)
+                .map(|(_, text)| text.as_str())
+                .collect();
+            if status == "failed" && !continues {
+                assert_eq!(errors, ["[proxy] codex: Fixture failure 0"]);
+            } else {
+                assert!(errors.is_empty(), "{errors:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn proxy_app_server_continuation_replay_recovers_the_notes_own_draft_policy() {
+    for continued in [false, true] {
+        let mut turns = Vec::new();
+        if continued {
+            turns.push(json!({"status":"failed", "events":[
+                ["item/agentMessage/delta", {"itemId":"message", "delta":"Draft 🧭"}]
+            ]}));
+        }
+        turns.push(json!({"status":"completed", "steer":"summary", "events":[
+            ["item/completed", {"item":{
+                "type":"commandExecution", "id":"pwd", "command":"pwd", "status":"completed", "exitCode":0
+            }}],
+            ["item/started", {"item":{"type":"agentMessage", "id":"message", "text":""}}],
+            ["item/agentMessage/delta", {"itemId":"message", "delta":"Done"}]
+        ], "afterSteer":[
+            ["item/started", {"item":{"type":"agentMessage", "id":"after-note", "text":""}}],
+            ["item/agentMessage/delta", {"itemId":"after-note", "delta":"Unconfirmed note preview"}],
+            ["item/completed", {"item":{
+                "type":"commandExecution", "id":"note-tool", "command":"printf note", "status":"completed", "exitCode":0
+            }}]
+        ]}));
+        let fixture = continuation_fixture(BackendId::CODEX, json!(turns));
+        let mut app = fixture.app();
+        let history = app.session_history_file.clone();
+        let (delivery, _) = submit_with_note_after_preview(&mut app);
+        assert_eq!(fixture.wire("turn/start").len(), turns.len());
+        assert_eq!(fixture.wire("thread/read").len(), 1);
+        assert!(read_proxy_delivery_reply(&history).unwrap().is_some());
+        assert_eq!(
+            proxy_side_note_message_id(&history, &delivery, "user").unwrap(),
+            None
+        );
+        assert_proxy_transcript(
+            &fixture,
+            &app,
+            &[INITIAL, if continued { "Draft 🧭" } else { "" }],
+        );
+        drop(app);
+
+        let mut reopened = fixture.app();
+        run(submit_in_mode(&mut reopened, "Continue", true, &[]))
+            .0
+            .unwrap();
+        let preceding = if continued {
+            "Draft 🧭\n\nDone"
+        } else {
+            "Done"
+        };
+        assert_proxy_transcript(
+            &fixture,
+            &reopened,
+            &[INITIAL, preceding, NOTE, "", "Continue", "Resumed reply"],
+        );
+        let rows = fixture.rows(&reopened);
+        assert_eq!(rows[1].proxy_activity, ["[codex] command: pwd"]);
+        assert_eq!(rows[3].proxy_activity, ["[codex] command: printf note"]);
+        assert_eq!(rows[3].proxy_activity_offsets, Some(vec![0]));
+        assert_eq!(
+            proxy_side_note_message_id(&history, &delivery, "user").unwrap(),
+            Some(rows[2].message_id)
+        );
+        assert!(read_proxy_delivery_attempt(&history).unwrap().is_none());
+        assert!(read_proxy_delivery_reply(&history).unwrap().is_none());
+        assert!(list_pending_web_side_notes(&history).unwrap().is_empty());
+        assert_eq!(fixture.wire("turn/steer").len(), 1);
+        assert_eq!(fixture.wire("thread/read").len(), 2);
+    }
+}
+
+#[test]
+fn proxy_app_server_continuation_checks_the_last_explicit_completed_phase() {
+    for (phase, continues) in [
+        (Some("commentary"), true),
+        (Some("partial_answer"), true),
+        (None, false),
+        (Some("final_answer"), false),
+        (Some("unknown"), false),
+    ] {
+        let first = json!({"type": "agentMessage", "id": "earlier", "phase": "commentary", "text": "Earlier"});
+        let mut turns = vec![json!({"status": "completed", "events": [
+            ["item/completed", {"item": first}], message_event("Same words", phase)
+        ]})];
+        let expected = if continues {
+            turns.push(json!({"status":"completed", "events":[message_event("Done", None)]}));
+            "Earlier\n\nSame words\n\nDone"
+        } else {
+            "Earlier\n\nSame words"
+        };
+        let fixture = continuation_fixture(BackendId::CODEX, json!(turns));
+        let mut app = fixture.app();
+        let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+        result.unwrap();
+        assert_eq!(fixture.wire("turn/start").len(), turns.len(), "{phase:?}");
+        assert!(
+            !frames
+                .iter()
+                .any(|(kind, _)| *kind == ServeLiveKind::RequestError)
+        );
+        assert_proxy_transcript(&fixture, &app, &[INITIAL, expected]);
+    }
+}
+
+#[test]
+fn proxy_app_server_continuation_stops_on_an_empty_or_failed_retry_and_at_the_limit() {
+    let phase = Some("partial_answer");
+    let partial = json!({"status":"completed", "events":[message_event("Part", phase)]});
+    let failed = json!({"status":"failed", "events":[message_event("Draft", None)]});
+    let empty = json!({"status":"failed", "events":[]});
+    for (turns, expected, error) in [
+        (vec![empty.clone()], None, "Fixture failure 0"),
+        (
+            vec![failed.clone(), empty],
+            Some("Draft"),
+            "Fixture failure 1",
+        ),
+        (
+            vec![failed.clone(), failed],
+            Some("Draft\n\nDraft"),
+            "Fixture failure 1",
+        ),
+        (
+            vec![partial.clone(), partial.clone(), partial],
+            Some("Part\n\nPart\n\nPart"),
+            "The backend turn ended with a nonfinal assistant message.",
+        ),
+    ] {
+        let fixture = continuation_fixture(BackendId::CODEX, json!(turns));
+        let mut app = fixture.app();
+        let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+        result.unwrap();
+        assert_eq!(fixture.wire("turn/start").len(), turns.len());
+        assert!(
+            frames
+                .iter()
+                .any(|(kind, text)| *kind == ServeLiveKind::RequestError
+                    && text == &format!("[proxy] codex: {error}")),
+            "{frames:?}"
+        );
+        let expected: Vec<_> = std::iter::once(INITIAL).chain(expected).collect();
+        assert_proxy_transcript(&fixture, &app, &expected);
+    }
+}
+
+#[test]
+fn proxy_app_server_continuation_yields_to_a_queued_note_or_stop() {
+    for action in ["side note", "cancel", "shutdown"] {
+        let side_note = action == "side note";
+        let mut turns = vec![json!({
+            "status":"failed", "events":[message_event("Part", None)],
+            "terminalAck": side_note.then_some("beforeItems"), "waitForInterrupt": !side_note
+        })];
+        if side_note {
+            turns.push(json!({"status":"completed", "events":[message_event("Note reply", None)]}));
+        }
+        let fixture = continuation_fixture(BackendId::CODEX, json!(turns));
+        let mut app = fixture.app();
+        let history = app.session_history_file.clone();
+        let stop = match action {
+            "cancel" => Some(app.cancel_stream.clone()),
+            "shutdown" => Some(app.shutdown.clone()),
+            _ => {
+                // The note is already pending when the terminal acknowledgement arrives.
+                queue(&history, NOTE);
+                None
+            }
+        };
+        let (result, frames) = run(async {
+            let control = async {
+                if let Some(stop) = stop {
+                    fixture.wait_for("interruptible-0").await;
+                    stop.store(true, Ordering::Release);
+                }
+            };
+            tokio::join!(submit_in_mode(&mut app, INITIAL, true, &[]), control).0
+        });
+        result.unwrap();
+        let starts = fixture.wire("turn/start");
+        assert_eq!(starts.len(), turns.len(), "{action}: {frames:?}");
+        if side_note {
+            assert_eq!(starts[1]["params"]["input"][0]["text"], NOTE);
+            assert!(list_pending_web_side_notes(&history).unwrap().is_empty());
+            assert_proxy_transcript(&fixture, &app, &[INITIAL, "Part", NOTE, "Note reply"]);
+        } else {
+            assert_proxy_transcript(&fixture, &app, &[INITIAL, "Part"]);
+        }
+    }
+}
+
+#[test]
+fn proxy_app_server_continuation_interrupts_an_active_follow_up() {
+    let fixture = continuation_fixture(
+        BackendId::CODEX,
+        json!([
+            {"status": "failed", "events": [message_event("First", None)]},
+            {"status": "interrupted", "waitForInterrupt": true, "events": [
+                ["item/agentMessage/delta", {"itemId": "message", "delta": "Next draft"}]
+            ]}
+        ]),
+    );
+    let mut app = fixture.app();
+    let cancel = app.cancel_stream.clone();
+    run(async {
+        let stop = async {
+            fixture.wait_for("interruptible-1").await;
+            cancel.store(true, Ordering::Release);
+        };
+        tokio::join!(submit_in_mode(&mut app, INITIAL, true, &[]), stop)
+            .0
+            .unwrap();
+    });
+    assert_eq!(fixture.wire("turn/start").len(), 2);
+    assert_eq!(fixture.wire("turn/interrupt").len(), 1);
+    assert_proxy_transcript(&fixture, &app, &[INITIAL, "First\n\nNext draft"]);
+}
+
+#[test]
+fn proxy_app_server_continuation_also_runs_in_the_local_terminal() {
+    let fixture = continuation_fixture(
+        BackendId::CODEX,
+        json!([
+            {"status": "failed", "events": [message_event("First", None)]},
+            {"status": "completed", "events": [message_event("Done", None)]}
+        ]),
+    );
+    let mut app = fixture_app(&fixture.root, fixture.backend, false);
+    let (result, frames) = run(submit_in_mode(&mut app, INITIAL, false, &[]));
+    result.unwrap();
+    assert_eq!(fixture.wire("turn/start").len(), 2);
+    assert!(
+        !frames
+            .iter()
+            .any(|(kind, _)| *kind == ServeLiveKind::RequestError)
+    );
+}
+
+#[test]
+fn proxy_app_server_continuation_records_successful_activity_with_or_without_start() {
+    for started in [false, true] {
+        let mut events = Vec::new();
+        for item in [
+            json!({"type":"commandExecution", "id":"cmd", "command":"pwd", "exitCode":0}),
+            json!({"type":"fileChange", "id":"file", "changes":[{"path":"x.rs"}]}),
+            json!({"type":"mcpToolCall", "id":"tool", "server":"fixture", "tool":"read"}),
+        ] {
+            if started {
+                events.push(json!(["item/started", {"item":item}]));
+            }
+            events.push(json!(["item/completed", {"item":item}]));
+        }
+        let fixture = continuation_fixture(
+            BackendId::CODEX,
+            json!([
+                {"status":"failed", "events":events},
+                {"status":"completed", "events":[message_event("Done", None)]},
+            ]),
+        );
+        let mut app = fixture.app();
+        let (result, frames) = run(submit_in_mode(&mut app, INITIAL, true, &[]));
+        result.unwrap();
+        assert_eq!(fixture.wire("turn/start").len(), 2);
+        assert_proxy_transcript(&fixture, &app, &[INITIAL, "Done"]);
+        let rows = fixture.rows(&app);
+        assert_eq!(
+            rows[1].proxy_activity,
+            [
+                "[codex] command: pwd",
+                "[codex] file change: x.rs",
+                "[codex] tool fixture.read"
+            ]
+        );
+        let live: Vec<Value> = proxy_activity_payloads(&frames)
+            .iter()
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect();
+        assert_eq!(live.len(), rows[1].proxy_activity.len());
+        for (i, item) in live.iter().enumerate() {
+            assert_eq!(item["text"], rows[1].proxy_activity[i]);
+            assert_eq!(item["proxy_activity_index"], i);
+            assert_eq!(item["proxy_input_message_id"], rows[0].message_id);
+        }
+    }
+}
+
 #[test]
 fn proxy_app_server_persists_phases_and_tool_failure_at_their_offsets() {
     use crate::ai::history::{ProxyMessagePhase::*, ProxyPhaseSpan};
@@ -732,11 +1325,16 @@ fn proxy_app_server_keeps_item_phase_across_confirmed_steer() {
             let mut app = fixture.app();
             submit_with_note_after_preview(&mut app);
             let rows = fixture.rows(&app);
+            let expected = if scenario == "serve-phased-steer-repeat" {
+                "Working 🧭\n\nDone"
+            } else {
+                "Working 🧭"
+            };
             assert_eq!(
                 rows.iter()
                     .map(|row| row.message.content.as_str().unwrap())
                     .collect::<Vec<_>>(),
-                [INITIAL, "Preview 🧭", NOTE, "Working 🧭"]
+                [INITIAL, "Preview 🧭", NOTE, expected]
             );
             assert_eq!(rows[3].proxy_input_message_id, Some(rows[2].message_id));
             assert_eq!(
@@ -947,6 +1545,8 @@ fn terminal_steer_race_runs_an_unwritten_note_in_the_next_turn() {
     for (backend, scenario) in [
         (BackendId::CODEX, "serve-race"),
         (BackendId::TRAECLI, "serve-race"),
+        (BackendId::CODEX, "serve-race-failed"),
+        (BackendId::TRAECLI, "serve-race-failed"),
         (BackendId::CODEX, "serve-follow-up-history"),
     ] {
         let fixture = Fixture::new(backend, scenario);
@@ -1033,7 +1633,7 @@ fn proxy_codex_missing_thread_releases_pending_delivery_and_retries_on_next_subm
     let replacement = fs::read_to_string(fixture.root.join("thread-id")).unwrap();
     let cwd = runtime_ctx::effective_cwd().unwrap();
     let identity = identity(&app).unwrap();
-    save_proxy_thread(&mut app, &cwd, &identity, Some(&old_thread), true).unwrap();
+    save_proxy_thread(&mut app, &cwd, &identity, Some(&old_thread)).unwrap();
     let history = app.session_history_file.clone();
     let previous = append_serve_input(&app, "Previous input", backend, &[]).unwrap();
     let delivery_id = queue(&history, NOTE);
@@ -1058,7 +1658,7 @@ fn proxy_codex_missing_thread_releases_pending_delivery_and_retries_on_next_subm
         &attempt,
         prefix,
         metadata,
-        draft.pending_draft(false).unwrap(),
+        draft.pending_draft(Default::default()).unwrap(),
     )
     .unwrap();
     let prefix_id = fixture.rows(&app)[1].message_id;
@@ -1153,7 +1753,7 @@ fn proxy_unsupported_startup_fails_closed_and_retains_reserved_note() {
         let saved_thread = fs::read_to_string(fixture.root.join("thread-id")).unwrap();
         let cwd = runtime_ctx::effective_cwd().unwrap();
         let identity = identity(&app).unwrap();
-        save_proxy_thread(&mut app, &cwd, &identity, Some(&saved_thread), true).unwrap();
+        save_proxy_thread(&mut app, &cwd, &identity, Some(&saved_thread)).unwrap();
         let delivery_id = queue(&app.session_history_file, NOTE);
         let attempt = ProxyDeliveryAttempt {
             backend: backend.as_str().to_owned(),
@@ -1699,7 +2299,7 @@ fn proxy_truncate_retries_unconfirmed_side_notes_on_the_new_thread() {
     let cwd = runtime_ctx::effective_cwd().unwrap();
     let old_thread = uuid::Uuid::new_v4().to_string();
     let identity = identity(&app).unwrap();
-    save_proxy_thread(&mut app, &cwd, &identity, Some(&old_thread), true).unwrap();
+    save_proxy_thread(&mut app, &cwd, &identity, Some(&old_thread)).unwrap();
     let history = app.session_history_file.clone();
     append_serve_input(&app, "Earlier confirmed input", identity.backend, &[]).unwrap();
     append_proxy_reply(

@@ -16,9 +16,9 @@ use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use crate::ai::{
     background::{self, ServeLiveKind},
     history::{
-        Message, ProxyDeliveryAttempt, clear_proxy_delivery_attempt, commit_proxy_steer,
-        read_proxy_delivery_attempt, read_proxy_delivery_reply, save_proxy_delivery_reply,
-        settle_proxy_delivery_reply,
+        Message, ProxyDeliveryAttempt, ProxyMessagePhase, clear_proxy_delivery_attempt,
+        commit_proxy_steer, read_proxy_delivery_attempt, read_proxy_delivery_reply,
+        save_proxy_delivery_reply, settle_proxy_delivery_reply,
     },
     tools::task_tools::{
         UsageSettlement,
@@ -36,7 +36,7 @@ use super::{
     SessionStore, app_configured_write_roots, append_proxy_reply, append_serve_input,
     commit_side_note_snapshot, next_uncommitted_proxy_side_note, notice, prepare_proxy_input,
     proxy_side_note_delivery_message, publish_proxy_note,
-    reply::{Reply, ReplyCheckpoint},
+    reply::{DraftRetention, Reply, ReplyCheckpoint},
     report_error, sanitize_for_terminal, save_proxy_thread,
 };
 
@@ -45,6 +45,7 @@ const TERMINAL_GRACE: Duration = Duration::from_millis(160);
 const STEER_RECEIPT_GRACE: Duration = Duration::from_secs(1);
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+const CONTINUATION_PROMPT: &str = "Continue from where you stopped and finish the remaining work without repeating completed work.";
 
 struct Connection {
     server: AppServer,
@@ -123,7 +124,7 @@ pub(super) async fn relay(
             clear_proxy_delivery_attempt(&app.session_history_file, attempt)?;
             unresolved = None;
         }
-        save_proxy_thread(app, cwd, identity, Some(&connection.thread.id), serve_child)?;
+        save_proxy_thread(app, cwd, identity, Some(&connection.thread.id))?;
     }
 
     let assets = SessionStore::new(&app.config.history_file).session_assets_dir(&app.session_id);
@@ -143,48 +144,40 @@ pub(super) async fn relay(
         shutdown: &app.shutdown,
         serve_child,
     };
-    if !serve_child {
-        let mut reply = Reply::terminal();
-        let mut result = context
-            .run_turn(
-                &mut connection,
-                &input.text,
-                &input.paths,
-                &mut reply,
-                false,
-                None,
-            )
-            .await?;
-        if result.completed
-            && reply.output.answer.trim().is_empty()
-            && reply.output.activity.is_empty()
-        {
-            result.completed = false;
-            result.error = Some("The backend turn ended without an assistant reply.".to_owned());
-        }
-        return if result.completed && !context.stopping() {
-            Ok(true)
-        } else {
-            context.finish_failed(result)
-        };
-    }
     let queue_ready = match unresolved {
         Some(attempt) => context.recover(&connection, &attempt, None).await?,
         None => true,
     };
-    let input_id = append_serve_input(app, prompt, identity.backend, &input.captured)?;
+    let mut reply = if serve_child {
+        Reply::new(Some(append_serve_input(
+            app,
+            prompt,
+            identity.backend,
+            &input.captured,
+        )?))
+    } else {
+        Reply::terminal()
+    };
     if !queue_ready {
         context.note_status("A side note is awaiting delivery confirmation.");
     }
     let mut pending: Option<PendingSideNotes> = None;
-    while !context.stopping() {
-        let note = pending.as_ref();
+    let mut continuations = 0;
+    let mut original_error: Option<String> = None;
+    loop {
+        let batch = pending.take();
+        let note = batch.as_ref();
         let note_input = note
             .map(|batch| {
                 prepare_proxy_input(&batch.notes()[0].content, &[], context.cwd, context.assets)
             })
             .transpose()?;
         let current_input = note_input.as_ref().unwrap_or(input);
+        let (text, images) = if continuations == 0 {
+            (current_input.text.as_str(), current_input.paths.as_slice())
+        } else {
+            (CONTINUATION_PROMPT, &[][..])
+        };
         let reservation = note
             .map(|batch| {
                 context.reserve_delivery(&connection.server, batch, &connection.thread.id, None)
@@ -197,19 +190,20 @@ pub(super) async fn relay(
                 attempt,
                 submission,
             });
-        let mut reply = Reply::new(note.is_none().then_some(input_id));
-        let result = context
+        let preceding_input = reply.input_id;
+        let continued_input = preceding_input.filter(|_| continuations > 0);
+        let mut result = context
             .run_turn(
                 &mut connection,
-                &current_input.text,
-                &current_input.paths,
+                text,
+                images,
                 &mut reply,
-                queue_ready,
+                serve_child && queue_ready,
                 deferred,
             )
             .await?;
         let mut ready = queue_ready;
-        let attempt = if queue_ready {
+        let attempt = if serve_child && queue_ready {
             read_proxy_delivery_attempt(context.history)?
         } else {
             None
@@ -217,7 +211,8 @@ pub(super) async fn relay(
         if let Some(attempt) = &attempt {
             // Close the original server before a thread-wide scan if it
             // could still write the opening item of an unfinished turn.
-            if result.lost_connection || (attempt.turn_id.is_none() && !result.completed) {
+            if result.lost_connection || (attempt.turn_id.is_none() && !result.backend_completed())
+            {
                 let recovered = if context.stopping() {
                     false
                 } else {
@@ -226,8 +221,19 @@ pub(super) async fn relay(
                         .recover_disconnected(&launch, attempt, Some(&mut reply))
                         .await?
                 };
+                result.continuation_for(
+                    &reply,
+                    original_error
+                        .as_deref()
+                        .filter(|_| reply.input_id == preceding_input),
+                );
                 if reply.input_id.is_some() {
-                    context.commit_reply(&mut reply, &result, (!recovered).then_some(attempt))?;
+                    context.commit_reply(
+                        &mut reply,
+                        &result,
+                        continued_input,
+                        (!recovered).then_some(attempt),
+                    )?;
                 }
                 return context.finish_failed(result);
             }
@@ -238,22 +244,57 @@ pub(super) async fn relay(
                 context.note_status("A side note is awaiting delivery confirmation.");
             }
         }
-        let admitted = reply.input_id.is_some();
-        if admitted {
-            context.commit_reply(&mut reply, &result, attempt.as_ref().filter(|_| !ready))?;
+        if reply.input_id != preceding_input {
+            continuations = 0;
+            original_error = None;
         }
-        if !admitted || !result.completed || context.stopping() {
-            return context.finish_failed(result);
+        let continuation = result.continuation_for(&reply, original_error.as_deref());
+        let admitted = !serve_child || reply.input_id.is_some();
+        let can_follow_up = admitted
+            && ready
+            && !result.defer_queue
+            && !context.stopping()
+            && (result.completed() || (continuation.is_some() && !result.lost_connection));
+        // Commit visible output before propagating a queue read error.
+        let next_note = if serve_child && can_follow_up {
+            next_uncommitted_proxy_side_note(context.history)
+        } else {
+            Ok(None)
+        };
+        if can_follow_up
+            && matches!(next_note, Ok(None))
+            && continuation.is_some_and(|reason| continuations < reason.limit())
+        {
+            if continuations == 0 {
+                original_error = result.error.take();
+            }
+            continuations += 1;
+            reply.begin_continuation();
+            continue;
         }
-        if !ready || result.defer_queue {
-            break;
+        if serve_child && admitted {
+            context.commit_reply(
+                &mut reply,
+                &result,
+                continued_input,
+                attempt.as_ref().filter(|_| !ready),
+            )?;
         }
-        pending = next_uncommitted_proxy_side_note(context.history)?;
-        if pending.is_none() {
-            break;
+        if !serve_child && result.completed() && !reply.has_turn_output(true) {
+            result.error = Some("The backend turn ended without an assistant reply.".to_owned());
         }
+        pending = next_note?;
+        if pending.is_none() || context.stopping() {
+            return if admitted && result.completed() && !context.stopping() {
+                Ok(true)
+            } else {
+                context.finish_failed(result)
+            };
+        }
+        reply = Reply::new(None);
+        continuations = 0;
+        original_error = None;
     }
-    Ok(!context.stopping())
 }
 
 async fn open_for_submission(
@@ -315,11 +356,68 @@ struct Context<'a> {
 
 #[derive(Default)]
 struct TurnResult {
-    completed: bool,
+    terminal_status: Option<AppServerTurnStatus>,
     lost_connection: bool,
     defer_queue: bool,
     error: Option<String>,
     steer_checkpoint: Option<ReplyCheckpoint>,
+}
+
+impl TurnResult {
+    fn backend_completed(&self) -> bool {
+        self.terminal_status == Some(AppServerTurnStatus::Completed)
+    }
+
+    fn completed(&self) -> bool {
+        self.backend_completed() && self.error.is_none()
+    }
+
+    /// Classify only after the live receipt or recovered history has assigned the output.
+    fn continuation_for(
+        &mut self,
+        reply: &Reply,
+        original_error: Option<&str>,
+    ) -> Option<Continuation> {
+        if let Some(error) = original_error
+            && self.completed()
+            && !reply.has_turn_output(false)
+        {
+            self.error = Some(error.to_owned());
+            return None;
+        }
+        match self.terminal_status {
+            Some(AppServerTurnStatus::Failed) if reply.has_turn_output(true) => {
+                Some(Continuation::FailedWithProgress)
+            }
+            Some(AppServerTurnStatus::Completed)
+                if self.completed()
+                    && matches!(
+                        reply.last_completed_phase(),
+                        Some(ProxyMessagePhase::Commentary | ProxyMessagePhase::PartialAnswer)
+                    ) =>
+            {
+                self.error =
+                    Some("The backend turn ended with a nonfinal assistant message.".to_owned());
+                Some(Continuation::NonfinalPhase)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Continuation {
+    FailedWithProgress,
+    NonfinalPhase,
+}
+
+impl Continuation {
+    fn limit(self) -> usize {
+        match self {
+            Self::FailedWithProgress => 1,
+            Self::NonfinalPhase => 2,
+        }
+    }
 }
 
 type Request<'a, T> = Pin<Box<dyn Future<Output = Result<T, AppServerError>> + Send + 'a>>;
@@ -377,14 +475,19 @@ impl Context<'_> {
         &self,
         reply: &mut Reply,
         result: &TurnResult,
+        continued_input: Option<i64>,
         unresolved: Option<&ProxyDeliveryAttempt>,
     ) -> io::Result<()> {
-        let retain_drafts = !result.completed;
+        // Tool activity can confirm a continuation while its assistant text exists only in deltas.
+        let retention = DraftRetention {
+            for_turn: !result.completed(),
+            for_continued_input: continued_input.is_some_and(|id| reply.input_id == Some(id)),
+        };
         let pending_steer = result.steer_checkpoint.as_ref().zip(unresolved);
         if let Some((before, attempt)) = pending_steer
             && attempt.submission_id.is_none()
         {
-            let draft = reply.pending_draft(retain_drafts)?;
+            let draft = reply.pending_draft(retention)?;
             if reply.seal_before_steer(before) {
                 save_proxy_delivery_reply(
                     self.history,
@@ -399,7 +502,7 @@ impl Context<'_> {
         }
         // A validated receipt can split a TraeCLI reply. While delivery is
         // unresolved, keep completed messages on the last confirmed input.
-        if !reply.seal(retain_drafts && pending_steer.is_none()) {
+        if !reply.seal(retention.for_original_input() && pending_steer.is_none()) {
             return Ok(());
         }
         append_proxy_reply(
@@ -466,12 +569,12 @@ impl Context<'_> {
         let Some(saved) = read_proxy_delivery_reply(self.history)? else {
             return Ok(false);
         };
-        let (mut reply, retain_drafts) = Reply::from_pending_draft(saved.draft)?;
+        let (mut reply, retention) = Reply::from_pending_draft(saved.draft)?;
         if let Some((batch, following_items)) = delivery {
             let mut following = reply.take_following(following_items);
             reply.seal(true);
             let following = following
-                .seal(retain_drafts)
+                .seal(retention.for_turn)
                 .then(|| (following.output.answer.as_str(), following.metadata()));
             let note_id = self.commit_delivery(batch, |note| {
                 settle_proxy_delivery_reply(
@@ -488,7 +591,7 @@ impl Context<'_> {
             publish_proxy_note(batch, Some(note_id));
         } else {
             // Complete history proved the steer was never delivered.
-            reply.seal(retain_drafts);
+            reply.seal(retention.for_original_input());
             settle_proxy_delivery_reply(
                 self.history,
                 attempt,
@@ -707,6 +810,7 @@ impl Context<'_> {
         let mut start_pending = true;
         let mut active: Option<AppServerTurnId> = None;
         let mut terminal = None;
+        let mut notified_status = None;
         let mut interrupt_at = None;
         let mut interrupt: Option<Request<'_, ()>> = None;
         let mut interrupt_sent = false;
@@ -814,12 +918,13 @@ impl Context<'_> {
                     }
                     match event.kind {
                         TurnCompleted { status, error } => {
+                            notified_status.get_or_insert(status);
                             terminal.get_or_insert((status, Instant::now()));
                             if let Some(error) = error {
                                 result.error = Some(error);
                             }
                         }
-                        MessageDelta { item_id, delta } if self.serve_child && !finished_items.contains(&item_id) => {
+                        MessageDelta { item_id, delta } if !finished_items.contains(&item_id) => {
                             reply.delta(item_id, &delta);
                         }
                         MessageStarted { item_id, phase } if !finished_items.contains(&item_id) => {
@@ -929,12 +1034,10 @@ impl Context<'_> {
             usage.finish_turn(|| id.usage_receipt(self.backend()));
         }
         connection.thread.usage_baseline = usage.previous;
-        result.completed = terminal
-            .is_some_and(|(status, _)| status == AppServerTurnStatus::Completed)
-            && result.error.is_none();
-        if result.error.is_none()
-            && terminal.is_some_and(|(status, _)| status == AppServerTurnStatus::Failed)
-        {
+        reply.flush_terminal_drafts();
+        // A terminal start acknowledgement can be the only end-of-turn signal.
+        result.terminal_status = notified_status.or(terminal.map(|(status, _)| status));
+        if result.error.is_none() && result.terminal_status == Some(AppServerTurnStatus::Failed) {
             result.error = Some("The backend turn failed.".to_owned());
         }
         Ok(result)

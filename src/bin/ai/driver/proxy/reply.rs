@@ -32,16 +32,43 @@ struct MessageDraft {
     phase: Option<ProxyMessagePhase>,
 }
 
+impl MessageDraft {
+    /// A completed item can deliver its entire body in preceding deltas.
+    fn body(&self, retain_drafts: bool) -> Option<&str> {
+        match self.completed.as_deref() {
+            Some(text) if !text.trim().is_empty() => Some(text),
+            Some(_) => Some(&self.streamed),
+            None => retain_drafts.then_some(self.streamed.as_str()),
+        }
+    }
+}
+
 pub(super) struct ReplyCheckpoint {
     pieces: usize,
     activities: usize,
     completed: Vec<bool>,
 }
 
+/// Record turn-wide retention and the continuation override for the saved input.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub(super) struct DraftRetention {
+    #[serde(rename = "retain_drafts")]
+    pub(super) for_turn: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) for_continued_input: bool,
+}
+
+impl DraftRetention {
+    pub(super) fn for_original_input(self) -> bool {
+        self.for_turn || self.for_continued_input
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct PendingReply {
     input_id: i64,
-    retain_drafts: bool,
+    #[serde(flatten)]
+    retention: DraftRetention,
     items: FastMap<String, usize>,
     messages: Vec<MessageDraft>,
     order: Vec<Piece>,
@@ -52,6 +79,8 @@ struct PendingReply {
 pub(super) struct Reply {
     pub(super) input_id: Option<i64>,
     pub(super) output: ProxyTranscript,
+    terminal: bool,
+    completed_phases: Vec<(usize, Option<ProxyMessagePhase>)>,
     items: FastMap<String, usize>,
     messages: Vec<MessageDraft>,
     order: Vec<Piece>,
@@ -76,7 +105,9 @@ impl Reply {
     fn with_output(input_id: Option<i64>, mode: ProxyOutputMode) -> Self {
         Self {
             input_id,
+            terminal: matches!(mode, ProxyOutputMode::Terminal),
             output: ProxyTranscript::new(mode),
+            completed_phases: Vec::new(),
             items: FastMap::default(),
             messages: Vec::new(),
             order: Vec::new(),
@@ -109,6 +140,12 @@ impl Reply {
             item,
             end: draft.len(),
         });
+        if !self.terminal {
+            self.publish_text(item, text);
+        }
+    }
+
+    fn publish_text(&mut self, item: usize, text: String) {
         let separator = if self.last_item.is_none_or(|last| last == item) {
             ""
         } else {
@@ -123,12 +160,51 @@ impl Reply {
         self.messages[item].phase = Some(phase);
     }
 
+    pub(super) fn has_turn_output(&self, retain_drafts: bool) -> bool {
+        self.items.values().any(|&index| {
+            self.messages[index]
+                .body(retain_drafts)
+                .is_some_and(|text| !text.trim().is_empty())
+        }) || self.order.iter().any(|piece| {
+            matches!(
+                piece,
+                Piece::Activity {
+                    item_id: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+
+    pub(super) fn last_completed_phase(&self) -> Option<ProxyMessagePhase> {
+        self.completed_phases.last().and_then(|(_, phase)| *phase)
+    }
+
+    pub(super) fn begin_continuation(&mut self) {
+        // Keep the last visible draft when the backend never completed its item.
+        // A new turn can reuse item IDs, including in subsequent steer history.
+        for (_, index) in self.items.drain() {
+            let draft = &mut self.messages[index];
+            if draft.completed.is_none() {
+                draft.completed = Some(draft.streamed.clone());
+            }
+        }
+        for piece in &mut self.order {
+            if let Piece::Activity { item_id, .. } = piece {
+                *item_id = None;
+            }
+        }
+        self.completed_phases.clear();
+    }
+
     pub(super) fn start_next_segment(&mut self, input_id: i64) {
         let mut next = Self::new(Some(input_id));
         // An item can finish after a steer even if its phase was declared before it.
         for (id, index) in std::mem::take(&mut self.items) {
             let draft = &self.messages[index];
-            if draft.completed.is_none() && let Some(phase) = draft.phase {
+            if draft.completed.is_none()
+                && let Some(phase) = draft.phase
+            {
                 next.start_message(id, phase);
             }
         }
@@ -147,8 +223,27 @@ impl Reply {
             self.push(item, suffix.to_owned());
         }
         self.messages[item].completed = Some(text);
+        if self.terminal
+            && let Some(body) = self.messages[item].body(false)
+            && !body.trim().is_empty()
+        {
+            self.publish_text(item, body.to_owned());
+        }
+        self.completed_phases.push((item, phase));
         if let Some(phase) = phase {
             self.messages[item].phase = Some(phase);
+        }
+    }
+
+    /// Terminal output is line-oriented. Print a delta-only item once the turn closes.
+    pub(super) fn flush_terminal_drafts(&mut self) {
+        if self.terminal {
+            for item in 0..self.messages.len() {
+                let draft = &self.messages[item];
+                if draft.completed.is_none() && !draft.streamed.trim().is_empty() {
+                    self.publish_text(item, draft.streamed.clone());
+                }
+            }
         }
     }
 
@@ -186,6 +281,14 @@ impl Reply {
                 .messages
                 .push(std::mem::take(&mut self.messages[*index]));
             false
+        });
+        self.completed_phases.retain(|&(item, phase)| {
+            if let Some(item) = moved[item] {
+                after.completed_phases.push((item, phase));
+                false
+            } else {
+                true
+            }
         });
         let mut activities = std::mem::take(&mut self.output.activity).into_iter();
         self.output.activity_offsets.clear();
@@ -229,10 +332,10 @@ impl Reply {
         }
     }
 
-    pub(super) fn pending_draft(&self, retain_drafts: bool) -> io::Result<Value> {
+    pub(super) fn pending_draft(&self, retention: DraftRetention) -> io::Result<Value> {
         serde_json::to_value(PendingReply {
             input_id: self.input_id.expect("steer has a preceding input"),
-            retain_drafts,
+            retention,
             items: self.items.clone(),
             messages: self.messages.clone(),
             order: self.order.clone(),
@@ -241,10 +344,10 @@ impl Reply {
         .map_err(io::Error::other)
     }
 
-    pub(super) fn from_pending_draft(draft: Value) -> io::Result<(Self, bool)> {
+    pub(super) fn from_pending_draft(draft: Value) -> io::Result<(Self, DraftRetention)> {
         let PendingReply {
             input_id,
-            retain_drafts,
+            retention,
             items,
             messages,
             order,
@@ -257,6 +360,8 @@ impl Reply {
             Self {
                 input_id: Some(input_id),
                 output,
+                terminal: false,
+                completed_phases: Vec::new(),
                 items,
                 messages,
                 order,
@@ -264,7 +369,7 @@ impl Reply {
                 streamed_activity: false,
                 phases: Vec::new(),
             },
-            retain_drafts,
+            retention,
         ))
     }
 
@@ -301,7 +406,7 @@ impl Reply {
                     let draft = &self.messages[item];
                     let start = positions[item];
                     positions[item] = end;
-                    let text = match draft.completed.as_deref() {
+                    let text = match draft.body(retain_drafts) {
                         Some(text) if text != draft.streamed => {
                             if start == 0 {
                                 text
@@ -310,7 +415,6 @@ impl Reply {
                             }
                         }
                         Some(_) => &draft.streamed[start..end],
-                        None if retain_drafts => &draft.streamed[start..end],
                         None => "",
                     };
                     if text.is_empty() {
@@ -400,16 +504,17 @@ mod tests {
         );
         reply.complete_message("final".to_owned(), "Final", Some(FinalAnswer));
 
-        let (mut before, retain_drafts) =
-            Reply::from_pending_draft(reply.pending_draft(false).unwrap()).unwrap();
+        let (mut before, retention) =
+            Reply::from_pending_draft(reply.pending_draft(DraftRetention::default()).unwrap())
+                .unwrap();
         let mut after = before.take_following(
             &["partial", "after-tool", "final"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
         );
-        assert!(before.seal(retain_drafts));
-        assert!(after.seal(retain_drafts));
+        assert!(before.seal(retention.for_original_input()));
+        assert!(after.seal(retention.for_turn));
         assert_eq!(before.output.answer, "Progress 🧭\n\nLegacy");
         assert_eq!(before.output.activity_offsets, [9]);
         assert_eq!(

@@ -628,6 +628,10 @@ fn endpoint_for_known_model_prefers_model_config_over_global_fallback() {
 
 #[test]
 fn registry_identifiers_resolve_to_their_owning_entry() {
+    // Keep the HOME-backed registry stable while checking identifier round trips.
+    let _env_lock = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     // Renaming or re-platforming an entry silently breaks every caller that still spells the old
     // identifier (config `ai.model.default`, `/model <selector>`, disabled-model lists). All
     // identifiers used here come from the registry itself, so the guard survives config churn.

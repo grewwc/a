@@ -4958,6 +4958,65 @@ test("Changes staging: 409 reloads the scoped inventory, preserves remaining che
   assert.equal(bulk.textContent, "Add (0)");
 });
 
+test("Changes actions: Add Unstage and Delete prefer per-file credentials with a legacy fallback", async () => {
+  for (const action of ["stage", "unstage", "revert"]) {
+    const side = action === "unstage" ? "staged" : "unstaged";
+    const statuses = action === "unstage"
+      ? { staged_status: "A", worktree_status: null }
+      : { staged_status: null, worktree_status: "A" };
+    const first = file("read-first", "first.txt", { ...statuses, action_id: "action:first", untracked: true });
+    const legacy = file("read-legacy", "legacy.txt", { ...statuses, untracked: true });
+    const list = scopedManifest(mainScope, [first, legacy]);
+    const after = scopedManifest(mainScope, [], { revision: "after action" });
+    const prompts = [];
+    const h = await opened({ list, confirm: (prompt) => { prompts.push(prompt); return true; }, respond: ({ path, method }) => {
+      if (path === scopesPath()) return reply(catalog(mainScope));
+      if (method === "POST" && path === stagePath(action)) return reply(after);
+    } });
+    await settle();
+    checkStageRow(stageAll(h, side));
+    if (action === "revert") stageRow(h, side).revert.dispatch("click");
+    else stageBulk(h, side).dispatch("click");
+    assertStageRequest(h, action, { scope: mainScope.id, revision: list.revision, ids: [first.action_id, legacy.id] });
+    assert.equal(prompts.length, action === "revert" ? 1 : 0);
+    await settle();
+    assert.equal(sideRows(h, side).length, 0);
+  }
+});
+
+test("Changes revert: a stale untracked target refreshes credentials and requires another confirmation", async () => {
+  const result = deferred(), reload = deferred(), prompts = [];
+  const loose = file("old-read-id", "loose.txt", { staged_status: null, worktree_status: "A", untracked: true, action_id: "action:old" });
+  const list = scopedManifest(mainScope, [loose]);
+  const fresh = scopedManifest(mainScope, [{ ...loose, id: "fresh-read-id", action_id: "action:fresh" }], { revision: "fresh revision" });
+  const removed = scopedManifest(mainScope, [], { revision: "after delete" });
+  let writes = 0;
+  const h = await opened({ list, confirm: (prompt) => { prompts.push(prompt); return true; }, respond: ({ path }) => {
+    if (path === stagePath("revert")) return writes++ ? reply(removed) : result.promise;
+    if (path === scopedListPath(mainScope)) return reload.promise;
+  } });
+  await settle();
+  const before = h.calls.length;
+  stageRow(h, "unstaged").revert.dispatch("click");
+  assert.equal(prompts.length, 1);
+  assertStageRequest(h, "revert", { scope: mainScope.id, revision: list.revision, ids: [loose.action_id] });
+  result.resolve(reply({ code: "changes_stale" }, 409));
+  await settle();
+  assert.deepEqual(h.calls.slice(before).map(({ method, path }) => [method, path]), [
+    ["POST", stagePath("revert")], ["GET", scopedListPath(mainScope)],
+  ]);
+  reload.resolve(reply(fresh));
+  await settle();
+  assert.equal(writes, 1, "a refresh never repeats the deletion");
+  assert.equal(prompts.length, 1);
+  stageRow(h, "unstaged").revert.dispatch("click");
+  assert.equal(prompts.length, 2, "retry must confirm the current target again");
+  assert.match(prompts[1], /Delete untracked file loose\.txt/);
+  assertStageRequest(h, "revert", { scope: mainScope.id, revision: fresh.revision, ids: [fresh.files[0].action_id] }, 2);
+  await settle();
+  assert.equal(sideRows(h, "unstaged").length, 0);
+});
+
 test("Changes staging: a cwd conflict shows the server error after reloading", async () => {
   const item = file("one", "note.txt", { staged_status: null, worktree_status: "M" });
   const list = scopedManifest(mainScope, [item]);

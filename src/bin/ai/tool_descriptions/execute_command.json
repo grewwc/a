@@ -16,12 +16,12 @@
       },
       "input": {
         "type": "string",
-        "description": "Text sent verbatim to stdin after spawn, up to 16 KiB. Include a newline for line-oriented prompts. Omit or pass an empty string for no input. In a PTY, closing the writer does not send EOF; send `\\u0004` (Ctrl-D) for programs that need EOF. Do not send secrets: input is recorded in tool call history.",
+        "description": "Verbatim stdin, up to 16 KiB of UTF-8 bytes. Add a newline for line-oriented prompts; omit or use an empty string for none. PTY writer closure does not send EOF; use `\\u0004` (Ctrl-D). Do not send secrets: input is recorded in tool history.",
         "maxLength": 16384
       },
       "timeout": {
         "type": "integer",
-        "description": "Blocking timeout: 60s by default; configured bounds apply. For a spawned command, expiry terminates the process group and returns any captured output; it does not undo changes. The internal `zip`/`unzip` fallback reports a timeout without partial output.",
+        "description": "Blocking timeout (default 60s; configured bounds apply), not a persistent-session lifetime. External process groups are killed on expiry; captured output is returned, changes are not undone.",
         "minimum": 1,
         "maximum": 300
       },

@@ -4641,7 +4641,9 @@ async function submitChangesStage(view, side, file = null, overrideAction = null
     setChangesStageNotice(`${group.label} at most ${CHANGES_STAGE_BATCH_LIMIT} files at once.`, true);
     return;
   }
-  const ids = targets.map((row) => row.id);
+  // Per-file credentials tolerate unrelated edits; older servers still use
+  // revision-bound read IDs and keep their strict snapshot policy.
+  const ids = targets.map((row) => row.action_id || row.id);
 
   const snapshot = view.list, scope = view.scope?.id, dir = view.dir, scopeKey = changesStageScope(view);
   const scopePath = activeChangesScope(view)?.path;
@@ -19053,13 +19055,27 @@ function applyUserBubbleSkills(bubble, names) {
   }
   bubble.insertBefore(list, bubble.firstChild || null);
 }
-function findUserHistoryIndex(messages, histTotal, prompt, minIndex) {
+function findUserHistoryIndex(messages, histTotal, prompt, minIndex, committedId = null) {
   const matches = historyUserPromptMatcher(prompt, skillCommandText(prompt));
   const base = Math.max(0, (histTotal || messages.length) - messages.length);
+  const committed = Number(committedId);
+  if (Number.isSafeInteger(committed) && committed > 0) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (message?.role === "user" && !isRuntimeSyntheticUser(message)
+          && Number(message.message_id) === committed) return base + i;
+    }
+    return null;
+  }
   for (let i = messages.length - 1; i >= 0; i--) {
     const index = base + i;
     if (index < minIndex) break;
-    if (matches(messages[i])) return index;
+    if (!matches(messages[i])) continue;
+    // Current servers stamp the committed row's message ID on the live bubble.
+    // Without that ID a text match can only be an older turn's repeated
+    // prompt; treating it as this submission would rewind the wrong turn.
+    if (Number.isSafeInteger(messages[i].message_id) && messages[i].message_id > 0) continue;
+    return index;
   }
   return null;
 }
@@ -19077,7 +19093,9 @@ function addLiveUserBubble(text, prompt, targetSession, minIndex, images = [], s
       const res = await api("/sessions/" + targetSession + "/history?limit=201");
       const messages = await res.json();
       const histTotal = Number(res.headers.get("x-history-total")) || messages.length;
-      const index = findUserHistoryIndex(messages, histTotal, prompt, minIndex);
+      const committedId = Number(d.dataset.messageId);
+      const index = findUserHistoryIndex(messages, histTotal, prompt, minIndex,
+        Number.isSafeInteger(committedId) && committedId > 0 ? committedId : null);
       if (index === null) { note("rewind is available once this input reaches history"); return; }
       d.dataset.historyIndex = String(index);
       await rewindTo(index, text, targetSession);
@@ -19188,13 +19206,25 @@ function concealRewoundView(sid, base, index, epoch, live, inputs) {
     if (Number.isFinite(value) && (exact ? value === index : value >= index)) return true;
     return Array.from(node.children || []).some((child) => hasCanonicalIndex(child, exact));
   };
+  const hasHistoryIndex = (node) => {
+    if (Number(node.dataset?.historyIndex) === index) return true;
+    return Array.from(node.children || []).some((child) => hasHistoryIndex(child));
+  };
   let start = children.findIndex((row) => hasCanonicalIndex(row, true));
+  // A live bubble has no canonical row until history covers it. Its own
+  // history index locates the mounted row instead of falling back to an
+  // unrelated pending row near the start of the transcript.
+  if (start < 0) start = children.findIndex((row) => hasHistoryIndex(row));
   if (start < 0) start = children.findIndex((row) => hasCanonicalIndex(row, false));
   const tail = new Set(start < 0 ? [] : children.slice(start));
   const include = (node) => {
     if (!node) return;
     while (node.parentNode && node.parentNode !== root) node = node.parentNode;
-    if (node.parentNode === root) tail.add(node);
+    if (node.parentNode !== root) return;
+    // A stale pending row that predates the anchor belongs to the kept
+    // history; letting it join the tail would conceal rows the rewind keeps.
+    if (start >= 0 && children.indexOf(node) < start) return;
+    tail.add(node);
   };
   include(live?.box);
   for (const input of inputs) include(input.row);
