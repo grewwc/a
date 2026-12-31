@@ -1013,7 +1013,7 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
 .msg.md .li > span:not(.bullet) { min-width:0; overflow-wrap:anywhere; }
 .msg.md blockquote { margin:4px 0; padding:2px 0 2px 8px; border-left:3px solid var(--line); color:var(--dim); }
 .msg.md hr { border:0; border-top:1px solid var(--line); margin:8px 0; }
-.msg.md a { color:var(--acc); }
+.msg.md a[href] { color:var(--acc); }
 .msg.md .file-reference { text-decoration:underline; text-decoration-style:dotted; text-underline-offset:3px; overflow-wrap:anywhere; }
 #file-preview { position:fixed; width:min(1100px,85vw); height:min(840px,80dvh); max-width:none; max-height:none; overflow:hidden; padding:0; border:1px solid var(--line); border-radius:14px; background:var(--panel); color:var(--fg); box-shadow:var(--shadow-panel); }
 #file-preview::backdrop { background:rgba(0,0,0,.5); }
@@ -6425,18 +6425,20 @@ const mdLink = (label, url) => {
   }
   return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
 };
-const mdText = (s) => s
-  .replace(/\*\*([^*\n]+?)\*\*/g, "<b>$1</b>")
-  .replace(/~~([^~\n]+?)~~/g, "<s>$1</s>")
-  .replace(/\*([^\s*][^*\n]*?)\*/g, "<i>$1</i>")
+const mdText = (s, links = true) => {
+  const styled = s.replace(/\*\*([^*\n]+?)\*\*/g, "<b>$1</b>")
+    .replace(/~~([^~\n]+?)~~/g, "<s>$1</s>")
+    .replace(/\*([^\s*][^*\n]*?)\*/g, "<i>$1</i>");
+  if (!links || !styled.includes("http")) return styled;
   // Parens inside a link destination are balanced, so a URL like wiki/Foo_(bar)
   // does not end the link at the first ")".
-  .replace(/!\[([^\]\n]+?)\]\((https?:\/\/(?:[^()\s]|\([^()\s]*\))+)\)/g,
-    (_all, label, url) => '<span class="media-image"><a href="' + url + '" target="_blank" rel="noopener noreferrer">' +
-      '<img src="' + url + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"></a>' +
-      '<span class="media-caption">' + label + '</span></span>')
-  .replace(/\[([^\]\n]+?)\]\((https?:\/\/(?:[^()\s]|\([^()\s]*\))+)\)/g, (_all, label, url) => mdLink(label, url))
-  .replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, (_all, url) => mdLink(url, url));
+  return styled.replace(/!\[([^\]\n]+?)\]\((https?:\/\/(?:[^()\s]|\([^()\s]*\))+)\)/g,
+      (_all, label, url) => '<span class="media-image"><a href="' + url + '" target="_blank" rel="noopener noreferrer">' +
+        '<img src="' + url + '" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"></a>' +
+        '<span class="media-caption">' + label + '</span></span>')
+    .replace(/\[([^\]\n]+?)\]\((https?:\/\/(?:[^()\s]|\([^()\s]*\))+)\)/g, (_all, label, url) => mdLink(label, url))
+    .replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, (_all, url) => mdLink(url, url));
+};
 // Protect code and backslash escapes without splitting enclosing emphasis into
 // separate fragments. A backslash before ASCII punctuation is Markdown syntax,
 // so `\"` displays one quote instead of a visible escape; it is slotted before
@@ -6461,10 +6463,9 @@ function parseFileReference(destination) {
 function fileReferenceMarkup(reference, label) {
   const suffix = reference.line ? ":" + reference.line + (reference.end !== reference.line ? "-" + reference.end : "") : "";
   const name = reference.path.split("/").pop() || reference.path;
-  return '<a class="file-reference" href="#file-preview" data-file-path="' + esc(reference.path) + '"' +
+  return '<a data-file-path="' + esc(reference.path) + '"' +
     (reference.line ? ' data-file-line="' + reference.line + '" data-file-end="' + reference.end + '"' : "") +
-    ' title="' + esc(reference.path + suffix) + '" aria-haspopup="dialog">' +
-    (label || esc(name)) + esc(suffix) + '</a>';
+    ' title="' + esc(reference.path + suffix) + '">' + (label || esc(name)) + esc(suffix) + '</a>';
 }
 const mdInline = (src, fileReferences = true) => {
   // Whitespace keeps a slot out of URL attributes.
@@ -6478,37 +6479,41 @@ const mdInline = (src, fileReferences = true) => {
   };
   // Slot complete links before emphasis and code parsing so path punctuation
   // and generated attributes cannot become Markdown or executable markup.
-  let text = src.replace(/`[^`]+`|(?<!\\)!?\[([^\]\n]+?)\]\((<[^<>\n]+>|(?:[^()\s]|\([^()\n]*\))+)\)/g, (raw, label, destination) => {
-    if (!fileReferences || !label || raw.startsWith("!")) return raw;
-    const reference = parseFileReference(destination);
-    if (!reference) return raw;
-    // The path is available in the tooltip; long absolute labels stay compact.
-    const compact = label === destination || label === reference.path ? null : mdText(esc(label.replace(/^`([^`]+)`$/, "$1")));
-    const suffix = reference.line ? ":" + reference.line + (reference.end !== reference.line ? "-" + reference.end : "") : "";
-    return save(fileReferenceMarkup(reference, compact?.endsWith(esc(suffix)) && suffix ? compact.slice(0, -esc(suffix).length) : compact));
-  });
+  let text = src;
+  if (fileReferences && src.includes("](")) {
+    text = src.replace(/`[^`]+`|(?<!\\)!?\[([^\]\n]+?)\]\((<[^<>\n]+>|(?:[^()\s]|\([^()\n]*\))+)\)/g, (raw, label, destination) => {
+      if (!label || raw.startsWith("!")) return raw;
+      const reference = parseFileReference(destination);
+      if (!reference) return raw;
+      // The path is available in the tooltip; long absolute labels stay compact.
+      const compact = label === destination || label === reference.path ? null : mdText(esc(label.replace(/^`([^`]+)`$/, "$1")), false);
+      const suffix = reference.line ? ":" + reference.line + (reference.end !== reference.line ? "-" + reference.end : "") : "";
+      return save(fileReferenceMarkup(reference, compact?.endsWith(esc(suffix)) && suffix ? compact.slice(0, -esc(suffix).length) : compact));
+    });
+  }
   text = text.replace(/`([^`]+)`/g, (_, code) => {
-    const reference = fileReferences && parseFileReference(code);
+    const reference = fileReferences && /[:#]/.test(code) && parseFileReference(code);
     return save(reference?.line ? fileReferenceMarkup(reference) : "<code>" + esc(code) + "</code>");
   });
   // Bare scripts belong to single-letter prose symbols, not identifier tails
   // or paths. Keep links, HTML source, escapes and remaining code spans opaque;
   // slots preserve enclosing emphasis without exposing generated tags to it.
-  text = text.replace(
-    /!?\[[^\]\n]+?\]\((?:[^()\s]|\([^()\s]*\))+\)|https?:\/\/[^\s]+|<[^>\n]*>|\\.|`[^`\n]*`|`[^\n]*$|(?<![\w./\\@-])([A-Za-z])([_^])(?:\{([A-Za-z0-9]+)\}|([A-Za-z0-9]))(?![\w/^@-]|\.\w|\\[\w\\./])/g,
-    (raw, base, marker, braced, single) => {
-      if (!base) return raw;
-      const tag = marker === "_" ? "sub" : "sup";
-      const slot = key + slots.length + "\uE001";
-      slots.push(base + "<" + tag + ">" + (braced || single) + "</" + tag + ">");
-      return slot;
-    });
+  if (/[_^]/.test(text)) {
+    text = text.replace(
+      /!?\[[^\]\n]+?\]\((?:[^()\s]|\([^()\s]*\))+\)|https?:\/\/[^\s]+|<[^>\n]*>|\\.|`[^`\n]*`|`[^\n]*$|(?<![\w./\\@-])([A-Za-z])([_^])(?:\{([A-Za-z0-9]+)\}|([A-Za-z0-9]))(?![\w/^@-]|\.\w|\\[\w\\./])/g,
+      (raw, base, marker, braced, single) => {
+        if (!base) return raw;
+        const tag = marker === "_" ? "sub" : "sup";
+        return save(base + "<" + tag + ">" + (braced || single) + "</" + tag + ">");
+      });
+  }
   text = text.replace(/\\([!"#$%&'()*+,\-.\/:;<=>?@\[\\\]^_`{|}~])/g, (_, ch) => {
     const slot = key + slots.length + "\uE001";
     slots.push(esc(ch));
     return slot;
   });
-  return mdText(esc(text)).replace(new RegExp(key + "(\\d+)\uE001", "g"), (_, n) => slots[Number(n)]);
+  const rendered = mdText(esc(text));
+  return slots.length ? rendered.replace(new RegExp(key + "(\\d+)\uE001", "g"), (_, n) => slots[Number(n)]) : rendered;
 };
 const MAX_INLINE_SVG_CHARS = 200000;
 const MAX_HTML_PREVIEW_CHARS = 300000;
@@ -6952,7 +6957,7 @@ function setPreviewView(preview, view) {
 function handlePreviewClick(event) {
   const target = event.target;
   if (!target || !target.closest) return;
-  const fileLink = target.closest("[data-file-path]");
+  const fileLink = target.closest("a[href][data-file-path]");
   if (fileLink?.dataset?.filePath) { event.preventDefault(); void openFilePreview(fileLink); return; }
   const copyButton = target.closest("[data-copy-code]");
   if (copyButton) { copyNearbyCode(copyButton); return; }
@@ -6968,6 +6973,70 @@ function handlePreviewClick(event) {
 }
 // BEGIN file preview
 let filePreviewRequest = null;
+const FILE_REFERENCE_BATCH_SIZE = 64;
+const pendingFileReferences = new Set(), checkingFileReferences = new WeakSet();
+function fileReferenceSession(node) {
+  return node.closest("[data-message-session]")?.dataset.messageSession || sessionId;
+}
+function filePreviewEndpoint(sid) {
+  return "/sessions/" + encodeURIComponent(sid) + "/file-preview";
+}
+function queueFileReferences(root) {
+  const queued = pendingFileReferences.size;
+  for (const node of root.querySelectorAll?.("a[data-file-path]:not([href])") || []) {
+    if (!checkingFileReferences.has(node)) pendingFileReferences.add(node);
+  }
+  if (!queued && pendingFileReferences.size) queueMicrotask(checkFileReferences);
+}
+async function checkFileReferences() {
+  const displaySid = sessionId, sessions = new Map();
+  for (const node of pendingFileReferences) {
+    if (!displaySid || !node.isConnected) continue;
+    const sid = fileReferenceSession(node), path = node.dataset.filePath;
+    if (!sessions.has(sid)) sessions.set(sid, new Map());
+    const paths = sessions.get(sid);
+    if (!paths.has(path)) paths.set(path, []);
+    paths.get(path).push(node);
+  }
+  pendingFileReferences.clear();
+  if (!sessions.size) return;
+  const connection = currentSessionConnection();
+  const current = () => displaySid === sessionId && connection === currentSessionConnection();
+  for (const [sid, paths] of sessions) {
+    const names = [...paths.keys()], endpoint = filePreviewEndpoint(sid);
+    for (let start = 0; start < names.length; start += FILE_REFERENCE_BATCH_SIZE) {
+      if (!current()) return;
+      const batch = names.slice(start, start + FILE_REFERENCE_BATCH_SIZE);
+      const nodes = batch.map((path) => paths.get(path));
+      for (const node of nodes.flat()) checkingFileReferences.add(node);
+      try {
+        const resolved = await withReadDeadline(endpoint, NETWORK_READ_TIMEOUT_MS, async (signal) =>
+          (await api(endpoint, { method: "POST", body: JSON.stringify(batch), signal })).json());
+        if (!current()) return;
+        if (!Array.isArray(resolved) || resolved.length !== batch.length) continue;
+        for (const [i, group] of nodes.entries()) {
+          for (const node of group) {
+            if (!node.isConnected || fileReferenceSession(node) !== sid) continue;
+            const path = resolved[i];
+            if (typeof path === "string" && path) {
+              node.className = "file-reference";
+              node.title = path + node.title.slice(batch[i].length);
+              node.dataset.filePath = path;
+              node.setAttribute("aria-haspopup", "dialog");
+              node.href = "#file-preview";
+            } else if (path === null) {
+              node.removeAttribute("data-file-path");
+            }
+          }
+        }
+      } catch (_) {
+        // Leave citations readable while the server is unreachable.
+      } finally {
+        for (const node of nodes.flat()) checkingFileReferences.delete(node);
+      }
+    }
+  }
+}
 function clampFilePreviewGeometry(rect, width = window.innerWidth, height = window.innerHeight) {
   const gap = 12, maxWidth = Math.max(1, width - gap * 2), maxHeight = Math.max(1, height - gap * 2);
   const w = Math.max(Math.min(360, maxWidth), Math.min(maxWidth, rect.width));
@@ -7103,7 +7172,7 @@ async function openFilePreview(trigger) {
   if (!reference.path || !sessionId) return;
   closeFilePreview();
   const dialog = $("file-preview"), status = $("file-preview-status"), copy = $("file-preview-copy");
-  const request = { sid: trigger.closest?.("[data-message-session]")?.dataset.messageSession || sessionId,
+  const request = { sid: fileReferenceSession(trigger),
     connection: currentSessionConnection(), controller: new AbortController(), trigger };
   // A displayed reply from another session uses its own file-access scope.
   request.displaySid = sessionId;
@@ -7126,7 +7195,7 @@ async function openFilePreview(trigger) {
   try {
     const query = new URLSearchParams({ path: reference.path });
     if (reference.line) query.set("line", String(reference.line));
-    const data = await readJsonWithDeadline("/sessions/" + encodeURIComponent(request.sid) + "/file-preview?" + query,
+    const data = await readJsonWithDeadline(filePreviewEndpoint(request.sid) + "?" + query,
       NETWORK_READ_TIMEOUT_MS, request.controller.signal);
     if (!currentFilePreview(request)) return;
     $("file-preview-title").textContent = data.path;
@@ -7382,6 +7451,9 @@ function nativeFeatures() {
 // Protect TeX before Markdown can interpret its stars, pipes, or newlines.
 // Slots are collision-free and restored only in text, never in code or URLs.
 function protectMath(src) {
+  if (!src.includes("$") && !src.includes("\\[") && !src.includes("\\(")) {
+    return { source: src, restore: (html) => html, displayLine: () => null };
+  }
   // A space prevents a slot from turning an invalid URL into a Markdown link.
   let key = "\uE000math ";
   while (src.includes(key)) key += "X";
@@ -10854,6 +10926,7 @@ function decorateAndLoad(root) {
   decorateDesktopLightCode(root);
   decorateMath(root);
   decorateMedia(root);
+  queueFileReferences(root);
   loadPreviews(root);
 }
 function showViewer(url) {

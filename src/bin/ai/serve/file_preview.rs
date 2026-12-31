@@ -1,7 +1,7 @@
 //! Confined source excerpts, separate from the session media route.
 
 use std::{
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsStr},
     fs::File,
     io::{self, Read},
     os::unix::{
@@ -16,6 +16,7 @@ use super::*;
 
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
+const MAX_CHECK_PATHS: usize = 64;
 const DEFAULT_LINES: usize = 200;
 const CONTEXT_LINES: usize = 100;
 
@@ -39,6 +40,7 @@ enum Reject {
     BadLine,
     Forbidden,
     Missing,
+    Ambiguous,
     TooLarge,
     NotText,
     Unavailable,
@@ -62,6 +64,10 @@ impl Reject {
             Self::Missing => (
                 StatusCode::NOT_FOUND,
                 "source file or session was not found",
+            ),
+            Self::Ambiguous => (
+                StatusCode::CONFLICT,
+                "multiple tracked files have that name; use a path from the working directory",
             ),
             Self::TooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -92,7 +98,7 @@ fn private_response(mut response: Response) -> Response {
     response
 }
 
-/// The session lock covers the root snapshot and the bounded descriptor read.
+/// Read the current file using a snapshot of the session's cwd and grants.
 pub(super) async fn get_session_file_preview(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -115,16 +121,47 @@ pub(super) async fn get_session_file_preview(
             _ => return private_response(Reject::BadLine.response()),
         },
     };
-    let lock = session_lock(&state, &id).await;
-    let guard = lock.lock_owned().await;
     let result = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
         let scope = SourceScope::new(&state, &id)?;
         scope.preview(&query.path, line)
     })
     .await;
     private_response(match result {
         Ok(Ok(preview)) => Json(preview).into_response(),
+        Ok(Err(error)) => error.response(),
+        Err(_) => Reject::Unavailable.response(),
+    })
+}
+
+pub(super) async fn resolve_session_file_references(
+    State(state): State<ServeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(paths): Json<Vec<String>>,
+) -> Response {
+    if let Err(error) = check_auth(&state, &headers) {
+        return private_response(error.into_response());
+    }
+    if SessionStore::validate_session_id(&id).is_err()
+        || !(1..=MAX_CHECK_PATHS).contains(&paths.len())
+    {
+        return private_response(Reject::BadPath.response());
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let scope = SourceScope::new(&state, &id)?;
+        let mut tracked = None;
+        let resolved = paths
+            .iter()
+            .map(|path| {
+                let (path, _) = scope.open_reference(path, &mut tracked).ok()?;
+                path.into_os_string().into_string().ok()
+            })
+            .collect::<Vec<_>>();
+        Ok::<_, Reject>(resolved)
+    })
+    .await;
+    private_response(match result {
+        Ok(Ok(resolved)) => Json(resolved).into_response(),
         Ok(Err(error)) => error.response(),
         Err(_) => Reject::Unavailable.response(),
     })
@@ -154,15 +191,17 @@ impl SourceScope {
             .map_err(|_| Reject::Unavailable)?
             .get(id)
             .map(|entry| entry.current.clone());
-        // Never grant the daemon cwd when a session's recorded cwd has vanished.
-        if let Some(path) = served.as_ref().or(recorded.as_ref())
-            && (!path.is_absolute() || !path.is_dir())
-        {
+        // Resolve the selected cwd once so a concurrent /cd cannot change it.
+        let cwd = match served.or(recorded) {
+            Some(path) if path.is_absolute() => path,
+            Some(_) => return Err(Reject::Unavailable),
+            None => std::env::current_dir().map_err(|_| Reject::Unavailable)?,
+        }
+        .canonicalize()
+        .map_err(|_| Reject::Unavailable)?;
+        if !cwd.is_dir() {
             return Err(Reject::Unavailable);
         }
-        let cwd = session_cwd_with_recorded(state, id, recorded.as_deref())
-            .canonicalize()
-            .map_err(|_| Reject::Unavailable)?;
         let config = store
             .read_session_serve_config(id)
             .map_err(|_| Reject::Unavailable)?;
@@ -229,7 +268,11 @@ impl SourceScope {
                 }))
     }
 
-    fn preview(&self, raw: &str, line: Option<usize>) -> Result<SourcePreview, Reject> {
+    fn open_reference(
+        &self,
+        raw: &str,
+        tracked: &mut Option<Vec<u8>>,
+    ) -> Result<(PathBuf, File), Reject> {
         if raw.trim().is_empty() || raw.len() > MAX_PATH_BYTES || raw.contains('\0') {
             return Err(Reject::BadPath);
         }
@@ -250,7 +293,54 @@ impl SourceScope {
         } else {
             self.cwd.join(path)
         };
-        if !self.allowed(&absolute) {
+        match self.open_confined(&absolute) {
+            Err(Reject::Missing) if !raw.contains('/') => {
+                self.open_basename(raw.as_bytes(), tracked)
+            }
+            result => result.map(|file| (absolute, file)),
+        }
+    }
+
+    fn open_basename(
+        &self,
+        name: &[u8],
+        tracked: &mut Option<Vec<u8>>,
+    ) -> Result<(PathBuf, File), Reject> {
+        let paths = tracked.get_or_insert_with(|| {
+            open_directory(&self.cwd)
+                .ok()
+                .and_then(super::changes::tracked_source_paths)
+                .unwrap_or_default()
+        });
+        let mut found = None;
+        for path in paths.split(|byte| *byte == 0) {
+            let relative = FsPath::new(OsStr::from_bytes(path));
+            if relative.file_name().map(OsStrExt::as_bytes) != Some(name)
+                || !relative
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+            {
+                continue;
+            }
+            let absolute = self.cwd.join(relative);
+            if !self.allowed(&absolute) {
+                continue;
+            }
+            let file = match self.open_confined(&absolute) {
+                Ok(file) => file,
+                Err(Reject::Missing) => continue,
+                Err(error) => return Err(error),
+            };
+            if found.is_some() {
+                return Err(Reject::Ambiguous);
+            }
+            found = Some((absolute, file));
+        }
+        found.ok_or(Reject::Missing)
+    }
+
+    fn open_confined(&self, absolute: &FsPath) -> Result<File, Reject> {
+        if !self.allowed(absolute) {
             return Err(Reject::Forbidden);
         }
         let root = self
@@ -264,7 +354,11 @@ impl SourceScope {
             return Err(Reject::NotText);
         }
         let directory = open_directory(root).map_err(classify_io)?;
-        let mut file = open_source(&directory, relative)?;
+        open_source(&directory, relative)
+    }
+
+    fn preview(&self, raw: &str, line: Option<usize>) -> Result<SourcePreview, Reject> {
+        let (absolute, mut file) = self.open_reference(raw, &mut None)?;
         let mut bytes = Vec::new();
         // The read remains bounded even if the file grows after fstat.
         (&mut file)
@@ -502,6 +596,98 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn file_preview_returns_while_turn_holds_session_lock() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.cwd.join("main.rs"), "fn main() {}\n").unwrap();
+        let lock = session_lock(&fixture.state, "preview").await;
+        let _turn_guard = lock.lock().await;
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fixture.call(
+                "preview",
+                "path=main.rs&line=1",
+                Some("Bearer preview-test"),
+            ),
+        )
+        .await
+        .expect("file preview should return before the turn releases the session lock");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json(response).await["content"], "fn main() {}\n");
+    }
+
+    #[tokio::test]
+    async fn file_preview_resolves_existing_citations_without_guessing_between_tracked_matches() {
+        let fixture = Fixture::new();
+        for dir in ["package", "other"] {
+            std::fs::create_dir(fixture.cwd.join(dir)).unwrap();
+            std::fs::write(fixture.cwd.join(dir).join("duplicate.py"), "value = 1\n").unwrap();
+        }
+        let settings = fixture.cwd.join("package/settings.py");
+        std::fs::write(&settings, "configured = True\n").unwrap();
+        std::fs::write(fixture.cwd.join("root.py"), "untracked = True\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "--", "package", "other"]] {
+            let output = std::process::Command::new("git")
+                .current_dir(&fixture.cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output);
+        }
+        let lock = session_lock(&fixture.state, "preview").await;
+        let _turn_guard = lock.lock().await;
+        let paths = [
+            "settings.py",
+            "package/settings.py",
+            "./settings.py",
+            "duplicate.py",
+            "root.py",
+            "missing.py",
+            "../grant/extra.rs",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer preview-test"),
+        );
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            resolve_session_file_references(
+                State(fixture.state.clone()),
+                headers,
+                Path("preview".into()),
+                Json(paths),
+            ),
+        )
+        .await
+        .expect("reference validation should return while the turn holds the session lock");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json(response).await,
+            serde_json::json!([
+                settings,
+                settings,
+                null,
+                null,
+                fixture.cwd.join("root.py"),
+                null,
+                null
+            ]),
+        );
+        let scope = fixture.scope();
+        assert_eq!(
+            scope.preview("settings.py", Some(1)).unwrap().path,
+            settings.to_str().unwrap()
+        );
+        assert_eq!(
+            scope.preview("duplicate.py", None).unwrap_err(),
+            Reject::Ambiguous
+        );
     }
 
     #[tokio::test]

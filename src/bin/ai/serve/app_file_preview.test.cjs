@@ -30,6 +30,7 @@ class Node {
   set textContent(value) { this.text = value; this.children = []; }
   get classList() { return { add: (name) => { this.className += " " + name; } }; }
   setAttribute(key, value) { this.attributes[key] = value; }
+  removeAttribute(key) { if (key === "data-file-path") delete this.dataset.filePath; }
   append(...nodes) { for (const node of nodes) this.appendChild(node); }
   appendChild(node) { if (node.fragment) this.children.push(...node.children); else this.children.push(node); return node; }
   focus() { this.focused = true; }
@@ -44,7 +45,7 @@ class Node {
   }
 }
 function harness() {
-  const nodes = new Map(), reads = [], copied = [], connection = {};
+  const nodes = new Map(), reads = [], checks = [], jobs = [], copied = [], connection = {};
   const get = (id) => { if (!nodes.has(id)) nodes.set(id, new Node()); return nodes.get(id); };
   const context = vm.createContext({
     console, AbortController, URLSearchParams, sessionId: "session-a", NETWORK_READ_TIMEOUT_MS: 5000,
@@ -54,34 +55,38 @@ function harness() {
     document: Object.assign(new EventSource(), { documentElement: { getAttribute: () => "light" }, createElement: () => new Node(),
       createDocumentFragment: () => Object.assign(new Node(), { fragment: true }) }),
     copyCodeText: async (text) => { copied.push(text); return true; },
+    queueMicrotask: (job) => jobs.push(job),
+    withReadDeadline: (_url, _timeout, read) => read(new AbortController().signal),
+    api: (url, opts) => new Promise((resolve) => checks.push({ url, opts, resolve: (data) => resolve({ json: async () => data }) })),
     readJsonWithDeadline: (url, timeout, signal) => new Promise((resolve, reject) => reads.push({ url, timeout, signal, resolve, reject })),
   });
   vm.runInContext(markdown, context);
   // Exercise the modal with the clipboard boundary substituted, not the DOM fallback.
   context.copyCodeText = async (text) => { copied.push(text); return true; };
-  return { context, get, reads, copied, render: (text, preserve = false) => context.renderMarkdown(text, false, false, preserve) };
+  return { context, get, reads, checks, jobs, copied, render: (text, preserve = false) => context.renderMarkdown(text, false, false, preserve) };
 }
 function trigger(path = "/workspace/src/main.rs", line = "12", end = line, sid = null) {
   const node = new Node();
   node.dataset = { filePath: path, fileLine: line, fileEnd: end };
+  node.title = path + ":" + line + (end === line ? "" : "-" + end);
   node.closest = () => sid ? { dataset: { messageSession: sid } } : null;
   return node;
 }
-test("local Markdown citations render compact links and line ranges", () => {
+test("local Markdown citations render compact inactive labels until checked", () => {
   const h = harness();
   const rendered = h.render("[main.rs](/workspace/src/main.rs:12-14) and [guide](src/guide.md#L3-L5)");
-  assert.match(rendered, /class="file-reference"/);
+  assert.doesNotMatch(rendered, /href="#file-preview"/);
   assert.match(rendered, /data-file-path="\/workspace\/src\/main.rs" data-file-line="12" data-file-end="14"/);
   assert.match(rendered, />main.rs:12-14<\/a>/);
   assert.match(rendered, /data-file-path="src\/guide.md" data-file-line="3" data-file-end="5"/);
   assert.match(rendered, />guide:3-5<\/a>/);
 });
-test("inline path citations are clickable, but ordinary code and fenced code stay literal", () => {
+test("inline path citations are candidates while ordinary code and fenced code stay literal", () => {
   const h = harness();
-  assert.match(h.render("`main.rs:2`"), />main.rs:2<\/a>/);
+  assert.match(h.render("`main.rs:2`"), /<a data-file-path="main.rs"[^>]*>main.rs:2<\/a>/);
   assert.match(h.render("`src/under_score.rs:4`"), /data-file-path="src\/under_score.rs"/);
-  assert.doesNotMatch(h.render("`main.rs` and `let x = 1;`"), /file-reference/);
-  assert.doesNotMatch(h.render("```rust\n[main.rs](/workspace/main.rs:2)\n```"), /file-reference/);
+  assert.doesNotMatch(h.render("`main.rs` and `let x = 1;`"), /data-file-path/);
+  assert.doesNotMatch(h.render("```rust\n[main.rs](/workspace/main.rs:2)\n```"), /data-file-path/);
 });
 test("path attributes and labels escape HTML, quotes, ampersands and angle destinations", () => {
   const h = harness();
@@ -91,23 +96,56 @@ test("path attributes and labels escape HTML, quotes, ampersands and angle desti
   assert.match(rendered, /data-file-path="\/workspace\/a b.rs"/);
   assert.doesNotMatch(rendered, /<img/);
   assert.match(h.render("[under_score.rs](/workspace/under_score.rs:4)"), />under_score.rs:4<\/a>/);
+  assert.match(h.render("[<https://example.org>](/workspace/main.rs:2)"), />&lt;https:\/\/example.org&gt;:2<\/a>/);
 });
 test("ordinary URLs and media stay browser links; unsafe schemes and invalid lines are not file links", () => {
   const h = harness();
   assert.match(h.render("[web](https://example.org/a_(b))"), /href="https:\/\/example.org\/a_\(b\)" target="_blank"/);
   assert.match(h.render("[audio](https://example.org/a.mp3)"), /<audio/);
   for (const destination of ["javascript:alert(1)", "file:///etc/passwd", "//host/a.rs:2", "/a.rs:0", "/a.rs:4-2", "/a.rs:9007199254740992", "mailto:a@b.rs"]) {
-    assert.doesNotMatch(h.render(`[file](${destination})`), /file-reference/, destination);
+    assert.doesNotMatch(h.render(`[file](${destination})`), /data-file-path/, destination);
   }
-  assert.doesNotMatch(h.render("\\[file](/workspace/main.rs:2)"), /file-reference/);
-  assert.doesNotMatch(h.render("![image](/workspace/image.png)"), /file-reference/);
+  assert.doesNotMatch(h.render("\\[file](/workspace/main.rs:2)"), /data-file-path/);
+  assert.doesNotMatch(h.render("![image](/workspace/image.png)"), /data-file-path/);
 });
 test("composer source-preserving rendering does not compact references or change code spans", () => {
   const h = harness();
   const rendered = h.render("[main.rs](/workspace/main.rs:2) `main.rs:2`", true);
-  assert.doesNotMatch(rendered, /file-reference/);
+  assert.doesNotMatch(rendered, /data-file-path/);
   assert.match(rendered, /\[main.rs\]\(\/workspace\/main.rs:2\)/);
   assert.match(rendered, /<code>main.rs:2<\/code>/);
+});
+test("citation checks batch unique paths and activate confirmed links in place", async () => {
+  const h = harness();
+  const first = trigger("settings.py", "1134", "1143", "source-session");
+  const second = trigger("settings.py", "1120", "1128", "source-session");
+  const missing = trigger("absent.py", "1", "1", "source-session");
+  h.context.queueFileReferences({ querySelectorAll: () => [first, second, missing] });
+  assert.equal(h.jobs.length, 1);
+  const pending = h.jobs.shift()();
+  assert.equal(first.href, undefined);
+  assert.equal(h.checks[0].url, "/sessions/source-session/file-preview");
+  assert.equal(h.checks[0].opts.method, "POST");
+  assert.deepEqual(JSON.parse(h.checks[0].opts.body), ["settings.py", "absent.py"]);
+  h.checks[0].resolve(["/workspace/aeolus_llm/settings.py", null]);
+  await pending;
+  assert.equal(first.href, "#file-preview");
+  assert.equal(first.attributes["aria-haspopup"], "dialog");
+  assert.equal(first.dataset.filePath, "/workspace/aeolus_llm/settings.py");
+  assert.equal(first.title, "/workspace/aeolus_llm/settings.py:1134-1143");
+  assert.equal(second.href, "#file-preview");
+  assert.equal(second.dataset.fileLine, "1120");
+  assert.equal(missing.href, undefined);
+  assert.equal(missing.dataset.filePath, undefined);
+});
+test("citation validation cannot link a reference after the displayed session changes", async () => {
+  const h = harness(), candidate = trigger("main.rs");
+  h.context.queueFileReferences({ querySelectorAll: () => [candidate] });
+  const pending = h.jobs.shift()();
+  h.context.sessionId = "session-b";
+  h.checks[0].resolve(["/workspace/main.rs"]);
+  await pending;
+  assert.equal(candidate.href, undefined);
 });
 test("preview reads the cited session endpoint and highlights the requested range as text", async () => {
   const h = harness(), link = trigger("/workspace/main.rs", "12", "13", "source-session");
@@ -164,7 +202,7 @@ test("click routing intercepts file references without changing ordinary links",
   const h = harness(), calls = [], link = trigger();
   h.context.openFilePreview = (node) => calls.push(node);
   let prevented = 0;
-  h.context.handlePreviewClick({ target: { closest: (selector) => selector === "[data-file-path]" ? link : null }, preventDefault: () => prevented++ });
+  h.context.handlePreviewClick({ target: { closest: (selector) => selector === "a[href][data-file-path]" ? link : null }, preventDefault: () => prevented++ });
   h.context.handlePreviewClick({ target: { closest: () => null }, preventDefault: () => prevented++ });
   assert.equal(prevented, 1);
   assert.deepEqual(calls, [link]);

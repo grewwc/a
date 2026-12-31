@@ -1624,7 +1624,7 @@ fn build_system_prompt(
     // ── Compressed-context recovery: folding is independent of search capability ──
     //    Keep the common marker/recovery contract resident even with a custom tool set.
     let search_overflow_guidance = if has_tool(available_tools, "search_overflow") {
-        "- For a consequential absence claim about past conversation or tool evidence that may have been compressed, search the relevant session archive with `search_overflow` (default `scope=all`); the visible context window alone cannot establish that absence. Claims about current source or external state should be checked against that object, not the session archive. Narrow with `file_pattern`, `kind` or `scope` only when the footer reports many hidden lines or lists files you do not need.\n- `search_overflow` returns verbatim excerpts with absolute file paths and line numbers. A `>b` hit only shares a CJK character pair and does not establish that the wording exists; confirm the full line with `read_file` on the listed absolute path before asserting a phrase is present."
+        "- For a consequential absence claim about past conversation or tool evidence that may have been compressed, search the relevant session archive with `search_overflow` (default `scope=all`); the visible context window alone cannot establish that absence. Claims about current source or external state should be checked against that object, not the session archive. Narrow with `file_pattern`, `kind` or `scope` only when the footer reports many hidden lines or lists files you do not need."
     } else {
         "- Re-read the original through the fold's exact source/file/archive locator with an available read/search tool. Do not invent locators or calls to unavailable tools; if no original can be read, keep omitted details unknown."
     };
@@ -1697,15 +1697,6 @@ fn build_system_prompt(
             "tool_discovery",
             discovery_lines,
         );
-    }
-
-    if has_tool(available_tools, "save_skill") {
-        let lines = vec![
-            "Create or update skills with `save_skill` (use `dry_run` for a preview), not `write_file` or another direct file editor: save_skill renders the manifest, owns the package layout, and rejects reserved paths.".to_string(),
-            "Bundle scripts, examples, references, and archives through `resources`; use `from` for existing files/directories (binary-safe) instead of inlining large or non-UTF-8 content.".to_string(),
-            "Set `executable: true` on inline scripts that must be runnable.".to_string(),
-        ];
-        push_tool_guidance_section(&mut b, ContextKind::Policy, "skill_authoring", lines);
     }
 
     if has_tool(available_tools, "knowledge_save") {
@@ -1828,10 +1819,7 @@ fn build_system_prompt(
         // apply_patch.
         let mut lines = Vec::new();
         lines.push(
-            "To run a script, dump intermediate data, or write a test fixture, create it with `write_file(temp=true)` first, then run it with `execute_command`; prefer this over inline `python -c '...'` for multi-line code or files you need to inspect/edit.".to_string(),
-        );
-        lines.push(
-            "Do NOT use `execute_command` to create temp files (`echo > /tmp/foo`, `python -c '...' > out.json`): files outside `write_file(temp=true)` accumulate. `execute_command` may `rm` only inside the session temp directory; allowed commands run directly against the real workspace, not a sandbox.".to_string(),
+            "Create multi-line scripts, test fixtures, and intermediate data with `write_file(temp=true)`, then run that path; do not use shell redirection or inline code to create scratch files. Commands run directly in the real workspace, not a sandbox, and may `rm` only inside the session temp directory.".to_string(),
         );
         lines.push(
             "Save content downloaded from the network in the session temp directory, not the current working directory. Reserve the destination with `write_file(temp=true)`, then pass the returned path to the downloader; use a project or user-selected path only when explicitly requested.".to_string(),
@@ -2685,7 +2673,7 @@ mod pure_prompt_tests {
     #[test]
     fn default_profile_prompt_bytes_are_unchanged() {
         // Update this golden value only for deliberate prompt changes.
-        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 10_122_745_281_341_230_282;
+        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 15_379_484_468_313_188_968;
         let prompt = render_turn(None, &[], &tools(FULL_TOOL_SET), &PromptContext::default());
         assert_eq!(
             stable_hash(without_environment_block(&prompt).as_bytes()),

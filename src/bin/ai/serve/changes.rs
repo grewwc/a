@@ -1689,6 +1689,28 @@ struct Git {
     deadline: Instant,
 }
 
+/// Collect a complete set of tracked paths beneath the pinned working directory.
+pub(super) fn tracked_source_paths(directory: File) -> Option<Vec<u8>> {
+    let git = Git {
+        deadline: Instant::now() + Duration::from_millis(500),
+    };
+    let output = git
+        .run(
+            git.in_directory(&Arc::new(directory)).args([
+                "-c",
+                "core.fsmonitor=false",
+                "ls-files",
+                "--cached",
+                "--deduplicate",
+                "-z",
+                "--",
+            ]),
+            STATUS_LIMIT,
+        )
+        .ok()?;
+    (output.code() == Some(0)).then_some(output.data.bytes)
+}
+
 struct GitOutput {
     status: Option<ExitStatus>,
     data: Bounded,

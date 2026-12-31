@@ -1201,14 +1201,14 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // type follow the viewport width and the badge shrinks to fit.
 // Proxy phase labels use muted metadata, and queue actions wrap at narrow widths.
 // The shared baseline includes dotted file citations and a movable, resizable
-// read-only source dialog without changes to existing palette tokens.
+// read-only source dialog. Only anchors with destinations use the link color.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(ruleValues(phoneApplicable, ".proxy-message-phase").color, "var(--dim)");
   assert.equal(ruleValues(phoneApplicable, "#sidequeuelist .side-note-actions")["flex-wrap"], "wrap");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "fbe06b07d1753e7dcf2d29ee45ac29137fbd0e4323b5dffeeb498530a4058e9b",
+    "fc1168abb8326eed5c3cf03b3ad5551aa812d53466151a885f3b0ff1bf72f08c",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -1218,7 +1218,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "fbe06b07d1753e7dcf2d29ee45ac29137fbd0e4323b5dffeeb498530a4058e9b",
+    "fc1168abb8326eed5c3cf03b3ad5551aa812d53466151a885f3b0ff1bf72f08c",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1527,8 +1527,9 @@ test("desktop pastel, math, plan/task cards and warm side-note metadata pin ever
     // Includes the header token-usage badge and its viewport-scaled phone
     // header geometry, sidebar group dividers, phone user cards, warm side-note
     // metadata, proxy activity and footer, Team backend columns, borderless
-    // inline code, shared phase/queue actions, enlarged math and file previews.
-    "0130edabe914a7f1590cb54289837acf45386e73625cd4f6ce9001dad446c354",
+    // inline code, shared phase/queue actions, enlarged math, movable file
+    // preview geometry, a visible resize grip, and link color for active links.
+    "fbde9fe4438b1707ed391f39b58445ae0087c60e1ca948cc6f2c5d8527df8946",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

@@ -1138,7 +1138,6 @@ fn system_prompt_bridges_compressed_context_recovery_with_search_overflow() {
     ));
     assert!(prompt.contains("the visible context window alone cannot establish that absence"));
     assert!(prompt.contains("Claims about current source or external state should be checked against that object, not the session archive"));
-    assert!(prompt.contains("verbatim excerpts"));
     assert!(prompt.contains("scope=all"));
     // Search-order guidance: the default scope is the starting point, and
     // narrowing is a response to a footer that reports hidden lines or
@@ -1148,14 +1147,13 @@ fn system_prompt_bridges_compressed_context_recovery_with_search_overflow() {
         "Narrow with `file_pattern`, `kind` or `scope` only when the footer reports many hidden lines"
     ));
     assert!(!prompt.contains("only as a last resort"));
-    // A >b marker only proves a shared CJK character pair, never that the
-    // wording exists; the model must verify the full line before asserting a
-    // phrase is present.
-    assert!(prompt.contains("does not establish that the wording exists"));
-    assert!(prompt.contains("confirm the full line with `read_file`"));
-    // The casing sentence lives in the tool's MARKER_LEGEND, which is emitted
-    // with every excerpt answer; repeating it in the resident prompt would
-    // duplicate instructions across prompts.
+    // Marker mechanics stay in the tool schema and MARKER_LEGEND, not the
+    // resident recovery prompt.
+    let search_metadata = include_str!("../tool_descriptions/search_overflow.json");
+    assert!(search_metadata.contains("verbatim excerpts"));
+    assert!(search_metadata.contains(">b CJK-fragment hit"));
+    assert!(search_metadata.contains("read_file"));
+    assert!(!prompt.contains("A `>b` hit only shares"));
     assert!(!prompt.contains("Matching ignores case by default"));
 }
 
@@ -1218,7 +1216,7 @@ fn system_prompt_includes_runtime_environment_and_effective_cwd() {
     )));
     assert!(prompt.contains("Relative tool paths resolve against this directory"));
     assert!(prompt.contains("not necessarily the project root"));
-    assert!(prompt.contains("Write commands for this OS and command interpreter"));
+    assert!(prompt.contains("verify cross-OS commands or package managers before use"));
 }
 
 #[test]
@@ -1449,7 +1447,7 @@ fn skill_authoring_question_auto_loads_save_skill() {
     let mcp_client = McpClient::new();
     let mut app = super::super::tests::test_app("build");
     app.session_id = "skill-authoring-turn".to_string();
-    let mut guard =
+    let guard =
         super::prepare_skill_for_turn(&mut app, &mcp_client, &[], "save this workflow as a skill")
             .unwrap();
     let names: Vec<String> = app
@@ -1464,10 +1462,12 @@ fn skill_authoring_question_auto_loads_save_skill() {
         names.iter().any(|name| name == "save_skill"),
         "skill-authoring turn must expose save_skill, got {names:?}"
     );
+    let save_skill = crate::ai::tools::get_tool_definitions_by_names(&["save_skill".to_string()]);
     assert!(
-        guard
-            .system_prompt()
-            .contains("Create or update skills with `save_skill`")
+        save_skill[0]
+            .function
+            .description
+            .contains("not `write_file` or `apply_patch`")
     );
     drop(guard);
 }
@@ -2796,10 +2796,8 @@ fn system_prompt_guides_optional_skill_discovery_when_available() {
         .map(|tool| tool.function.description.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(descriptions.contains("technical keywords"));
-    assert!(
-        descriptions.contains("routine source-code, repository, file, or terminal investigation")
-    );
+    assert!(descriptions.contains("Technical keywords"));
+    assert!(descriptions.contains("routine code/repo/file/terminal investigation"));
     let activation_description = &list_skills
         .iter()
         .find(|tool| tool.function.name == "activate_skill")

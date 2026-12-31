@@ -2820,7 +2820,8 @@ pub(in crate::ai) async fn run_serve(
     #[cfg(unix)]
     let app = commit_message::routes(changes::routes(app)).route(
         "/sessions/{id}/file-preview",
-        get(file_preview::get_session_file_preview),
+        get(file_preview::get_session_file_preview)
+            .post(file_preview::resolve_session_file_references),
     );
     let shutdown_state = state.clone();
     let app = app

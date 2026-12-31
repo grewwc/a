@@ -293,9 +293,9 @@ test("the live and history decoration path applies the light-only code decorator
   const body = html.slice(html.indexOf("function decorateAndLoad("), html.indexOf("function showViewer("));
   assert.match(body, /decorateDesktopLightCode\(root\)/);
   const calls = [], context = vm.createContext(Object.fromEntries([
-    "decorateDesktopLightCode", "decorateMath", "decorateMedia", "loadPreviews",
+    "decorateDesktopLightCode", "decorateMath", "decorateMedia", "queueFileReferences", "loadPreviews",
   ].map((name) => [name, () => calls.push(name)])));
   vm.runInContext(body, context);
   context.decorateAndLoad({});
-  assert.deepEqual(calls, ["decorateDesktopLightCode", "decorateMath", "decorateMedia", "loadPreviews"]);
+  assert.deepEqual(calls, ["decorateDesktopLightCode", "decorateMath", "decorateMedia", "queueFileReferences", "loadPreviews"]);
 });
