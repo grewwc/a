@@ -328,6 +328,41 @@ test("group view preloads about five sessions per group and pages each group ind
   ]);
 });
 
+test("background group pages publish the sidebar once per frame", async () => {
+  const main = { id: "open", summary: "Open session", group_id: "work" };
+  const finished = { id: "finished", summary: "Review session", group_id: "review" };
+  const pages = new Map([["work", deferred()], ["review", deferred()]]);
+  const h = harness({
+    sid: main.id,
+    cachedItems: [main],
+    groups: [{ id: "work", name: "Work", order: 0 }, { id: "review", name: "Review", order: 1 }],
+    assignments: { open: "work", finished: "review" },
+    sessionsGet: (request) => pages.get(request.searchParams.get("group")).promise,
+  });
+  const frames = [];
+  h.context.requestAnimationFrame = (paint) => frames.push(paint);
+  const render = h.context.renderSessionList;
+  let renders = 0;
+  h.context.renderSessionList = (...args) => { renders++; return render(...args); };
+
+  await h.context.loadSessionGroups();
+  assert.deepEqual(plain(requests(h).map((request) => request.searchParams.get("group"))), ["work", "review"]);
+  assert.equal(renders, 1, "starting background reads keeps the mounted sidebar");
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.equal(renders, 2, "one paint marks both pages loading");
+
+  pages.get("work").resolve(page([main]));
+  pages.get("review").resolve(page([finished]));
+  await settle();
+  assert.equal(renders, 2, "responses update data before painting");
+  assert.equal(h.row(finished.id), undefined);
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.equal(renders, 3);
+  assert.ok(h.row(finished.id));
+});
+
 test("metadata refresh updates an already loaded group page without reloading it", async () => {
   const h = await setup();
   await h.context.loadSessionGroupPage("work");

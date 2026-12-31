@@ -15964,7 +15964,20 @@ async function fetchSessionGroupPage(id, offset, include = null, archived = sess
   const header = (name) => response.headers?.get?.(name) ?? null;
   return sessionPageProjection(items, header("x-sessions-total"), header("x-sessions-page-size"), SESSION_GROUP_PAGE_SIZE);
 }
-async function loadSessionGroupPage(id, more = false) {
+let sessionGroupRenderQueued = false;
+function queueSessionGroupRender() {
+  if (sessionGroupRenderQueued) return;
+  sessionGroupRenderQueued = true;
+  const paintGroupList = () => {
+    sessionGroupRenderQueued = false;
+    if (sessionViewMode !== "group") return;
+    renderSessionList(lastItems);
+    void pollSessionActivity();
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(paintGroupList);
+  else void Promise.resolve().then(paintGroupList);
+}
+async function loadSessionGroupPage(id, more = false, { preload = false } = {}) {
   if (sessionViewMode !== "group") return;
   const connection = currentSessionConnection(), epoch = sessionGroupPageEpoch, key = sessionGroupPageKey(id);
   let state = sessionGroupPages.get(key);
@@ -15977,7 +15990,8 @@ async function loadSessionGroupPage(id, more = false) {
   state.epoch = epoch;
   state.loading = true;
   state.error = "";
-  renderSessionList(lastItems);
+  if (preload) queueSessionGroupRender();
+  else renderSessionList(lastItems);
   const current = () => connection === currentSessionConnection() && epoch === sessionGroupPageEpoch && key === sessionGroupPageKey(id)
     && sessionGroupPageRevealed(id) && sessionGroupPages.get(key) === state && state.seq === seq;
   try {
@@ -15999,7 +16013,13 @@ async function loadSessionGroupPage(id, more = false) {
     if (current()) state.error = "Group sessions unavailable: " + e.message;
   } finally {
     if (state.seq === seq) state.loading = false;
-    if (current()) { renderSessionList(lastItems); void pollSessionActivity(); }
+    if (current()) {
+      if (preload) queueSessionGroupRender();
+      else {
+        renderSessionList(lastItems);
+        void pollSessionActivity();
+      }
+    }
   }
 }
 // Fill each visible group with its first short page so the default sidebar
@@ -16014,7 +16034,7 @@ function preloadSessionGroupPages() {
     if (group.hidden || !assigned.has(group.id) || !sessionGroupVisible(group)) continue;
     const state = sessionGroupPages.get(sessionGroupPageKey(group.id));
     if (state && (state.loaded || state.loading || state.error)) continue;
-    pending.push(loadSessionGroupPage(group.id, false));
+    pending.push(loadSessionGroupPage(group.id, false, { preload: true }));
   }
   return pending;
 }
