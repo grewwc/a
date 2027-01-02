@@ -228,6 +228,8 @@ button.stop::after {
 #sessions li .session-title::before { content:""; float:right; width:calc(var(--session-action-size) + var(--session-action-size) + 8px); height:var(--session-action-size); }
 #sessions li .session-title-token { display:inline; overflow-wrap:anywhere; }
 #sessions li .session-meta { clear:both; display:none; margin:0; }
+#sessions li.session-pinned .session-meta { display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; min-width:0; }
+#sessions li .session-pin { flex:0 0 auto; color:var(--dim); font-size:11px; line-height:16px; white-space:nowrap; }
 #sessions li.session-search-result .session-meta { display:flex; min-width:0; }
 #sessions li .session-hash { display:none; }
 #sessions li.session-running .session-meta { display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; min-width:0; container:session-meta / inline-size; }
@@ -2614,6 +2616,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <div id="sessionactionmeta"></div>
 <button id="sessionactioncopy" type="button">复制会话 ID</button>
 <button id="sessionactionarchive" type="button" hidden>Unarchive</button>
+<button id="sessionactionpin" type="button">置顶会话</button>
 <button id="sessionactiongroup" type="button">Move to group…</button>
 <button id="sessionactionrename" type="button">Rename...</button>
 <button id="sessionactiondelete" type="button">删除会话</button>
@@ -15133,6 +15136,7 @@ function renderSessionBar() {
   const count = inputs?.sessionId === sessionId && inputs.connection === connection ? inputs.count : null;
   let meta = s || count != null ? sessionId.slice(0, 8) + " · " : "";
   if (count != null) meta += count + (count === 1 ? " user input · " : " user inputs · ");
+  if (s?.pinned) meta += "Pinned · ";
   if (s?.archived) meta += "Archived · ";
   setSessMeta(meta + PAGE_ID);
 }
@@ -15166,6 +15170,47 @@ async function toggleSessionMark(s) {
     if (connection === currentSessionConnection()) renderSessionList(lastItems, "mark failed: " + e.message);
   }
 }
+const sessionPinRequests = new WeakMap();
+function syncSessionPinAction() {
+  const s = sessionActionTarget;
+  if (!s) return;
+  const item = sessionListItem(s.id) || s, button = $("sessionactionpin");
+  button.textContent = item.pinned ? "取消置顶" : "置顶会话";
+  button.setAttribute("aria-pressed", String(!!item.pinned));
+  button.disabled = sessionPinRequests.get(currentSessionConnection())?.has(s.id) || false;
+}
+async function toggleSessionPin(s) {
+  const connection = currentSessionConnection();
+  const pending = sessionPinRequests.get(connection) || new Set();
+  sessionPinRequests.set(connection, pending);
+  if (pending.has(s.id)) return;
+  pending.add(s.id);
+  syncSessionPinAction();
+  const pinnedBefore = !!(sessionListItem(s.id) || s).pinned;
+  try {
+    const result = await (await api("/sessions/" + encodeURIComponent(s.id) + "/pin", {
+      method: "POST", body: JSON.stringify({ pinned: !pinnedBefore }),
+    })).json();
+    if (connection !== currentSessionConnection()) return;
+    if (typeof result.pinned !== "boolean") throw new Error("Invalid pin response");
+    updateSessionMetadata(sessionListItem(s.id) || s, { pinned: result.pinned }, connection);
+    renderSessionList(lastItems);
+    renderSessionBar();
+    // A pin changes page membership, not just row metadata. Refresh both
+    // cursors, replacing older requests while retaining each loaded window.
+    const groupId = sessionGroupId(sessionListItem(s.id) || s);
+    const refreshMain = loadSessions({ preserveSelection: true });
+    const refreshGroup = sessionViewMode === "group" && sessionGroupPageRevealed(groupId)
+      && sessionGroupPages.has(sessionGroupPageKey(groupId))
+      ? loadSessionGroupPage(groupId, false, { refreshLoaded: true }) : Promise.resolve();
+    await Promise.all([refreshMain, refreshGroup]);
+  } catch (e) {
+    if (connection === currentSessionConnection()) renderSessionList(lastItems, "pin failed: " + e.message);
+  } finally {
+    pending.delete(s.id);
+    if (connection === currentSessionConnection()) syncSessionPinAction();
+  }
+}
 // The WebUI never archives a session: only an already-archived session shows
 // the Unarchive action, so a sheet press cannot hide active work.
 async function unarchiveSession(s) {
@@ -15196,6 +15241,7 @@ function openSessionActions(s, li, returnFocus) {
   // A pending copy belongs to the previous target; drop its feedback.
   sessionCopySeq++;
   $("sessionactioncopy").textContent = SESSION_COPY_LABEL;
+  syncSessionPinAction();
   const archiveButton = $("sessionactionarchive");
   archiveButton.hidden = !s.archived;
   archiveButton.textContent = "Unarchive";
@@ -15265,6 +15311,11 @@ function wireSessionDelete() {
 }
 function wireSessionActions() {
   $("sessionactioncopy").onclick = copySessionId;
+  $("sessionactionpin").onclick = () => {
+    const s = sessionActionTarget;
+    closeSessionActions();
+    if (s) return toggleSessionPin(s);
+  };
   $("sessionactionarchive").onclick = () => {
     const s = sessionActionTarget;
     closeSessionActions();
@@ -15963,14 +16014,14 @@ async function openHiddenSessionGroup(group) {
   header?.head.scrollIntoView?.({ block: "nearest" });
   header?.toggle.focus();
 }
-async function fetchSessionGroupPage(id, offset, include = null, archived = sessionArchiveFilter()) {
-  let path = "/sessions?group=" + encodeURIComponent(id || "unassigned") + "&newest=true&archived=" + archived + "&limit=" + SESSION_GROUP_PAGE_SIZE + "&offset=" + offset;
+async function fetchSessionGroupPage(id, offset, include = null, archived = sessionArchiveFilter(), limit = SESSION_GROUP_PAGE_SIZE) {
+  let path = "/sessions?group=" + encodeURIComponent(id || "unassigned") + "&newest=true&pinned_first=true&archived=" + archived + "&limit=" + limit + "&offset=" + offset;
   if (include) path += "&include=" + encodeURIComponent(include);
   const response = await api(path);
   const items = await response.json();
   if (!Array.isArray(items)) throw new Error("Invalid group sessions response");
   const header = (name) => response.headers?.get?.(name) ?? null;
-  return sessionPageProjection(items, header("x-sessions-total"), header("x-sessions-page-size"), SESSION_GROUP_PAGE_SIZE);
+  return sessionPageProjection(items, header("x-sessions-total"), header("x-sessions-page-size"), limit);
 }
 let sessionGroupRenderQueued = false;
 function queueSessionGroupRender() {
@@ -15985,7 +16036,7 @@ function queueSessionGroupRender() {
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(paintGroupList);
   else void Promise.resolve().then(paintGroupList);
 }
-async function loadSessionGroupPage(id, more = false, { preload = false } = {}) {
+async function loadSessionGroupPage(id, more = false, { preload = false, refreshLoaded = false } = {}) {
   if (sessionViewMode !== "group") return;
   const connection = currentSessionConnection(), epoch = sessionGroupPageEpoch, key = sessionGroupPageKey(id);
   let state = sessionGroupPages.get(key);
@@ -15993,7 +16044,7 @@ async function loadSessionGroupPage(id, more = false, { preload = false } = {}) 
     state = { connection, items: [], total: null, offset: 0, hasMore: false, loading: false, seq: 0, loaded: false, error: "" };
     sessionGroupPages.set(key, state);
   }
-  if ((state.loading && state.epoch === epoch) || (more && !state.hasMore)) return;
+  if ((state.loading && state.epoch === epoch && !refreshLoaded) || (more && !state.hasMore)) return;
   const seq = ++state.seq;
   state.epoch = epoch;
   state.loading = true;
@@ -16004,17 +16055,18 @@ async function loadSessionGroupPage(id, more = false, { preload = false } = {}) 
     && sessionGroupPageRevealed(id) && sessionGroupPages.get(key) === state && state.seq === seq;
   try {
     const offset = more ? state.offset : 0;
+    const limit = !more && refreshLoaded ? Math.max(SESSION_GROUP_PAGE_SIZE, state.offset) : SESSION_GROUP_PAGE_SIZE;
     const generation = ++connection.generation;
     // Keep the open session listed even when newer rows fill the group page.
     const include = !more && sessionId && typeof sessionGroupId === "function"
       && sessionGroupId(sessionListItem(sessionId) || { id: sessionId }) === id ? sessionId : null;
-    const page = await fetchSessionGroupPage(id, offset, include);
+    const page = await fetchSessionGroupPage(id, offset, include, sessionArchiveFilter(), limit);
     if (!current()) return;
     const repaint = observeSessionPage(page.items, connection, generation);
     state.items = more ? mergeSessionPageItems(state.items, sessionPageOlderItems(state.items, page)) : page.items;
     state.total = page.total;
     state.offset = sessionPageNextOffset(offset, page.pageSize);
-    state.hasMore = sessionPageHasMore(state.offset, state.total, page, SESSION_GROUP_PAGE_SIZE);
+    state.hasMore = sessionPageHasMore(state.offset, state.total, page, limit);
     state.loaded = true;
     if (repaint) renderSessionBar();
   } catch (e) {
@@ -16661,7 +16713,9 @@ function renderSessionList(items, errText, { preserveScroll = true, followNewest
   if ($("sessviewmode")) $("sessviewmode").textContent = grouped ? "List view" : "Group view";
   const globalItems = items === lastItems ? currentMainSessionItems() : items;
   items = sessionGroupRenderedItems(items);
-  const { q, shown } = sessionListProjection(items.filter((s) => sessionMatchesArchive(s)), sessFilter, markedOnly);
+  const { q, shown: matching } = sessionListProjection(items.filter((s) => sessionMatchesArchive(s)), sessFilter, markedOnly);
+  // Cached pages and an explicitly included old row obey the same pin order.
+  const shown = matching.slice().sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned));
   const searchResults = !!q && sessionsResultQuery === sessFilter.trim() && sessionsResultMarkedOnly === markedOnly && sessionsResultArchived === sessionArchiveFilter();
   $("sessall")?.setAttribute("aria-pressed", String(!sessMarkedOnly));
   $("sessmarked")?.setAttribute("aria-pressed", String(sessMarkedOnly));
@@ -16733,8 +16787,9 @@ function renderSessionList(items, errText, { preserveScroll = true, followNewest
     li.dataset.sessionId = s.id;
     if (s.id === sessionId) li.className = "cur";
     li.classList.toggle("session-marked", !!s.marked);
+    li.classList.toggle("session-pinned", !!s.pinned);
     li.classList.toggle("session-search-result", !!q);
-    li.title = sessionTitle(s) + "\nID: " + s.id + "\n" + Math.max(1, Math.round(s.size_bytes / 1024)) + " KB";
+    li.title = sessionTitle(s) + "\nID: " + s.id + "\n" + Math.max(1, Math.round(s.size_bytes / 1024)) + " KB" + (s.pinned ? "\nPinned session" : "");
     const t = document.createElement("span");
     t.className = "session-title";
     // Allow long identifiers and paths to wrap within the space beside the
@@ -16814,6 +16869,14 @@ function renderSessionList(items, errText, { preserveScroll = true, followNewest
     hash.className = "session-hash";
     hash.textContent = s.id.slice(0, 8);
     sm.appendChild(hash);
+    if (s.pinned) {
+      const pin = document.createElement("span");
+      pin.className = "session-pin";
+      pin.textContent = "📌 置顶";
+      pin.title = "置顶会话";
+      pin.setAttribute("aria-label", pin.title);
+      sm.appendChild(pin);
+    }
     if (q && grouped) {
       const tag = document.createElement("span");
       tag.className = "session-group-tag";
@@ -17151,7 +17214,7 @@ function sessionPageHasMore(sessionsPageOffset, sessionsTotal, page, pageSize) {
     ? sessionsPageOffset < sessionsTotal : page.pageSize === pageSize;
 }
 async function fetchSessionPage(offset, limit, includeSelected = false, query = sessFilter.trim(), markedOnly = sessionMarkedFilter(), archived = sessionArchiveFilter(), timeoutMs = 0) {
-  let path = "/sessions?newest=true&limit=" + limit + "&offset=" + offset;
+  let path = "/sessions?newest=true&pinned_first=true&limit=" + limit + "&offset=" + offset;
   const includedId = typeof includeSelected === "string" ? includeSelected : sessionId;
   if (query) path += "&query=" + encodeURIComponent(query);
   else if (!markedOnly && includeSelected && includedId && (!sessionListItem(includedId) || sessionMatchesArchive(sessionListItem(includedId), archived))) path += "&include=" + encodeURIComponent(includedId);

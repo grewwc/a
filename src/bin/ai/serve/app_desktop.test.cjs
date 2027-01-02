@@ -176,7 +176,7 @@ function harness({ phone = false, sid = "open-session", marked: isMarked = false
     ["sessdelcancel", "button"], ["sessdelconfirm", "button"],
   ]) elements[id] = node(tag);
   elements.sessdel.hidden = true;
-  for (const id of ["sessionactionstitle", "sessionactioncopy", "sessionactionarchive", "sessionactiongroup", "sessionactionrename", "sessionactiondelete", "sessionactioncancel"]) {
+  for (const id of ["sessionactionstitle", "sessionactioncopy", "sessionactionarchive", "sessionactionpin", "sessionactiongroup", "sessionactionrename", "sessionactiondelete", "sessionactioncancel"]) {
     elements.sessionactionspanel.appendChild(elements[id]);
   }
   elements.sessionactions.appendChild(elements.sessionactionsscrim);
@@ -343,7 +343,7 @@ test("desktop double-click opens the shared session action sheet without marking
   assert.equal(h.elements.sessionactionmark, undefined);
   assert.equal(h.elements.sessionactionfork, undefined);
   assert.deepEqual(h.elements.sessionactionspanel.querySelectorAll("button").filter((button) => !button.hidden).map((button) => button.textContent),
-    ["复制会话 ID", "Move to group…", "Rename...", "删除会话", "取消"]);
+    ["复制会话 ID", "置顶会话", "Move to group…", "Rename...", "删除会话", "取消"]);
   assert.equal(h.elements.sessionactionarchive.hidden, true);
   assert.equal(h.document.activeElement, h.elements.sessionactiongroup);
   assert.equal(h.historyLoads(), 1, "the first click selects, the second must not select twice");
@@ -380,7 +380,7 @@ test("desktop right-click opens the shared sheet without switching sessions", as
   assert.equal(h.elements.sessionactionstitle.textContent, "Target session");
   assert.equal(h.elements.sessionactionfork, undefined);
   assert.deepEqual(h.elements.sessionactionspanel.querySelectorAll("button").filter((button) => !button.hidden).map((button) => button.textContent),
-    ["复制会话 ID", "Move to group…", "Rename...", "删除会话", "取消"]);
+    ["复制会话 ID", "置顶会话", "Move to group…", "Rename...", "删除会话", "取消"]);
   await menu.done;
   assert.equal(h.context.sessionId, "open-session");
   assert.equal(h.historyLoads(), 0);
@@ -592,16 +592,20 @@ for (const extra of [{ key: "F10", shiftKey: true }, { key: "ContextMenu" }]) te
   assert.deepEqual(h.requests, []);
 });
 
-test("desktop Tab includes the id copy, Move and Rename, wraps in both directions, and Cancel or scrim returns focus", () => {
+test("desktop Tab includes Pin, id copy, Move and Rename, wraps in both directions, and Cancel or scrim returns focus", () => {
   for (const cancel of ["sessionactioncancel", "sessionactionsscrim"]) {
     const h = harness(), title = h.title();
     h.open();
-    for (const id of ["sessionactionrename", "sessionactiondelete", "sessionactioncancel", "sessionactioncopy", "sessionactiongroup"]) {
+    for (const id of ["sessionactionrename", "sessionactiondelete", "sessionactioncancel", "sessionactioncopy", "sessionactionpin", "sessionactiongroup"]) {
       h.dispatch(h.document.activeElement, "keydown", { key: "Tab" });
       assert.equal(h.document.activeElement, h.elements[id]);
     }
     h.dispatch(h.document.activeElement, "keydown", { key: "Tab", shiftKey: true });
+    assert.equal(h.document.activeElement, h.elements.sessionactionpin);
+    h.dispatch(h.document.activeElement, "keydown", { key: "Tab", shiftKey: true });
     assert.equal(h.document.activeElement, h.elements.sessionactioncopy);
+    h.dispatch(h.document.activeElement, "keydown", { key: "Tab", shiftKey: true });
+    assert.equal(h.document.activeElement, h.elements.sessionactioncancel);
     h.dispatch(h.elements[cancel], "click");
     assert.equal(h.elements.sessionactions.hidden, true);
     assert.equal(h.document.activeElement, title);

@@ -938,6 +938,126 @@ fn recovered_tool_call_id_delayed_old_poll_cannot_replace_new_check() {
 }
 
 #[test]
+fn bare_audit_scope_is_bound_before_real_round_dispatch() {
+    let _env = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let root = std::env::temp_dir().join(format!("audit-round-scope-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+
+    #[derive(Debug)]
+    struct CapturePrompt(Arc<std::sync::Mutex<Option<String>>>);
+    impl crate::ai::middleware::ToolMiddleware for CapturePrompt {
+        fn wrap(&self, _: Box<dyn ToolExecutor>) -> Box<dyn ToolExecutor> {
+            struct CaptureExecutor(Arc<std::sync::Mutex<Option<String>>>);
+            impl ToolExecutor for CaptureExecutor {
+                fn execute<'a>(
+                    &'a self,
+                    _: &'a mut App,
+                    mut calls: Vec<ToolCall>,
+                ) -> Pin<
+                    Box<
+                        dyn Future<
+                                Output = Result<
+                                    ToolExecOutput,
+                                    Box<dyn std::error::Error + Send + Sync>,
+                                >,
+                            > + Send
+                            + 'a,
+                    >,
+                > {
+                    Box::pin(async move {
+                        let call = calls.remove(0);
+                        let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+                        *self.0.lock().unwrap() =
+                            Some(args["tasks"][0]["prompt"].as_str().unwrap().to_string());
+                        let id = call.id.clone();
+                        Ok(ToolExecOutput {
+                            tool_results: vec![tool_result(&id, "{\"tasks\":[]}")],
+                            assistant_messages: Vec::new(),
+                            executed_tool_calls: vec![call],
+                            cached_hits: vec![false],
+                            execution_outcomes: vec![None],
+                            pre_dispatch_error_ids: Default::default(),
+                            had_error: false,
+                        })
+                    })
+                }
+            }
+            Box::new(CaptureExecutor(self.0.clone()))
+        }
+    }
+
+    let scope = format!(
+        "[audit-scope] full round evidence\n{}",
+        "record ".repeat(300)
+    );
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let mut app = test_app_with_tools(&["task_spawn"]);
+    app.config.history_file = root.join("history.sqlite");
+    app.session_history_file = root.join("session.sqlite");
+    app.tool_middlewares
+        .push(Arc::new(CapturePrompt(captured.clone())));
+    let mcp = McpClient::new();
+    let shared_mcp = Arc::new(std::sync::Mutex::new(McpClient::new()));
+    // The production marker must work even after the request-only note is gone.
+    let mut messages = Vec::new();
+    let mut turn_messages = Vec::new();
+    let mut persisted = 0;
+    let mut had_error = false;
+    crate::ai::driver::commands::audit::AUDIT_SELF_GENERATED_TURN.sync_scope(true, || {
+        crate::ai::driver::commands::audit::AUDIT_SCOPE_CONTEXT.sync_scope(scope.clone(), || {
+            handle_tool_call_round(
+                &mut app,
+                "",
+                &mcp,
+                &shared_mcp,
+                &ToolCallExecution {
+                    stream_result: crate::ai::types::StreamResult {
+                        outcome: crate::ai::types::StreamOutcome::ToolCall,
+                        tool_calls: vec![test_tool_call(
+                            "audit-spawn",
+                            "task_spawn",
+                            serde_json::json!({
+                                "tasks": [{"agent": "audit", "prompt": "short goal"}]
+                            }),
+                        )],
+                        skip_response_drain: true,
+                        ..Default::default()
+                    },
+                    allowed_tool_names: ["task_spawn".to_string()].into_iter().collect(),
+                },
+                &mut messages,
+                &mut turn_messages,
+                false,
+                &mut persisted,
+                1,
+                None,
+                &HashMap::new(),
+                &mut had_error,
+            )
+            .unwrap();
+        });
+    });
+
+    let prompt = captured.lock().unwrap().clone().unwrap();
+    assert!(prompt.contains("short goal"));
+    assert!(prompt.contains(scope.as_str()));
+    assert!(turn_messages.iter().any(|message| {
+        message.tool_calls.iter().flatten().any(|call| {
+            if call.function.name != "task_spawn" {
+                return false;
+            }
+            let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+            args["tasks"][0]["prompt"]
+                .as_str()
+                .is_some_and(|prompt| prompt.contains(scope.as_str()))
+        })
+    }));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn evicted_tool_call_id_stays_reserved_by_canonical_turn_history() {
     let _env_guard = crate::ai::test_support::ENV_LOCK
         .lock()

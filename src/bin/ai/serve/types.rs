@@ -644,6 +644,8 @@ pub(crate) struct SessionItem {
     pub(crate) summary: Option<String>,
     pub(crate) first_user_prompt: Option<String>,
     pub(crate) marked: bool,
+    /// Sidebar pin, independent of the important mark and group membership.
+    pub(crate) pinned: bool,
     /// Formal archive flag (`/archive`). Clients hide these from the default
     /// listing and expose them through a dedicated archive view.
     pub(crate) archived: bool,
@@ -737,6 +739,9 @@ pub(crate) struct SessionsQuery {
     /// Explicit ordering for paged UI clients; omitted keeps the legacy API.
     #[serde(default)]
     pub(crate) newest: bool,
+    /// Stably place pinned sessions first before paging; opt-in for WebUI clients.
+    #[serde(default)]
+    pub(crate) pinned_first: bool,
     /// Keep the selected session addressable when it falls outside the newest
     /// page. It is appended without contributing to the page offset, provided
     /// it also matches the active query and starred constraint.

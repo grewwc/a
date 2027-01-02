@@ -74,10 +74,10 @@ mod commands;
 pub(super) mod commit_message;
 #[cfg(feature = "serve")]
 mod compression;
-#[cfg(feature = "serve")]
-mod files;
 #[cfg(all(feature = "serve", unix))]
 mod file_preview;
+#[cfg(feature = "serve")]
+mod files;
 #[cfg(feature = "serve")]
 mod history;
 #[cfg(feature = "serve")]
@@ -2765,6 +2765,7 @@ pub(in crate::ai) async fn run_serve(
         .route("/sessions/{id}/fork", post(fork_session))
         .route("/sessions/{id}/title", post(set_session_title))
         .route("/sessions/{id}/mark", post(set_session_mark))
+        .route("/sessions/{id}/pin", post(set_session_pin))
         .route("/sessions/{id}/archive", post(set_session_archive))
         .route("/sessions/{id}/group", post(set_session_group))
         .route(

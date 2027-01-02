@@ -1,8 +1,8 @@
-//! Persist sidebar groups separately from session history and runtime state.
+//! Persist sidebar groups and session pins separately from history and runtime state.
 
 use std::path::{Path as FsPath, PathBuf};
 
-use crate::commonw::FastMap;
+use crate::commonw::{FastMap, FastSet};
 
 use super::*;
 
@@ -10,6 +10,8 @@ use super::*;
 pub(crate) struct SessionGroups {
     pub(super) groups: Vec<SessionGroup>,
     pub(super) assignments: FastMap<String, String>,
+    #[serde(default)]
+    pinned_sessions: FastSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -23,6 +25,10 @@ pub(super) struct SessionGroup {
 }
 
 impl SessionGroups {
+    pub(super) fn is_session_pinned(&self, id: &str) -> bool {
+        self.pinned_sessions.contains(id)
+    }
+
     fn contains_group(&self, id: &str) -> bool {
         self.groups.iter().any(|group| group.id == id)
     }
@@ -149,6 +155,37 @@ pub(super) struct UpdateGroupReq {
 #[derive(Default, Deserialize)]
 pub(super) struct SetSessionGroupReq {
     pub(super) group_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SetSessionPinReq {
+    pub(super) pinned: bool,
+}
+
+/// Like group assignment, pinning can reserve a lazy ID without creating history.
+pub(super) async fn set_session_pin(
+    State(state): State<ServeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<SetSessionPinReq>,
+) -> Response {
+    if let Err(err) = check_auth(&state, &headers) {
+        return err.into_response();
+    }
+    if SessionStore::validate_session_id(&id).is_err() {
+        return bad_request(format!("invalid session id: {id}")).into_response();
+    }
+    match update_groups(&state, |data| {
+        if req.pinned {
+            data.pinned_sessions.insert(id.clone());
+        } else {
+            data.pinned_sessions.remove(&id);
+        }
+        Ok(())
+    }) {
+        Ok(()) => Json(serde_json::json!({"id": id, "pinned": req.pinned})).into_response(),
+        Err(err) => err,
+    }
 }
 
 pub(super) async fn list_session_groups(
@@ -363,12 +400,14 @@ pub(super) async fn set_session_group(
 
 /// Lifecycle changes already committed to history must still succeed if the
 /// organizational sidecar cannot be saved. Log the persistence failure.
-pub(super) fn drop_session_group(state: &ServeState, id: &str) {
+pub(super) fn drop_session_organization(state: &ServeState, id: &str) {
     let mut data = state.groups.lock().unwrap_or_else(|e| e.into_inner());
-    if data.assignments.remove(id).is_some()
+    let unassigned = data.assignments.remove(id).is_some();
+    let unpinned = data.pinned_sessions.remove(id);
+    if (unassigned || unpinned)
         && let Err(err) = save_groups(&state.history_file, &data)
     {
-        eprintln!("[serve] warning: failed to clear session group: {err}");
+        eprintln!("[serve] warning: failed to clear session organization: {err}");
     }
 }
 
@@ -406,6 +445,7 @@ mod tests {
         });
         data.assignments
             .insert("lazy-session".into(), "topic".into());
+        data.pinned_sessions.insert("lazy-session".into());
         save_groups(&history_file, &data).unwrap();
         assert_eq!(load_groups(&history_file), data);
         std::fs::write(groups_file(&history_file), b"{broken").unwrap();
@@ -435,6 +475,10 @@ mod tests {
         assert!(!data.groups[0].hidden);
         assert!(data.groups[0].pinned);
         assert_eq!(data.group_id("session").as_deref(), Some("topic"));
+        assert!(
+            data.pinned_sessions.is_empty(),
+            "legacy sessions are unpinned"
+        );
         assert_eq!(
             serde_json::to_value(&data).unwrap()["groups"][0]["hidden"],
             false

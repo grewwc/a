@@ -42,7 +42,7 @@ const longSessions = () => [sessions()[0], ...Array.from({ length: 100 }, (_, in
   id: "older-session-" + index, summary: "Older session " + index, marked: false, size_bytes: 1024,
 })), sessions()[1]];
 
-function harness({ phone = false, sid = "open-session", items = sessions(), cachedItems = items, groups = [], assignments = {}, storage, groupPatch, markError = "", confirmDelete = true, beforeMark, sessionsGet, activityGet, groupActivityGet, titlePost, historyGet, configGet, realNavigation = false } = {}) {
+function harness({ phone = false, sid = "open-session", items = sessions(), cachedItems = items, groups = [], assignments = {}, storage, groupPatch, markError = "", confirmDelete = true, beforeMark, pinPost, sessionsGet, activityGet, groupActivityGet, titlePost, historyGet, configGet, realNavigation = false } = {}) {
   const documentListeners = new Map(), windowListeners = new Map();
   const listen = (listeners, name, fn) => {
     if (!listeners.has(name)) listeners.set(name, []);
@@ -133,7 +133,7 @@ function harness({ phone = false, sid = "open-session", items = sessions(), cach
     ["sessdelcancel", "button"], ["sessdelconfirm", "button"],
   ]) elements[id] = node(tag);
   elements.sessdel.hidden = true;
-  for (const id of ["sessionactionstitle", "sessionactionmeta", "sessionactioncopy", "sessionactionarchive", "sessionactiongroup", "sessionactionrename", "sessionactiondelete", "sessionactioncancel"]) elements.sessionactionspanel.appendChild(elements[id]);
+  for (const id of ["sessionactionstitle", "sessionactionmeta", "sessionactioncopy", "sessionactionarchive", "sessionactionpin", "sessionactiongroup", "sessionactionrename", "sessionactiondelete", "sessionactioncancel"]) elements.sessionactionspanel.appendChild(elements[id]);
   elements.sessionactions.appendChild(elements.sessionactionsscrim);
   elements.sessionactions.appendChild(elements.sessionactionspanel);
 
@@ -184,6 +184,13 @@ function harness({ phone = false, sid = "open-session", items = sessions(), cach
         target.marked = request.body.marked;
         return response({ marked: target.marked });
       }
+      if (request.path.endsWith("/pin") && request.method === "POST") {
+        if (pinPost) return pinPost(request, serverItems);
+        const target = serverItems.find((item) => request.path === "/sessions/" + encodeURIComponent(item.id) + "/pin");
+        assert.ok(target, "unexpected pin target");
+        target.pinned = request.body.pinned;
+        return response({ id: target.id, pinned: target.pinned });
+      }
       if (request.path.endsWith("/archive")) {
         const target = serverItems.find((s) => request.path === "/sessions/" + s.id + "/archive");
         assert.ok(target, "unexpected archive target");
@@ -203,6 +210,7 @@ function harness({ phone = false, sid = "open-session", items = sessions(), cach
         && (!request.searchParams.has("group") || (item.group_id || assignments[item.id] || "unassigned") === request.searchParams.get("group")) && (request.searchParams.get("marked") !== "true" || item.marked) && keywords.every((keyword) =>
         ((item.summary || item.first_user_prompt || "") + " " + item.id).toLowerCase().includes(keyword)));
       const ordered = request.searchParams.get("newest") === "true" ? matching.slice().reverse() : matching.slice();
+      if (request.searchParams.get("pinned_first") === "true") ordered.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned));
       const offset = Number(request.searchParams.get("offset") || 0);
       const limit = Number(request.searchParams.get("limit") || ordered.length);
       const page = ordered.slice(offset, offset + limit);
@@ -976,15 +984,17 @@ test("a failed session refresh keeps the last good list and appends its error", 
   assert.equal(h.context.sessionId, "open-session");
 });
 
-test("sheet keyboard focus cycles through its actions and Escape restores the star focus", () => {
+test("sheet keyboard focus cycles through Pin and other actions and Escape restores the star focus", () => {
   const h = harness({ phone: true }), star = h.row().querySelector(".mk");
   h.hold();
   assert.equal(h.document.activeElement, h.elements.sessionactiongroup);
-  for (const id of ["sessionactionrename", "sessionactiondelete", "sessionactioncancel", "sessionactioncopy", "sessionactiongroup"]) {
+  for (const id of ["sessionactionrename", "sessionactiondelete", "sessionactioncancel", "sessionactioncopy", "sessionactionpin", "sessionactiongroup"]) {
     const key = h.dispatch(h.document.activeElement, "keydown", { key: "Tab" });
     assert.equal(key.event.prevented, true);
     assert.equal(h.document.activeElement, h.elements[id]);
   }
+  h.dispatch(h.document.activeElement, "keydown", { key: "Tab", shiftKey: true });
+  assert.equal(h.document.activeElement, h.elements.sessionactionpin);
   h.dispatch(h.document.activeElement, "keydown", { key: "Tab", shiftKey: true });
   assert.equal(h.document.activeElement, h.elements.sessionactioncopy);
   h.dispatch(h.document.activeElement, "keydown", { key: "Escape" });

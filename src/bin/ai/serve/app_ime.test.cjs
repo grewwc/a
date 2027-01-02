@@ -346,7 +346,7 @@ test("desktop session loading fetches only the bounded newest page", async () =>
   await run(context, "loadSessions()");
 
   assert.deepEqual(urls, [
-    "/sessions?newest=true&limit=12&offset=0&include=s-51&archived=exclude",
+    "/sessions?newest=true&pinned_first=true&limit=12&offset=0&include=s-51&archived=exclude",
   ]);
   assert.equal(renders[0].length, 12, "the first bounded batch was not rendered immediately");
   assert.deepEqual(renders.at(-1), sourceItems.slice(0, 12).map((item) => item.id));
@@ -377,7 +377,7 @@ test("desktop session loading falls back when an older daemon ignores offset", a
   await run(context, "loadSessions()");
 
   assert.deepEqual(urls, [
-    "/sessions?newest=true&limit=12&offset=0&include=s-51&archived=exclude",
+    "/sessions?newest=true&pinned_first=true&limit=12&offset=0&include=s-51&archived=exclude",
     "/sessions?archived=exclude",
   ]);
   assert.deepEqual(renders.at(-1), sourceItems.map((item) => item.id).reverse());

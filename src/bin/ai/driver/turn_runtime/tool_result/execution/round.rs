@@ -215,6 +215,13 @@ pub(in crate::ai::driver::turn_runtime) fn handle_tool_call_round_with_gate(
     let mut exec_result = if let Some(reason) = rejection_reason {
         reject_tool_calls(&tool_calls, reason)
     } else {
+        // A bare /audit planning note is request-only and may be truncated. Bind its
+        // runtime-owned scope to the actual child prompt before any middleware or
+        // registry dispatch can start the task.
+        crate::ai::driver::commands::audit::bind_self_generated_audit_scope_to_task_calls(
+            messages,
+            &mut tool_calls,
+        );
         // Wrap real dispatch in the configured middleware chain; an empty chain
         // delegates directly to the adapter.
         let adapter = RoundToolExecutorAdapter {

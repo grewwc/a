@@ -1048,6 +1048,188 @@ async fn session_groups_api_lifecycle_contract() {
     std::fs::remove_dir_all(state.history_file.parent().unwrap()).unwrap();
 }
 
+#[tokio::test]
+async fn session_pin_persists_independently_and_follows_session_lifecycle() {
+    let state = lifecycle_test_state();
+    let store = SessionStore::new(&state.history_file);
+    let group = session_groups_response_json(
+        create_session_group(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(serde_json::from_value(serde_json::json!({"name": "Work"})).unwrap()),
+        )
+        .await,
+    )
+    .await;
+    let group_id = group["id"].as_str().unwrap().to_string();
+    assert!(assign_session_group(&state, "source", Some(&group_id)).is_ok());
+    store
+        .write_session_title_with_origin("source", "Original title", SessionTitleOrigin::User)
+        .unwrap();
+    store
+        .write_session_mark("source", true, crate::ai::history::MarkMessageUpdate::Keep)
+        .unwrap();
+
+    for id in ["source", "lazy", "source"] {
+        let response = set_session_pin(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.into()),
+            Json(SetSessionPinReq { pinned: true }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            session_groups_response_json(response).await,
+            serde_json::json!({"id": id, "pinned": true})
+        );
+        assert!(load_groups(&state.history_file).is_session_pinned(id));
+    }
+    assert!(
+        !store.session_exists("lazy").unwrap(),
+        "pinning must not create history"
+    );
+    assert!(store.read_session_marked("source").unwrap());
+    assert_eq!(
+        store.list_sessions().unwrap()[0].summary.as_deref(),
+        Some("Original title")
+    );
+    assert_eq!(
+        groups_snapshot(&state).group_id("source").as_deref(),
+        Some(group_id.as_str())
+    );
+    assert_eq!(load_groups(&state.history_file), groups_snapshot(&state));
+
+    // Loading the sidecar into a new daemon state preserves both kinds of organization.
+    let mut reloaded = state.clone();
+    reloaded.groups = Arc::new(std::sync::Mutex::new(load_groups(&state.history_file)));
+    let forked = fork_session(
+        State(reloaded.clone()),
+        HeaderMap::new(),
+        Path("source".into()),
+    )
+    .await
+    .into_response();
+    assert_eq!(forked.status(), StatusCode::OK);
+    let forked = session_groups_response_json(forked).await;
+    let fork_id = forked["id"].as_str().unwrap();
+    assert_eq!(forked["group_id"], group_id);
+    assert!(
+        !groups_snapshot(&reloaded).is_session_pinned(fork_id),
+        "forks are not implicitly pinned"
+    );
+    assert!(groups_snapshot(&reloaded).is_session_pinned("source"));
+
+    let response =
+        delete_session_group(State(reloaded.clone()), HeaderMap::new(), Path(group_id)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(groups_snapshot(&reloaded).group_id("source").is_none());
+    assert!(
+        groups_snapshot(&reloaded).is_session_pinned("source"),
+        "removing a group keeps session pins"
+    );
+
+    for pinned in [false, false, true] {
+        let response = set_session_pin(
+            State(reloaded.clone()),
+            HeaderMap::new(),
+            Path("source".into()),
+            Json(SetSessionPinReq { pinned }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            groups_snapshot(&reloaded).is_session_pinned("source"),
+            pinned
+        );
+        assert_eq!(
+            load_groups(&state.history_file).is_session_pinned("source"),
+            pinned
+        );
+    }
+    for id in ["source", "lazy"] {
+        let response = delete_session(State(reloaded.clone()), HeaderMap::new(), Path(id.into()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!groups_snapshot(&reloaded).is_session_pinned(id));
+        assert!(!load_groups(&state.history_file).is_session_pinned(id));
+    }
+    assert!(store.session_exists(fork_id).unwrap());
+    std::fs::remove_dir_all(state.history_file.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn session_pin_rejects_unauthorized_invalid_and_malformed_requests() {
+    let mut state = lifecycle_test_state();
+    state.token = "pin-test-token".into();
+    let response = set_session_pin(
+        State(state.clone()),
+        HeaderMap::new(),
+        Path("valid".into()),
+        Json(SetSessionPinReq { pinned: true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    state.token.clear();
+    for id in ["../invalid", "", "invalid/id"] {
+        let response = set_session_pin(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.into()),
+            Json(SetSessionPinReq { pinned: true }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "id {id:?}");
+    }
+    for body in ["{}", r#"{"pinned":"true"}"#, r#"{"pinned":null}"#] {
+        assert!(
+            serde_json::from_str::<SetSessionPinReq>(body).is_err(),
+            "body {body}"
+        );
+    }
+    assert_eq!(
+        groups_snapshot(&state),
+        session_groups::SessionGroups::default()
+    );
+    assert!(
+        !state.history_file.parent().unwrap().exists(),
+        "rejected requests must not write state"
+    );
+}
+
+#[tokio::test]
+async fn session_pin_failed_save_keeps_the_previous_memory_state() {
+    for pinned_before in [false, true] {
+        let state = lifecycle_test_state();
+        *state.groups.lock().unwrap() = serde_json::from_value(serde_json::json!({
+            "groups": [], "assignments": {},
+            "pinned_sessions": if pinned_before { vec!["session"] } else { vec![] },
+        }))
+        .unwrap();
+        let before = groups_snapshot(&state);
+        let root = state.history_file.parent().unwrap();
+        std::fs::create_dir_all(root.join("serve-groups.json")).unwrap();
+        let response = set_session_pin(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("session".into()),
+            Json(SetSessionPinReq {
+                pinned: !pinned_before,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(groups_snapshot(&state), before);
+        assert_eq!(
+            std::fs::read_dir(root).unwrap().count(),
+            1,
+            "failed saves must clean their temporary file"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[test]
 fn web_open_slot_allows_owner_reattach_and_rejects_a_second_client() {
     let root = std::env::temp_dir().join(format!(
@@ -2403,6 +2585,7 @@ async fn session_activity_confirm_and_list_agree_for_held_lease_without_owner() 
                 query: None,
                 marked: false,
                 newest: false,
+                pinned_first: false,
                 include: None,
             }),
         )
@@ -2759,6 +2942,7 @@ async fn session_activity_list_reports_first_paint_for_the_returned_page() {
             query: None,
             marked: false,
             newest: false,
+            pinned_first: false,
             include: None,
         }),
     )

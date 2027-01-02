@@ -274,7 +274,8 @@ test("CSS snapshot pins readable inline/display math, plan/task cards and mobile
   // File previews leave movement space and keep a visible resize grip above scrollable code;
   // phone previews put the path above the actions and soft-wrap complete source lines.
   // Only anchors with destinations use the link color.
-  assert.equal(Buffer.byteLength(css), 128656);
+  // Session-pin badges expose their metadata row in both layouts.
+  assert.equal(Buffer.byteLength(css), 128895);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "2692a2aa32274152006dde4a7490297e8de202ac75ab560053a720b8b390b654");
+    "588594061c1d2c1efe2974a782e5bcffff5fd5405a88e3d9c7ae15842af7b391");
 });

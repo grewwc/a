@@ -209,7 +209,7 @@ test("star toggles reset paging and append only server-filtered older stars", as
     "x-sessions-total": "2", "x-sessions-page-size": "1",
   });
   await h.dispatch(h.elements.sessmarked, "click").done;
-  assert.deepEqual(firstCalls, ["/sessions?newest=true&limit=12&offset=0&marked=true&archived=exclude"]);
+  assert.deepEqual(firstCalls, ["/sessions?newest=true&pinned_first=true&limit=12&offset=0&marked=true&archived=exclude"]);
   assert.deepEqual(rendered(h).titles, ["First star"]);
   const assertStarsVisible = (count) => {
     const rows = Array.from(h.elements.sesslist.children).filter((row) => row.dataset.sessionId);
@@ -227,7 +227,7 @@ test("star toggles reset paging and append only server-filtered older stars", as
   });
   const more = h.elements.sesslist.querySelector(".session-more").querySelector("button");
   await h.dispatch(more, "click").done;
-  assert.deepEqual(calls, ["/sessions?newest=true&limit=12&offset=1&marked=true&archived=exclude"]);
+  assert.deepEqual(calls, ["/sessions?newest=true&pinned_first=true&limit=12&offset=1&marked=true&archived=exclude"]);
   assert.deepEqual(rendered(h).titles, ["First star", "Older star"]);
   assertStarsVisible(2);
   assert.deepEqual(rendered(h).tail, []);
@@ -346,7 +346,7 @@ test("bounded response projection preserves field order array identity and uncap
   assert.equal(page.items, items);
   assert.equal(page.total, 2.5);
   assert.equal(page.pageSize, 42);
-  assert.deepEqual(calls, ["/sessions?newest=true&limit=12&offset=-2&include=open-session&archived=exclude"]);
+  assert.deepEqual(calls, ["/sessions?newest=true&pinned_first=true&limit=12&offset=-2&include=open-session&archived=exclude"]);
 });
 
 test("session page headers retain native Number conversion and finite fallback behavior", async () => {
@@ -404,7 +404,7 @@ test("refresh requests preserve the loaded offset as the minimum page limit", as
     setPager(h, { offset });
     const calls = installResponse(h, [{ id: "open-session", summary: "Open" }], { "x-sessions-total": "9", "x-sessions-page-size": "1" });
     await h.context.loadSessions();
-    assert.deepEqual(calls, ["/sessions?newest=true&limit=" + limit + "&offset=0&include=open-session&archived=exclude"]);
+    assert.deepEqual(calls, ["/sessions?newest=true&pinned_first=true&limit=" + limit + "&offset=0&include=open-session&archived=exclude"]);
     assert.equal(pageState(h).offset, 1);
     assert.equal(pageState(h).hasMore, true);
   }
@@ -432,7 +432,7 @@ test("legacy refresh reverses the full response and disables incremental paging"
     return { json: async () => url === "/sessions?archived=exclude" ? legacy : [{ id: "ignored-bounded" }] };
   };
   await h.context.loadSessions();
-  assert.deepEqual(calls, ["/sessions?newest=true&limit=12&offset=0&include=open-session&archived=exclude", "/sessions?archived=exclude"]);
+  assert.deepEqual(calls, ["/sessions?newest=true&pinned_first=true&limit=12&offset=0&include=open-session&archived=exclude", "/sessions?archived=exclude"]);
   assert.deepEqual(rendered(h).titles, ["Newest", "Oldest"]);
   assert.equal(pageState(h).total, 2);
   assert.equal(pageState(h).offset, 2);

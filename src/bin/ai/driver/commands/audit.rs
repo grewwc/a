@@ -13,6 +13,10 @@ pub(crate) const FAST_AUDIT_SUBAGENT_HARD_TIMEOUT: Duration = Duration::from_sec
 pub(crate) const FAST_AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME: Duration = Duration::from_secs(3 * 60);
 
 const SUBAGENT_FINAL_ANSWER_MARKER: &str = "[Subagent final answer]\n";
+const SELF_GENERATED_AUDIT_NOTE_PREFIX: &str = "[audit-self-generated]";
+const RUNTIME_AUDIT_SCOPE_BEGIN: &str =
+    "===== Runtime-owned frozen audit scope (authoritative) =====";
+const RUNTIME_AUDIT_SCOPE_END: &str = "===== End runtime-owned frozen audit scope =====";
 pub(crate) const AUDIT_PROGRESS_PROTOCOL: &str = include_str!("prompts/audit_progress_protocol.md");
 /// Builtin skill whose procedure the slash-command lead guidance follows.
 const AUDIT_PROCEDURE_SKILL: &str = "audit_own_changes";
@@ -24,6 +28,8 @@ const AUDIT_DEEP_CHILD: &str = include_str!("prompts/audit_deep_child.md");
 tokio::task_local! {
     /// Frozen before command handling; shared by lead planning and all audit rounds.
     pub(crate) static AUDIT_SCOPE_CONTEXT: String;
+    /// Marks the initial bare `/audit` turn independently of its removable planning note.
+    pub(crate) static AUDIT_SELF_GENERATED_TURN: bool;
 }
 
 /// Canonical tool records are the narrowest available previous-turn artifact.
@@ -181,7 +187,7 @@ pub(crate) fn inject_self_generated_audit_note(
         ),
     };
     let note = format!(
-        "[audit-self-generated] The user invoked {mode} without an audit instruction: the audit \
+        "{SELF_GENERATED_AUDIT_NOTE_PREFIX} The user invoked {mode} without an audit instruction: the audit \
          scope defaults to the previous user turn's changes, as bounded by the frozen evidence below. This explicit invocation, not any skill's activation criteria, \
          decides that an audit runs now, and it starts agent=\"{agent}\" instead of letting the \
          skill pick the tier.\n\
@@ -191,8 +197,10 @@ pub(crate) fn inject_self_generated_audit_note(
          instruction before any final answer is committed, so the audit always runs in a subagent.\n\
          \n\
          The frozen scope below takes precedence over session inventory guidance in the quoted \
-         procedure. Copy it into every task_spawn audit prompt; gather additional evidence only \
-         within that scope.\n\n{scope}\n\n{procedure}",
+         procedure. The driver appends the complete scope directly to every audit/audit-fast \
+         task_spawn prompt; do not copy it, recover it from inherited history, or treat a truncated \
+         view of this note as a missing scope. Keep the task prompt focused on audit goals and \
+         gather additional evidence only within that scope.\n\n{scope}\n\n{procedure}",
         scope = capture_current_changes_context(),
     );
     messages.push(crate::ai::history::Message {
@@ -666,6 +674,79 @@ fn capture_current_changes_context() -> String {
     AUDIT_SCOPE_CONTEXT.try_with(Clone::clone).unwrap_or_else(|_| {
         "Default scope: previous-turn changes only. Previous-turn scope is unavailable; report the missing baseline rather than auditing the whole session or workspace.".into()
     })
+}
+
+/// Bind the runtime-owned scope to actual audit task arguments before dispatch.
+///
+/// A bare `/audit` uses a request-only planning note. That note can be capped during
+/// request normalization, and it is deliberately absent from canonical history, so
+/// `inherit = "all"` cannot recover its omitted body. The child prompt is the reliable
+/// handoff boundary: append the complete task-local scope there instead of asking the
+/// model to copy the note or reconstruct it from inherited messages.
+pub(crate) fn bind_self_generated_audit_scope_to_task_calls(
+    messages: &[crate::ai::history::Message],
+    tool_calls: &mut [crate::ai::types::ToolCall],
+) {
+    let is_bare_audit_turn = AUDIT_SELF_GENERATED_TURN
+        .try_with(|marked| *marked)
+        .unwrap_or(false)
+        || messages.iter().any(|message| {
+            message.role == crate::ai::history::ROLE_INTERNAL_NOTE
+                && message
+                    .content
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(SELF_GENERATED_AUDIT_NOTE_PREFIX))
+        });
+    if !is_bare_audit_turn {
+        return;
+    }
+
+    let scope = capture_current_changes_context();
+    for tool_call in tool_calls
+        .iter_mut()
+        .filter(|call| call.function.name == "task_spawn")
+    {
+        let Ok(mut args) = serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments)
+        else {
+            continue;
+        };
+        let Some(tasks) = args
+            .get_mut("tasks")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        let mut changed = false;
+        for task in tasks {
+            let is_audit_task = task
+                .get("agent")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|agent| matches!(agent, "audit" | "audit-fast"));
+            if !is_audit_task {
+                continue;
+            }
+            let Some(prompt) = task
+                .get("prompt")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            // Re-dispatching an already enriched call must not duplicate the large scope.
+            if prompt.contains(scope.as_str()) {
+                continue;
+            }
+            task["prompt"] = serde_json::Value::String(format!(
+                "{prompt}\n\n{RUNTIME_AUDIT_SCOPE_BEGIN}\n\
+                 The parent-visible planning note may be truncated; this complete scope is supplied by the driver.\n\
+                 {scope}\n{RUNTIME_AUDIT_SCOPE_END}"
+            ));
+            changed = true;
+        }
+        if changed {
+            tool_call.function.arguments = args.to_string();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1289,6 +1370,61 @@ mod tests {
         assert!(fast_note.contains("agent=\"audit-fast\""), "{fast_note}");
         assert!(fast_messages[0].tool_calls.is_none());
         assert!(fast_messages[0].tool_call_id.is_none());
+        assert!(fast_note.contains("driver appends the complete scope"));
+    }
+
+    #[test]
+    fn bare_audit_binds_full_scope_to_actual_task_prompt_after_note_truncation() {
+        let scope = format!("[audit-scope] frozen evidence\n{}", "record ".repeat(300));
+        assert!(scope.chars().count() > 1_200);
+        let messages = vec![Message {
+            role: crate::ai::history::ROLE_INTERNAL_NOTE.into(),
+            content: serde_json::Value::String(
+                "[audit-self-generated] ... [truncated: 45400 chars omitted]".into(),
+            ),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }];
+        let mut calls = vec![ToolCall {
+            id: "spawn-1".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "task_spawn".into(),
+                arguments: serde_json::json!({
+                    "tasks": [
+                        {"agent": "audit", "prompt": "short audit goal"},
+                        {"agent": "audit-fast", "prompt": "short fast goal"},
+                        {"agent": "build", "prompt": "leave this task unchanged"}
+                    ]
+                })
+                .to_string(),
+            },
+        }];
+
+        super::AUDIT_SCOPE_CONTEXT.sync_scope(scope.clone(), || {
+            super::bind_self_generated_audit_scope_to_task_calls(&messages, &mut calls);
+            // A repeated dispatch of the same enriched call is idempotent.
+            super::bind_self_generated_audit_scope_to_task_calls(&messages, &mut calls);
+        });
+
+        let args: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        for (index, original) in [(0, "short audit goal"), (1, "short fast goal")] {
+            let prompt = args["tasks"][index]["prompt"].as_str().unwrap();
+            assert!(prompt.contains(original));
+            assert!(prompt.contains(super::RUNTIME_AUDIT_SCOPE_BEGIN));
+            assert_eq!(prompt.matches(scope.as_str()).count(), 1);
+            assert!(prompt.contains("this complete scope is supplied by the driver"));
+        }
+        assert_eq!(
+            args["tasks"][2]["prompt"].as_str().unwrap(),
+            "leave this task unchanged"
+        );
+
+        let mut unrelated = calls.clone();
+        let before = unrelated[0].function.arguments.clone();
+        super::bind_self_generated_audit_scope_to_task_calls(&[], &mut unrelated);
+        assert_eq!(unrelated[0].function.arguments, before);
     }
 
     #[test]

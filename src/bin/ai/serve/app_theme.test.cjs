@@ -1207,9 +1207,11 @@ test("desktop contrast rules preserve the current shared and mobile CSS bytes", 
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(ruleValues(phoneApplicable, ".proxy-message-phase").color, "var(--dim)");
   assert.equal(ruleValues(phoneApplicable, "#sidequeuelist .side-note-actions")["flex-wrap"], "wrap");
-  // The mobile baseline includes wrapping cache values and soft-wrapped file previews.
+  assert.equal(ruleValues(phoneApplicable, "#sessions li.session-pinned .session-meta").display, "flex");
+  assert.equal(ruleValues(phoneApplicable, "#sessions li .session-pin")["white-space"], "nowrap");
+  // The mobile baseline includes session-pin metadata, wrapping cache values and soft-wrapped file previews.
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "81ef4fbb9ad42c65beb63239cb3368616c30bf96f1f5226eed8329ca33c9e7f2",
+    "f535ff53d615b49899d0c6b0201cf154b2454e16ca2aa33a95c3a24b818417f4",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -1218,8 +1220,9 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   assert.equal(desktop.length, 3, "expected the desktop layout, narrow desktop layout, and width tuning media queries");
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
+  // Session-pin metadata and badges are part of the shared/mobile baseline.
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "81ef4fbb9ad42c65beb63239cb3368616c30bf96f1f5226eed8329ca33c9e7f2",
+    "f535ff53d615b49899d0c6b0201cf154b2454e16ca2aa33a95c3a24b818417f4",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1521,6 +1524,7 @@ test("desktop near-white changes preserve dark and warm token blocks byte for by
 });
 
 test("desktop pastel, math, plan/task cards and warm side-note metadata pin every non-light rule and declaration", () => {
+  assert.equal(ruleValues(style, "#sessions li .session-pin").color, "var(--dim)");
   const protectedCss = style.replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
@@ -1531,7 +1535,8 @@ test("desktop pastel, math, plan/task cards and warm side-note metadata pin ever
     // inline code, shared phase/queue actions, enlarged math, movable file
     // preview geometry, a visible resize grip, and link color for active links.
     // Phone cache values wrap; file previews separate their title from actions and wrap source lines.
-    "9e3c9da4b3e49fc0848c21c0e87acec79e67f7dd775e9d3df4a60f8149e195f1",
+    // Session-pin badges inherit the palette's muted metadata color.
+    "c04e5b523e6fc53c0a9bc308f1f723eaab2284fd6876a6fc1c94c2dab01771f1",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

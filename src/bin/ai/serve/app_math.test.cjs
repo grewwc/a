@@ -1150,7 +1150,7 @@ test("empty side notes are rejected locally with a disabled control", async () =
 });
 
 test("phone session hold targets its own row and scrolling cancels it", () => {
-  const start = script.indexOf("let sessionActionTarget = null;");
+  const start = script.indexOf("const sessionPinRequests = new WeakMap();");
   const end = script.indexOf("async function deleteSession(", start);
   assert.ok(start >= 0 && end > start);
   let now = 1000, nextTimer = 1;
@@ -1159,10 +1159,11 @@ test("phone session hold targets its own row and scrolling cancels it", () => {
   const deleted = [];
   const document = { activeElement: null };
   const elements = Object.fromEntries([
-    "sessionactions", "sessionactionstitle", "sessionactioncopy", "sessionactionarchive", "sessionactiongroup", "sessionactionrename", "sessionactiondelete",
+    "sessionactions", "sessionactionstitle", "sessionactioncopy", "sessionactionarchive", "sessionactionpin", "sessionactiongroup", "sessionactionrename", "sessionactiondelete",
     "sessionactioncancel", "sessionactionsscrim", "sessionactionspanel", "sessionactionmeta",
-  ].map((id) => [id, { hidden: true, textContent: "", focus() { document.activeElement = this; } }]));
+  ].map((id) => [id, { hidden: true, textContent: "", attrs: {}, setAttribute(key, value) { this.attrs[key] = String(value); }, focus() { document.activeElement = this; } }]));
   const media = { matches: true };
+  const connection = {};
   const context = vm.createContext({
     document, $: (id) => elements[id],
     window: { matchMedia: () => media },
@@ -1174,6 +1175,7 @@ test("phone session hold targets its own row and scrolling cancels it", () => {
     sessionTitle: (s) => s.summary,
     toggleSessionMark: () => assert.fail("holding must not mark a session"),
     sessionListItem: () => null,
+    currentSessionConnection: () => connection,
     deleteSession: (id) => deleted.push(id),
   });
   vm.runInContext(script.slice(start, end), context);
@@ -1336,6 +1338,7 @@ test("deleting a session during a group first-page request drops the stale respo
     pollSessionActivity: () => {},
     sessionGroupId: () => "work",
     sessionListItem: () => null,
+    sessionArchiveFilter: () => "exclude",
     observeSessionPage: () => false,
     mergeSessionPageItems: (items, older) => [...items, ...older.items],
     sessionPageOlderItems: (items, page) => page.items,

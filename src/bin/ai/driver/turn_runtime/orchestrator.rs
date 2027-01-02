@@ -1641,25 +1641,29 @@ pub(in crate::ai::driver) async fn run_turn_with_origin(
                         decision_log_target,
                         async {
                             let fallback = pending_audit.clone();
-                            let turn = run_turn_body(
-                            app,
-                            mcp_client,
-                            skill_manifests,
-                            history_count,
-                            turn_index,
-                            question,
-                            question_origin,
-                            attachments_text.clone(),
-                            frozen_replies.clone(),
-                            next_model.clone(),
-                            precomputed_ocr,
-                            one_shot_mode,
-                            self_generated_audit,
-                            pending_audit,
-                            should_quit,
-                            DelegationAdvisoryState::default(),
-                            LlmSummaryBudget::default(),
-                            );
+                            let turn = crate::ai::driver::commands::audit::AUDIT_SELF_GENERATED_TURN
+                                .scope(
+                                    self_generated_audit.is_some(),
+                                    run_turn_body(
+                                        app,
+                                        mcp_client,
+                                        skill_manifests,
+                                        history_count,
+                                        turn_index,
+                                        question,
+                                        question_origin,
+                                        attachments_text.clone(),
+                                        frozen_replies.clone(),
+                                        next_model.clone(),
+                                        precomputed_ocr,
+                                        one_shot_mode,
+                                        self_generated_audit,
+                                        pending_audit,
+                                        should_quit,
+                                        DelegationAdvisoryState::default(),
+                                        LlmSummaryBudget::default(),
+                                    ),
+                                );
                             if fallback.is_none() {
                                 return turn.await;
                             }

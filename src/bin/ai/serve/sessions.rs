@@ -233,6 +233,7 @@ mod tests {
             query: None,
             marked: false,
             newest: false,
+            pinned_first: false,
             include: None,
         }
     }
@@ -413,6 +414,7 @@ mod tests {
             assert_eq!(row(id)["summary"].as_str(), Some(id));
             assert!(row(id)["first_user_prompt"].is_null());
             assert_eq!(row(id)["marked"].as_bool(), Some(false));
+            assert_eq!(row(id)["pinned"].as_bool(), Some(false));
             assert_eq!(row(id)["archived"].as_bool(), Some(false));
             assert!(row(id)["group_id"].is_null());
             assert_eq!(row(id)["size_bytes"].as_u64(), Some(0));
@@ -429,6 +431,7 @@ mod tests {
                 "group_id",
                 "id",
                 "marked",
+                "pinned",
                 "size_bytes",
                 "summary",
             ]
@@ -443,6 +446,7 @@ mod tests {
                 "group_id",
                 "id",
                 "marked",
+                "pinned",
                 "size_bytes",
                 "summary",
                 "waiting",
@@ -608,6 +612,182 @@ mod tests {
         std::fs::remove_dir_all(state.history_file.parent().unwrap()).expect("remove test root");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_pin_sorting_precedes_paging_and_preserves_filters_and_include() {
+        let state = sessions_test_state();
+        let store = SessionStore::new(&state.history_file);
+        for id in [
+            "match-alpha",
+            "match-bravo",
+            "miss-charlie",
+            "match-delta",
+            "match-echo",
+            "match-foxtrot",
+        ] {
+            store
+                .write_session_title_with_origin(id, id, SessionTitleOrigin::User)
+                .unwrap();
+            if matches!(
+                id,
+                "match-alpha" | "miss-charlie" | "match-delta" | "match-echo"
+            ) {
+                store
+                    .write_session_mark(id, true, MarkMessageUpdate::Keep)
+                    .unwrap();
+            }
+        }
+        store.write_session_archived("match-delta", true).unwrap();
+        let created = response_parts(
+            create_session_group(
+                State(state.clone()),
+                HeaderMap::new(),
+                Json(serde_json::from_str(r#"{"name":"Work"}"#).unwrap()),
+            )
+            .await,
+        )
+        .await;
+        let group = serde_json::from_slice::<serde_json::Value>(&created.2).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for id in ["match-alpha", "match-delta"] {
+            assert!(assign_session_group(&state, id, Some(&group)).is_ok());
+        }
+        let stored: Vec<String> = store
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        let mut newest = stored.clone();
+        newest.reverse();
+        // The oldest pin is outside a normal first page, regardless of filesystem timestamps.
+        let pinned = vec![stored[0].clone(), stored[2].clone(), "match-delta".into()];
+        for id in &pinned {
+            assert_eq!(
+                set_session_pin(
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    Path(id.clone()),
+                    Json(SetSessionPinReq { pinned: true }),
+                )
+                .await
+                .status(),
+                StatusCode::OK
+            );
+        }
+        let ordered = |items: &[String]| {
+            items
+                .iter()
+                .filter(|id| pinned.contains(id))
+                .chain(items.iter().filter(|id| !pinned.contains(id)))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let expected = ordered(&newest);
+        let mut q = sessions_query();
+        q.newest = true;
+        let legacy = response_parts(sessions_page(&state, &q)).await;
+        assert_eq!(listed_ids(&legacy.2), newest, "pin ordering is opt-in");
+        q.pinned_first = true;
+        let page = response_parts(sessions_page(&state, &q)).await;
+        assert_eq!(listed_ids(&page.2), expected);
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&page.2).unwrap();
+        for row in rows {
+            assert_eq!(
+                row["pinned"].as_bool(),
+                Some(pinned.iter().any(|id| row["id"] == id.as_str()))
+            );
+        }
+        q.newest = false;
+        assert_eq!(
+            listed_ids(&response_parts(sessions_page(&state, &q)).await.2),
+            ordered(&stored)
+        );
+        q.newest = true;
+        q.limit = Some(2);
+        for offset in 0..=expected.len() {
+            q.offset = Some(offset);
+            let page = response_parts(sessions_page(&state, &q)).await;
+            assert_eq!(
+                listed_ids(&page.2),
+                expected[offset..(offset + 2).min(expected.len())]
+            );
+            assert_eq!(page.1["x-sessions-total"], expected.len().to_string());
+            assert_eq!(
+                page.1["x-sessions-page-size"],
+                (expected.len() - offset).min(2).to_string()
+            );
+        }
+        q.offset = Some(0);
+        q.limit = Some(1);
+        q.include = expected.last().cloned();
+        let page = response_parts(sessions_page(&state, &q)).await;
+        assert_eq!(
+            listed_ids(&page.2),
+            vec![expected[0].clone(), expected.last().unwrap().clone()]
+        );
+        assert_eq!(
+            page.1["x-sessions-page-size"], "1",
+            "include does not consume a page slot"
+        );
+        q.offset = Some(1);
+        assert_eq!(
+            listed_ids(&response_parts(sessions_page(&state, &q)).await.2),
+            expected[1..2]
+        );
+
+        q.offset = Some(0);
+        q.group = Some(group);
+        q.query = Some("MATCH".into());
+        q.marked = true;
+        q.archived = Some("exclude".into());
+        q.include = Some("match-delta".into());
+        let page = response_parts(sessions_page(&state, &q)).await;
+        assert_eq!(listed_ids(&page.2), ["match-alpha"]);
+        assert_eq!(
+            page.1["x-sessions-total"], "1",
+            "pins cannot bypass filters"
+        );
+        q.archived = Some("only".into());
+        assert_eq!(
+            listed_ids(&response_parts(sessions_page(&state, &q)).await.2),
+            ["match-delta"]
+        );
+        q.archived = Some("exclude".into());
+        q.group = Some("unassigned".into());
+        assert_eq!(
+            listed_ids(&response_parts(sessions_page(&state, &q)).await.2),
+            ["match-echo"]
+        );
+        q.group = Some("missing-group".into());
+        assert!(listed_ids(&response_parts(sessions_page(&state, &q)).await.2).is_empty());
+
+        for id in &pinned {
+            assert_eq!(
+                set_session_pin(
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    Path(id.clone()),
+                    Json(SetSessionPinReq { pinned: false }),
+                )
+                .await
+                .status(),
+                StatusCode::OK
+            );
+        }
+        q = sessions_query();
+        q.newest = true;
+        q.pinned_first = true;
+        assert_eq!(
+            listed_ids(&response_parts(sessions_page(&state, &q)).await.2),
+            newest,
+            "unpinning restores the original chronological order"
+        );
+        std::fs::remove_dir_all(state.history_file.parent().unwrap()).unwrap();
+    }
+
     /// A panic inside the off-thread work is re-raised on the caller's task
     /// with its original payload instead of becoming a 500 response.
     #[tokio::test]
@@ -706,12 +886,14 @@ fn sessions_page(state: &ServeState, q: &SessionsQuery) -> Response {
                 .display()
                 .to_string();
             let group_id = groups.group_id(&s.id);
+            let pinned = groups.is_session_pinned(&s.id);
             SessionItem {
                 id: s.id,
                 size_bytes: s.size_bytes,
                 summary: s.summary,
                 first_user_prompt: s.first_user_prompt,
                 marked: s.marked,
+                pinned,
                 archived: s.archived,
                 group_id,
                 cwd,
@@ -725,6 +907,11 @@ fn sessions_page(state: &ServeState, q: &SessionsQuery) -> Response {
     let total = all.len();
     if q.newest {
         all.reverse();
+    }
+    if q.pinned_first {
+        // Stable partition keeps the requested chronological order within
+        // both buckets, including pins older than the first page.
+        all.sort_by_key(|item| !item.pinned);
     }
     let included = q
         .include
@@ -885,7 +1072,7 @@ pub(crate) async fn delete_session(
             // The session's virtual cwd dies with it; a later recreated
             // session of the same id starts from the daemon cwd again.
             drop_session_cwd(&state, &id);
-            drop_session_group(&state, &id);
+            drop_session_organization(&state, &id);
             (
                 StatusCode::OK,
                 Json(serde_json::json!({"deleted": deleted})),

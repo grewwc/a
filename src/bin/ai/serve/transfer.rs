@@ -223,8 +223,8 @@ pub(crate) async fn import_session(
             std::fs::write(&tmp, &bytes)?;
             let id = store.import_session_archive(&tmp, &import_id)?;
             // Uploaded archives carry history only. Even a previously reserved
-            // lazy destination starts unassigned after a successful import.
-            drop_session_group(&import_state, &id);
+            // lazy destination starts unassigned and unpinned after import.
+            drop_session_organization(&import_state, &id);
             Ok(id)
         })();
         let _ = std::fs::remove_file(&tmp);
@@ -284,6 +284,7 @@ mod tests {
         *state.groups.lock().unwrap() = serde_json::from_value(serde_json::json!({
             "groups": [{"id": "topic", "name": "Topic", "order": 1, "pinned": false}],
             "assignments": {"source": "topic", "imported": "topic"},
+            "pinned_sessions": ["source", "imported"],
         }))
         .unwrap();
         let lock = session_lock(&state, "imported").await;
@@ -307,6 +308,8 @@ mod tests {
         drop(guard);
         assert_eq!(import.await.unwrap().status(), StatusCode::OK);
         assert!(groups_snapshot(&state).group_id("imported").is_none());
+        assert!(!groups_snapshot(&state).is_session_pinned("imported"));
+        assert!(groups_snapshot(&state).is_session_pinned("source"));
         assert_eq!(
             groups_snapshot(&state).group_id("source").as_deref(),
             Some("topic")
@@ -316,6 +319,7 @@ mod tests {
                 .group_id("imported")
                 .is_none()
         );
+        assert!(!load_groups(&state.history_file).is_session_pinned("imported"));
         assert!(
             store
                 .read_session_serve_config("imported")
